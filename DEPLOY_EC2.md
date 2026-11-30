@@ -1,6 +1,10 @@
-# Panduan Deploy DIMONEX di Amazon EC2 (AWS Cloud)
+# Panduan Deploy DIMONEX di Cloud VM (AWS EC2 & Alibaba Cloud ECS)
 
-Dokumen ini menjelaskan **kelayakan arsitektur** serta langkah-langkah lengkap untuk meluncurkan instance virtual (**Launch an instance using EC2**) dan men-deploy platform **DIMONEX Spot Crypto Exchange** di **Amazon Elastic Compute Cloud (Amazon EC2)**.
+Dokumen ini menjelaskan **kelayakan arsitektur** serta langkah-langkah untuk meluncurkan instance virtual dan men-deploy platform **DIMONEX Spot & Futures Crypto Exchange**.
+
+> 📘 **Untuk lingkungan Alibaba Cloud ECS (8 GB RAM, Docker PostgreSQL 16 + Redis 7, PM2 `ecosystem.config.cjs`, Nginx)**, lihat panduan utama terbaru:
+> - **[docs/DEPLOYMENT_ECS.md](./docs/DEPLOYMENT_ECS.md)** — Setup produksi ECS 8 GB RAM, tuning Postgres/Redis, PM2 single-writer, Nginx, & update aman dari GitHub.
+> - **[docs/DATABASE_MIGRATION_PLAN.md](./docs/DATABASE_MIGRATION_PLAN.md)** — Rencana migrasi zero-loss JSON ke PostgreSQL 16, skema `006`, skrip export, & verifikasi integritas saldo otomatis.
 
 ---
 
@@ -110,68 +114,56 @@ cd DIMONEX
 npm ci
 ```
 
-Konfigurasi environment variables di file `/var/www/dimonex/DIMONEX/.env` (jangan pernah commit `.env` ke Git):
+Konfigurasi environment variables di file `/var/www/dimonex/DIMONEX/.env` (lihat template lengkap di `.env.example`, jangan pernah commit `.env` ke Git):
 
 ```bash
 cat << 'EOF' > /var/www/dimonex/DIMONEX/.env
 NODE_ENV=production
 PORT=3000
-JWT_SECRET=<GANTI_DENGAN_SECRET_ACAK_MINIMAL_64_KARAKTER>
-CORS_ORIGINS=https://exchange.domain-anda.com
+SESSION_SECRET=<GANTI_DENGAN_SECRET_ACAK_MINIMAL_64_KARAKTER>
+API_KEY_ENCRYPTION_KEY=<GANTI_DENGAN_ENCRYPTION_KEY_64_KARAKTER>
+ALLOW_SIMULATED_DEPOSITS=false
+DISABLE_DEV_SEED=true
+ENABLE_DISK_MIRROR=true
+POSTGRES_HOST=127.0.0.1
+POSTGRES_PORT=5432
+POSTGRES_DB=dimonex
+POSTGRES_USER=dimonex
+POSTGRES_PASSWORD=<PASSWORD_POSTGRES_KUAT>
+REDIS_HOST=127.0.0.1
+REDIS_PORT=6379
+REDIS_PASSWORD=<PASSWORD_REDIS_KUAT>
 APP_URL=https://exchange.domain-anda.com
 EOF
 ```
 
-*(Jika belum memakai domain dan masih mengakses via IP publik EC2 sementara, gunakan `http://<PUBLIC_IP_EC2>` pada `CORS_ORIGINS` dan `APP_URL`)*
-
-Generate `JWT_SECRET` kriptografis yang kuat dengan:
+Generate secret kriptografis yang kuat dengan:
 ```bash
 openssl rand -hex 32
 ```
 
-Build frontend & server produksi, lalu jalankan suite verifikasi finansial dari dalam `/var/www/dimonex/DIMONEX`:
+Jalankan PostgreSQL 16 & Redis 7 via Docker Compose, migrasi snapshot JSON ke PostgreSQL (jika sudah ada data di `server/data/`), build, dan verifikasi:
 
 ```bash
 cd /var/www/dimonex/DIMONEX
+docker compose up -d postgres redis
+npm run db:export
+npm run db:migrate
+npm run db:verify
 npm run build
 npx tsx server/tests/run_tests.ts
+npx tsx server/tests/test_security_and_integrity.ts
 ```
-
-Pastikan output suite berakhir dengan `24 PASSED, 0 FAILED` dan seluruh fase listing test lolos.
 
 ---
 
 ## 6. Langkah 4 — Jalankan 24/7 dengan PM2 (Wajib Single-Instance Fork Mode)
 
-Buat file `/var/www/dimonex/DIMONEX/ecosystem.config.cjs`:
+Repository sudah menyediakan file produksi **`ecosystem.config.cjs`** (`script: 'server.js'`, `instances: 1`, `exec_mode: 'fork'`, `max_memory_restart: '4G'`, `--max-old-space-size=4096`).
 
-> ⚠️ **Penting:** Jalankan `node server.ts` **secara langsung** via `script: 'server.ts'` (jangan memakai `script: 'npm', args: 'start'`), karena wrapper `npm` membuat PM2 hanya memantau proses `npm` (~20 MB) sementara proses `node` sebenarnya tidak terpantau oleh `max_memory_restart` dan terkena `SIGKILL` saat restart.
+> ⚠️ **Penting:** Jangan jalankan `cluster` mode (`instances > 1`) atau wrapper `npm start` di PM2. Arsitektur in-memory `OrderBook` wajib single-writer agar tidak terjadi *split-brain* saldo dan order book.
 
-```javascript
-module.exports = {
-  apps: [
-    {
-      name: 'dimonex-exchange',
-      script: 'server.ts',
-      interpreter: 'node',
-      node_args: '--max-old-space-size=1024', // Gunakan 768 untuk RAM 1GB, 1024 untuk 2GB, 1536-2048 untuk 4GB+
-      cwd: '/var/www/dimonex/DIMONEX',
-      instances: 1,          // WAJIB 1: In-memory OrderBook & Ledger bersifat single-process
-      exec_mode: 'fork',     // JANGAN pakai 'cluster' agar tidak split-brain
-      autorestart: true,
-      watch: false,
-      max_memory_restart: '950M', // Sesuaikan sedikit di bawah --max-old-space-size agar restart mulus sebelum OOM
-      kill_timeout: 5000,         // Beri waktu 5 detik bagi SIGINT untuk flushSync() database ke disk
-      env: {
-        NODE_ENV: 'production',
-        PORT: 3000
-      }
-    }
-  ]
-};
-```
-
-Pastikan `npm run build` sudah dijalankan terlebih dahulu sehingga bundle `server.js` tersedia (dan dimuat otomatis oleh `server.ts`). Kemudian aktifkan PM2:
+Pastikan `npm run build` sudah dijalankan terlebih dahulu sehingga bundle `server.js` tersedia, kemudian aktifkan PM2:
 
 ```bash
 cd /var/www/dimonex/DIMONEX

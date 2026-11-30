@@ -9,7 +9,10 @@
     "build": "vite build && esbuild server/serverApp.ts --bundle --platform=node --format=esm --packages=external --outfile=server.js",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "db:export": "tsx server/scripts/exportJsonState.ts",
+    "db:migrate": "tsx server/scripts/migrateJsonToPostgres.ts",
+    "db:verify": "tsx server/scripts/verifyPostgresIntegrity.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

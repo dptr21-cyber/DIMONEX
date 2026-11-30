@@ -100,24 +100,46 @@ async function runMigration() {
 
   const pool = postgresStore.getPool();
   if (pool) {
-    const counts = await Promise.all([
-      pool.query('SELECT COUNT(*)::int AS c FROM ledger_accounts'),
-      pool.query('SELECT COUNT(*)::int AS c FROM orders'),
-      pool.query('SELECT COUNT(*)::int AS c FROM trades'),
-      pool.query('SELECT COUNT(*)::int AS c FROM ledger_entries'),
-      pool.query('SELECT COUNT(*)::int AS c FROM journal_transactions'),
+    const [countsRes, pgAccRes] = await Promise.all([
+      pool.query(`
+        SELECT
+          (SELECT COUNT(*)::int FROM dimonex_snapshots) AS snapshots,
+          (SELECT COUNT(*)::int FROM ledger_accounts) AS ledger_accounts,
+          (SELECT COUNT(*)::int FROM orders) AS orders,
+          (SELECT COUNT(*)::int FROM trades) AS trades,
+          (SELECT COUNT(*)::int FROM ledger_entries) AS ledger_entries,
+          (SELECT COUNT(*)::int FROM journal_transactions) AS journal_transactions,
+          (SELECT COUNT(*)::int FROM fiat_transactions) AS fiat_transactions,
+          (SELECT COUNT(*)::int FROM crypto_transactions) AS crypto_transactions,
+          (SELECT COUNT(*)::int FROM futures_positions) AS futures_positions,
+          (SELECT COUNT(*)::int FROM audit_logs) AS audit_logs
+      `),
+      pool.query('SELECT currency, balance_available, balance_locked FROM ledger_accounts'),
     ]);
+
+    const pgTotals: Record<string, bigint> = {};
+    for (const row of pgAccRes.rows || []) {
+      pgTotals[row.currency] =
+        (pgTotals[row.currency] || 0n) +
+        BigInt(row.balance_available || '0') +
+        BigInt(row.balance_locked || '0');
+    }
+
+    for (const [curr, srcAmt] of Object.entries(totalsByCurrency)) {
+      const pgAmt = pgTotals[curr] || 0n;
+      if (pgAmt !== srcAmt) {
+        console.error(`[DIMONEX Migrate] Currency parity mismatch for ${curr}: source=${srcAmt}, postgres=${pgAmt}`);
+        process.exit(1);
+      }
+    }
+
     console.log('[DIMONEX Migrate] PostgreSQL Verification Counts:', {
       usersInSnapshot: (parsed.users || []).length,
-      ledgerAccounts: counts[0].rows[0].c,
-      orders: counts[1].rows[0].c,
-      trades: counts[2].rows[0].c,
-      ledgerEntries: counts[3].rows[0].c,
-      journalTransactions: counts[4].rows[0].c,
+      ...(countsRes.rows[0] || {}),
     });
   }
 
-  console.log('[DIMONEX Migrate] Source Totals Preserved:', Object.fromEntries(
+  console.log('[DIMONEX Migrate] Source Totals Preserved (Verified 1:1 in PostgreSQL):', Object.fromEntries(
     Object.entries(totalsByCurrency).map(([k, v]) => [k, v.toString()])
   ));
 

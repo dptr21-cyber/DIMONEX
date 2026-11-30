@@ -34,18 +34,25 @@ dimonex/
 │   ├── internal/domain/
 │   │   └── orderbook.go             # Order book BigInt Go
 │   └── go.mod
-├── deployments/                     # Docker & PostgreSQL Migrations
-│   ├── docker-compose.yml           # Postgres, Redis, NATS, Engine
-│   └── migrations/                  # 001_init_users_kyc.sql ... 004_wallets_api_keys_audit.sql
+├── deployments/                     # Docker, Nginx, & PostgreSQL Migrations
+│   ├── docker-compose.yml           # Legacy Go/NATS experimental stack
+│   ├── nginx/dimonex.conf           # Template Nginx reverse proxy & WebSocket (/ws)
+│   └── migrations/                  # 001..005 (Go) & 006_dimonex_nodejs_pg_schema.sql (Node.js prod)
+├── docs/                            # Dokumentasi Arsitektur, ECS, & Migrasi DB
+│   ├── DEPLOYMENT_ECS.md            # Panduan deploy Alibaba Cloud ECS 8 GB RAM
+│   └── DATABASE_MIGRATION_PLAN.md   # Rencana migrasi zero-loss JSON -> PostgreSQL 16
+├── docker-compose.yml               # Stack produksi Node.js + PostgreSQL 16 + Redis 7 (8 GB ECS)
+├── ecosystem.config.cjs             # Konfigurasi PM2 single-writer fork mode
 ├── openapi/                         # Spesifikasi OpenAPI 3.1
 │   └── dimonex-api.yaml
 ├── server/                          # Live full-stack execution engine (Node/Express/TS)
-│   ├── engine/                      # In-memory OrderBook & MatchingEngine
-│   ├── ledger/                      # Double-Entry Ledger & PrecisionMath
-│   ├── db/                          # ACID in-memory transactional database
+│   ├── engine/                      # In-memory PriceLevel/Doubly-Linked OrderBook & MatchingEngine
+│   ├── ledger/                      # Double-Entry Ledger & PrecisionMath (BigInt)
+│   ├── db/                          # In-memory engine + PostgreSQL UNNEST write-behind & Redis
+│   ├── scripts/                     # exportJsonState, migrateJsonToPostgres, verifyPostgresIntegrity
 │   ├── routes/                      # Auth, KYC, Trading, Wallet, API Keys, Admin, Risk, Metrics
-│   ├── websocket/                   # Real-time L2 depth & trade streaming
-│   └── tests/                       # Property-based tests & performance benchmark
+│   ├── websocket/                   # Authenticated & sequenced L2 depth + trade streaming
+│   └── tests/                       # Acceptance, security/integrity, & engine benchmark suites
 ├── src/                             # Frontend UI (React 19 + Tailwind + Lightweight Charts)
 │   ├── components/                  # Chart, OrderBook, Trades, Form, Wallet, KYC, Security, Admin
 │   ├── types/                       # Shared domain types & kamus bilingual (ID / EN)
@@ -125,18 +132,27 @@ npm run dev
 ```
 Aplikasi berjalan pada `http://localhost:3000` (Frontend + API + WebSocket `/ws`).
 
-Untuk build production:
+Untuk build production & verifikasi database/keamanan:
 ```bash
 npm run build
-npm start
+npx tsx server/tests/run_tests.ts
+npx tsx server/tests/test_security_and_integrity.ts
+npx tsx server/tests/benchmark_matching_engine.ts
+```
+
+Utilitas migrasi & audit integritas PostgreSQL:
+```bash
+npm run db:export   # Export + SHA-256 manifest + NDJSON backup dari server/data/*.json
+npm run db:migrate  # Migrasi zero-loss JSON -> PostgreSQL 16 + verifikasi paritas saldo
+npm run db:verify   # Audit otomatis double-entry, negative lock check, & paritas PostgreSQL
 ```
 
 ***
 
-## 🚀 Panduan Deployment (AWS EC2 & Lainnya)
+## 🚀 Panduan Deployment & Migrasi Database
 
-* **Amazon EC2 (Direkomendasikan untuk Production Stateful Engine, WebSocket & HFT Bot):**
-  * **Cocok & Direkomendasikan**: Arsitektur stateful *in-memory* matching engine, WebSocket `/ws`, dan worker Market Maker DIMONEX membutuhkan runtime persisten 24/7 serta disk EBS untuk snapshot `server/data/*.json`.
-  * Lihat **[DEPLOY_EC2.md](./DEPLOY_EC2.md)** untuk panduan lengkap *Launch an instance using EC2*, clone ke `/var/www/dimonex/DIMONEX`, konfigurasi `.env`, PM2 single-instance (`instances: 1`, `exec_mode: 'fork'`), Nginx reverse proxy (`/ws`), serta SSL Certbot.
-* **Vercel Serverless (Hanya Preview / Terbatas):** Lihat **[DEPLOY_VERCEL.md](./DEPLOY_VERCEL.md)** untuk catatan keterbatasan environment serverless terhadap *in-memory order book* dan WebSocket persisten.
-
+* **Alibaba Cloud ECS (8 GB RAM) + PostgreSQL 16 + Redis 7 (Direkomendasikan untuk Production):**
+  * Lihat **[docs/DEPLOYMENT_ECS.md](./docs/DEPLOYMENT_ECS.md)** untuk setup Docker Postgres/Redis, PM2 single-writer (`ecosystem.config.cjs`), Nginx (`/deployments/nginx/dimonex.conf`), & prosedur update kode GitHub yang aman.
+  * Lihat **[docs/DATABASE_MIGRATION_PLAN.md](./docs/DATABASE_MIGRATION_PLAN.md)** untuk rencana migrasi lengkap JSON ke PostgreSQL, skema `006_dimonex_nodejs_pg_schema.sql`, serta verifikasi integritas finansial otomatis.
+* **AWS EC2 Deployment Guide:** Lihat **[DEPLOY_EC2.md](./DEPLOY_EC2.md)**.
+* **Vercel Serverless (Hanya Preview / Terbatas):** Lihat **[DEPLOY_VERCEL.md](./DEPLOY_VERCEL.md)**.
