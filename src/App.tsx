@@ -612,11 +612,13 @@ function AppContent() {
           socket.send(JSON.stringify({ action: 'subscribe', channel: `trades:${selectedPairId}` }));
           socket.send(JSON.stringify({ action: 'subscribe', channel: 'ticker' }));
           if (user?.id) {
+            const wsToken = localStorage.getItem('dimonex_auth_token') || undefined;
             socket.send(
               JSON.stringify({
                 action: 'subscribe',
                 channel: `notifications:${user.id}`,
                 userId: user.id,
+                token: wsToken,
               })
             );
             socket.send(
@@ -624,6 +626,7 @@ function AppContent() {
                 action: 'subscribe',
                 channel: `orders:${user.id}`,
                 userId: user.id,
+                token: wsToken,
               })
             );
           }

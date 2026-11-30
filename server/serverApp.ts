@@ -86,8 +86,15 @@ export async function startServer() {
     }
   });
 
-  // JSON Body Parser (10mb limit supports base64-encoded 5 MB cover & asset image uploads)
-  app.use(express.json({ limit: '10mb' }));
+  // JSON Body Parser (10mb limit supports base64-encoded 5 MB cover & asset image uploads; preserves rawBody for HMAC verification)
+  app.use(express.json({
+    limit: '10mb',
+    verify: (req, _res, buf) => {
+      if (buf && buf.length > 0) {
+        (req as any).rawBody = buf.toString('utf8');
+      }
+    },
+  }));
 
   // Lightweight gzip compression for /api JSON payloads >= 1KB (reduces bandwidth & queue time)
   app.use('/api', (req, res, next) => {

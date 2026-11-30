@@ -144,11 +144,13 @@ export const ModularStrategyDashboard: React.FC<Props> = ({
       ws.onopen = () => {
         reportWebSocketSuccess();
         wsConnectedRef.current = true;
+        const wsToken = localStorage.getItem('dimonex_auth_token') || undefined;
         ws?.send(
           JSON.stringify({
             action: 'subscribe',
             channel: `modular_bots:${user.id}`,
             userId: user.id,
+            token: wsToken,
           })
         );
       };

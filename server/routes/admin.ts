@@ -10,7 +10,9 @@
 import { Router } from 'express';
 import crypto from 'crypto';
 import { requireAdmin } from './auth.js';
-import { db } from '../db/database.js';
+import { db, SYSTEM_TREASURY_ID } from '../db/database.js';
+import { redisClient } from '../db/redisClient.js';
+import { LedgerService } from '../ledger/LedgerService.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { TradingPair, ExternalWsWhitelistEntry, Asset, AssetStatus, AssetType } from '../db/types.js';
 import { priceAggregatorService, parseExternalPairSymbol } from '../services/external/PriceAggregatorService.js';
@@ -309,23 +311,30 @@ adminRouter.get('/withdrawals/pending', requireAdmin, (req, res) => {
   });
 });
 
-// 6. Approve Withdrawal
-adminRouter.post('/withdrawals/approve', requireAdmin, (req, res) => {
+// 6. Approve Withdrawal (Idempotent double-entry settlement)
+adminRouter.post('/withdrawals/approve', requireAdmin, async (req, res) => {
   try {
     const adminUser = (req as any).user;
     const { txId, txType } = req.body; // txType: 'FIAT' | 'CRYPTO'
+    if (!txId) return res.status(400).json({ error: 'txId wajib diisi' });
+
+    const lockOk = await redisClient.acquireIdempotencyLock(`admin-wd:${txId}`, 30_000);
+    if (!lockOk) {
+      return res.status(409).json({ error: 'Penarikan sedang diproses oleh permintaan lain' });
+    }
 
     if (txType === 'FIAT') {
       const tx = db.fiatTransactions.get(txId);
       if (!tx || tx.status !== 'PENDING') return res.status(404).json({ error: 'Transaksi tidak ditemukan atau sudah diproses' });
 
-      // Release locked funds from user account permanently
-      const userAcc = db.createOrGetAccount(tx.userId, 'IDR');
-      const locked = BigInt(userAcc.balanceLocked);
-      const amountUnits = BigInt(tx.amount);
-      userAcc.balanceLocked = (locked >= amountUnits ? locked - amountUnits : 0n).toString();
-      userAcc.version += 1;
-      userAcc.updatedAt = Date.now();
+      LedgerService.settleLockedWithdrawal({
+        userId: tx.userId,
+        currency: 'IDR',
+        amountUnits: BigInt(tx.amount),
+        referenceId: txId,
+        idempotencyKey: `wd-approve-${txId}`,
+        description: `Fiat withdrawal ${txId} approved by admin ${adminUser.email}`,
+      });
 
       tx.status = 'COMPLETED';
       db.fiatTransactions.set(txId, tx);
@@ -333,12 +342,14 @@ adminRouter.post('/withdrawals/approve', requireAdmin, (req, res) => {
       const tx = db.cryptoTransactions.get(txId);
       if (!tx || tx.status !== 'PENDING') return res.status(404).json({ error: 'Transaksi kripto tidak ditemukan atau sudah diproses' });
 
-      const userAcc = db.createOrGetAccount(tx.userId, tx.currency);
-      const locked = BigInt(userAcc.balanceLocked);
-      const amountUnits = BigInt(tx.amount);
-      userAcc.balanceLocked = (locked >= amountUnits ? locked - amountUnits : 0n).toString();
-      userAcc.version += 1;
-      userAcc.updatedAt = Date.now();
+      LedgerService.settleLockedWithdrawal({
+        userId: tx.userId,
+        currency: tx.currency,
+        amountUnits: BigInt(tx.amount),
+        referenceId: txId,
+        idempotencyKey: `wd-approve-${txId}`,
+        description: `Crypto withdrawal ${txId} (${tx.currency}) approved by admin ${adminUser.email}`,
+      });
 
       tx.status = 'COMPLETED';
       tx.confirmations = 12;
@@ -361,26 +372,30 @@ adminRouter.post('/withdrawals/approve', requireAdmin, (req, res) => {
   }
 });
 
-// 7. Reject Withdrawal and Refund Locked Balance
-adminRouter.post('/withdrawals/reject', requireAdmin, (req, res) => {
+// 7. Reject Withdrawal and Refund Locked Balance (Idempotent)
+adminRouter.post('/withdrawals/reject', requireAdmin, async (req, res) => {
   try {
     const adminUser = (req as any).user;
     const { txId, txType, reason } = req.body;
+    if (!txId) return res.status(400).json({ error: 'txId wajib diisi' });
+
+    const lockOk = await redisClient.acquireIdempotencyLock(`admin-wd:${txId}`, 30_000);
+    if (!lockOk) {
+      return res.status(409).json({ error: 'Penarikan sedang diproses oleh permintaan lain' });
+    }
 
     if (txType === 'FIAT') {
       const tx = db.fiatTransactions.get(txId);
       if (!tx || tx.status !== 'PENDING') return res.status(404).json({ error: 'Transaksi tidak ditemukan atau sudah diproses' });
 
-      // Return locked funds back to balanceAvailable
-      const userAcc = db.createOrGetAccount(tx.userId, 'IDR');
-      const locked = BigInt(userAcc.balanceLocked);
-      const available = BigInt(userAcc.balanceAvailable);
-      const amountUnits = BigInt(tx.amount);
-
-      userAcc.balanceLocked = (locked >= amountUnits ? locked - amountUnits : 0n).toString();
-      userAcc.balanceAvailable = (available + amountUnits).toString();
-      userAcc.version += 1;
-      userAcc.updatedAt = Date.now();
+      LedgerService.refundLockedWithdrawal({
+        userId: tx.userId,
+        currency: 'IDR',
+        amountUnits: BigInt(tx.amount),
+        referenceId: txId,
+        idempotencyKey: `wd-reject-${txId}`,
+        description: `Fiat withdrawal ${txId} rejected by ${adminUser.email}: ${reason || 'Compliance check'}`,
+      });
 
       tx.status = 'REJECTED';
       db.fiatTransactions.set(txId, tx);
@@ -388,15 +403,14 @@ adminRouter.post('/withdrawals/reject', requireAdmin, (req, res) => {
       const tx = db.cryptoTransactions.get(txId);
       if (!tx || tx.status !== 'PENDING') return res.status(404).json({ error: 'Transaksi kripto tidak ditemukan atau sudah diproses' });
 
-      const userAcc = db.createOrGetAccount(tx.userId, tx.currency);
-      const locked = BigInt(userAcc.balanceLocked);
-      const available = BigInt(userAcc.balanceAvailable);
-      const amountUnits = BigInt(tx.amount);
-
-      userAcc.balanceLocked = (locked >= amountUnits ? locked - amountUnits : 0n).toString();
-      userAcc.balanceAvailable = (available + amountUnits).toString();
-      userAcc.version += 1;
-      userAcc.updatedAt = Date.now();
+      LedgerService.refundLockedWithdrawal({
+        userId: tx.userId,
+        currency: tx.currency,
+        amountUnits: BigInt(tx.amount),
+        referenceId: txId,
+        idempotencyKey: `wd-reject-${txId}`,
+        description: `Crypto withdrawal ${txId} (${tx.currency}) rejected by ${adminUser.email}: ${reason || 'Compliance check'}`,
+      });
 
       tx.status = 'REJECTED';
       db.cryptoTransactions.set(txId, tx);
@@ -699,7 +713,7 @@ adminRouter.post('/bots/emergency-stop', requireAdmin, (req, res) => {
 adminRouter.post('/ledger/adjust-balance', requireAdmin, (req, res) => {
   try {
     const adminUser = (req as any).user;
-    const { userId, currency, amountUnits, direction, reason } = req.body;
+    const { userId, currency, amountUnits, direction, reason, idempotencyKey } = req.body;
     // direction: 'CREDIT' | 'DEBIT'
 
     if (!userId || !currency || !amountUnits || !direction) {
@@ -709,44 +723,45 @@ adminRouter.post('/ledger/adjust-balance', requireAdmin, (req, res) => {
     const units = BigInt(amountUnits);
     if (units <= 0n) return res.status(400).json({ error: 'Jumlah penyesuaian harus lebih besar dari 0' });
 
-    const userAcc = db.createOrGetAccount(userId, currency);
-    const treasuryAcc = db.createOrGetAccount('usr-sys-treasury-reserve-000001', currency);
+    const cleanCurr = String(currency).toUpperCase();
+    const userAcc = db.createOrGetAccount(userId, cleanCurr);
+    const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, cleanCurr);
 
-    const userAvail = BigInt(userAcc.balanceAvailable);
-    const treasuryAvail = BigInt(treasuryAcc.balanceAvailable);
+    const adjRef = String(idempotencyKey || crypto.randomUUID());
+    const entries = direction === 'CREDIT'
+      ? [
+          { accountId: treasuryAcc.id, entryType: 'DEBIT' as const, amount: units },
+          { accountId: userAcc.id, entryType: 'CREDIT' as const, amount: units },
+        ]
+      : [
+          { accountId: userAcc.id, entryType: 'DEBIT' as const, amount: units },
+          { accountId: treasuryAcc.id, entryType: 'CREDIT' as const, amount: units },
+        ];
 
-    if (direction === 'CREDIT') {
-      // Credit user, Debit treasury
-      userAcc.balanceAvailable = (userAvail + units).toString();
-      treasuryAcc.balanceAvailable = (treasuryAvail >= units ? treasuryAvail - units : 0n).toString();
-    } else {
-      // Debit user, Credit treasury
-      if (userAvail < units) {
-        return res.status(400).json({ error: `Saldo pengguna tidak mencukupi untuk didebit sebesar ${units.toString()} units.` });
-      }
-      userAcc.balanceAvailable = (userAvail - units).toString();
-      treasuryAcc.balanceAvailable = (treasuryAvail + units).toString();
-    }
+    LedgerService.executeJournal({
+      idempotencyKey: `admin-adj-${adjRef}`,
+      txType: 'FEE_COLLECTION', // Administrative treasury transfer
+      referenceId: adjRef,
+      description: `Admin adjustment ${direction} ${units} ${cleanCurr} for ${userId}: ${reason || 'Koreksi administratif bursa'}`,
+      entries,
+    });
 
-    userAcc.version += 1;
-    userAcc.updatedAt = Date.now();
-    treasuryAcc.version += 1;
-    treasuryAcc.updatedAt = Date.now();
+    const updatedUserAcc = db.createOrGetAccount(userId, cleanCurr);
 
     db.auditLogs.push({
       id: crypto.randomUUID(),
       actorId: adminUser.id,
       action: 'LEDGER_ADJUSTMENT',
-      resource: `account:${userAcc.id}`,
-      details: `Balance adjustment: ${direction} ${units.toString()} units of ${currency} for user ${userId}. Reason: ${reason || 'Koreksi administratif bursa'}. Double-entry balanced via Treasury reserve.`,
+      resource: `account:${updatedUserAcc.id}`,
+      details: `Balance adjustment: ${direction} ${units.toString()} units of ${cleanCurr} for user ${userId}. Reason: ${reason || 'Koreksi administratif bursa'}. Double-entry balanced via SYSTEM_TREASURY_ID.`,
       createdAt: Date.now()
     });
 
     db.saveToDisk();
     res.json({
       success: true,
-      message: `Penyesuaian saldo ${direction} sebesar ${units.toString()} ${currency} berhasil dicatat dalam buku besar.`,
-      newBalance: userAcc.balanceAvailable
+      message: `Penyesuaian saldo ${direction} sebesar ${units.toString()} ${cleanCurr} berhasil dicatat dalam buku besar.`,
+      newBalance: updatedUserAcc.balanceAvailable
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message });

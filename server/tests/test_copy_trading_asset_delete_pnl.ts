@@ -263,8 +263,10 @@ async function main() {
 
     // Isolate BTC-IDR in-memory OrderBook levels for deterministic test pricing
     const btcBook = matchingEngine.getOrderBook('BTC-IDR');
-    const savedBids = btcBook.bids.splice(0, btcBook.bids.length);
-    const savedAsks = btcBook.asks.splice(0, btcBook.asks.length);
+    const savedBids = btcBook.snapshotSideOrders('BUY');
+    const savedAsks = btcBook.snapshotSideOrders('SELL');
+    btcBook.clearSide('BUY');
+    btcBook.clearSide('SELL');
 
     try {
       // B) Execute genuine Spot BUY & profitable SELL for traderUser
@@ -627,10 +629,10 @@ async function main() {
 
     console.log(`\nALL ${passed} TESTS PASSED SUCCESSFULLY!`);
     } finally {
-      btcBook.bids.length = 0;
-      btcBook.asks.length = 0;
-      btcBook.bids.push(...savedBids);
-      btcBook.asks.push(...savedAsks);
+      btcBook.clearSide('BUY');
+      btcBook.clearSide('SELL');
+      btcBook.restoreSideOrders('BUY', savedBids);
+      btcBook.restoreSideOrders('SELL', savedAsks);
     }
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));

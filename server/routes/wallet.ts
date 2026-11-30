@@ -11,12 +11,72 @@ import { Router } from 'express';
 import crypto from 'crypto';
 import { requireAuth } from './auth.js';
 import { db } from '../db/database.js';
+import { redisClient } from '../db/redisClient.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { LedgerService } from '../ledger/LedgerService.js';
 import { FiatTransaction, CryptoTransaction } from '../db/types.js';
 import { pnlService } from '../services/pnl/PnLService.js';
 
 export const walletRouter = Router();
+
+const withdrawRateLimiter = createRateLimiter({
+  prefix: 'wallet-withdraw',
+  limit: 10,
+  windowMs: 60_000,
+  keyByUser: true,
+});
+
+function isSimulatedDepositAllowed(): boolean {
+  if (process.env.ALLOW_SIMULATED_DEPOSITS === 'true') return true;
+  if (process.env.ALLOW_SIMULATED_DEPOSITS === 'false') return false;
+  return process.env.NODE_ENV !== 'production';
+}
+
+function computeAuthoritativeLockedByCurrency(userId: string): Record<string, bigint> {
+  const locked: Record<string, bigint> = {};
+  const add = (curr: string | undefined, amtStr: string | undefined) => {
+    if (!curr || !amtStr) return;
+    const val = BigInt(amtStr || '0');
+    if (val > 0n) {
+      locked[curr] = (locked[curr] || 0n) + val;
+    }
+  };
+
+  // 1. Spot Open Orders
+  for (const o of db.orders.values()) {
+    if (o.userId === userId && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')) {
+      add(o.lockedCurrency, o.lockedAmount);
+    }
+  }
+
+  // 2. Perpetual Futures Open Positions & Resting Orders (quoteCurrency collateral)
+  for (const pos of db.futuresPositions.values()) {
+    if (pos.userId === userId && pos.status === 'OPEN') {
+      add(pos.quoteCurrency || 'USDT', pos.marginLockedUnits);
+    }
+  }
+  for (const fo of db.futuresOrders.values()) {
+    if (fo.userId === userId && fo.status === 'OPEN') {
+      add(fo.quoteCurrency || 'USDT', fo.marginRequiredUnits);
+      add(fo.quoteCurrency || 'USDT', fo.feeReservedUnits);
+    }
+  }
+
+  // 3. Pending Fiat & Crypto Withdrawals
+  for (const ftx of db.fiatTransactions.values()) {
+    if (ftx.userId === userId && ftx.type === 'WITHDRAW' && ftx.status === 'PENDING') {
+      add('IDR', ftx.amount);
+    }
+  }
+  for (const ctx of db.cryptoTransactions.values()) {
+    if (ctx.userId === userId && ctx.type === 'WITHDRAW' && ctx.status === 'PENDING') {
+      add(ctx.currency, ctx.amount);
+    }
+  }
+
+  return locked;
+}
 
 // Get User Balances (All currencies: Available vs Locked)
 walletRouter.get('/balances', requireAuth, (req, res) => {
@@ -97,9 +157,14 @@ walletRouter.post('/idr/deposit-va', requireAuth, (req, res) => {
   }
 });
 
-// Simulate Payment Gateway Callback / Instant VA Deposit Confirmation
+// Simulate Payment Gateway Callback / Instant VA Deposit Confirmation (Disabled in production)
 walletRouter.post('/idr/simulate-deposit-payment', requireAuth, (req, res) => {
   try {
+    if (!isSimulatedDepositAllowed()) {
+      return res.status(403).json({
+        error: 'Simulasi deposit dinonaktifkan pada mode produksi. Gunakan transfer Virtual Account resmi.'
+      });
+    }
     const user = (req as any).user;
     const { bankCode, amount } = req.body;
 
@@ -118,7 +183,7 @@ walletRouter.post('/idr/simulate-deposit-payment', requireAuth, (req, res) => {
       id: txId,
       userId: user.id,
       type: 'DEPOSIT',
-      method: `${bankCode.toUpperCase()}_VA` as any,
+      method: `${String(bankCode || 'VA').toUpperCase()}_VA` as any,
       amount: amountUnits.toString(),
       status: 'COMPLETED',
       accountNumber: `VA-${bankCode}-${user.id.slice(0, 6)}`,
@@ -139,13 +204,21 @@ walletRouter.post('/idr/simulate-deposit-payment', requireAuth, (req, res) => {
 });
 
 // IDR Withdrawal Request with KYC Name Matching Verification
-walletRouter.post('/idr/withdraw', requireAuth, (req, res) => {
+walletRouter.post('/idr/withdraw', requireAuth, withdrawRateLimiter, async (req, res) => {
   try {
     const user = (req as any).user;
     const { bankName, accountNumber, accountHolderName, amount } = req.body;
 
     if (!bankName || !accountNumber || !accountHolderName || !amount) {
       return res.status(400).json({ error: 'Seluruh data penarikan wajib diisi lengkap' });
+    }
+
+    const idempHeader = String(req.headers['x-idempotency-key'] || '').trim();
+    if (idempHeader) {
+      const ok = await redisClient.acquireIdempotencyLock(`wd-idr:${user.id}:${idempHeader}`, 30_000);
+      if (!ok) {
+        return res.status(409).json({ error: 'Permintaan penarikan duplikat terdeteksi.' });
+      }
     }
 
     // 1. Check KYC verification
@@ -164,6 +237,10 @@ walletRouter.post('/idr/withdraw', requireAuth, (req, res) => {
     }
 
     const amountUnits = PrecisionMath.parseToUnits(amount, 2);
+    if (amountUnits <= 0n) {
+      return res.status(400).json({ error: 'Nominal penarikan harus lebih dari 0' });
+    }
+
     const userAcc = db.createOrGetAccount(user.id, 'IDR');
     const avail = BigInt(userAcc.balanceAvailable);
 
@@ -175,18 +252,22 @@ walletRouter.post('/idr/withdraw', requireAuth, (req, res) => {
     LedgerService.lockBalance(user.id, 'IDR', amountUnits);
 
     const txId = crypto.randomUUID();
-    const idempotencyKey = `wd-idr-${txId}`;
+    const idempotencyKey = idempHeader || `wd-idr-${txId}`;
 
     // Large withdrawals (> IDR 10,000,000) go to PENDING approval queue
     const isLarge = amountUnits > 1000000000n; // > Rp 10,000,000.00
     const status = isLarge ? 'PENDING' : 'COMPLETED';
 
     if (!isLarge) {
-      // Auto-settle small withdrawal in ledger
-      const locked = BigInt(userAcc.balanceLocked);
-      userAcc.balanceLocked = (locked - amountUnits).toString();
-      userAcc.version += 1;
-      userAcc.updatedAt = Date.now();
+      // Auto-settle small withdrawal atomically through LedgerService double-entry
+      LedgerService.settleLockedWithdrawal({
+        userId: user.id,
+        currency: 'IDR',
+        amountUnits,
+        referenceId: txId,
+        idempotencyKey: `wd-settle-${txId}`,
+        description: `Instant IDR withdrawal to ${bankName} (${accountNumber})`,
+      });
     }
 
     const fiatTx: FiatTransaction = {
@@ -202,6 +283,7 @@ walletRouter.post('/idr/withdraw', requireAuth, (req, res) => {
       createdAt: Date.now()
     };
     db.fiatTransactions.set(fiatTx.id, fiatTx);
+    db.scheduleSave();
 
     res.json({
       success: true,
@@ -444,9 +526,14 @@ walletRouter.get('/crypto/deposit-address/:currency', requireAuth, (req, res) =>
   });
 });
 
-// Simulate Incoming Blockchain Deposit for ANY supported currency
+// Simulate Incoming Blockchain Deposit for ANY supported currency (Disabled in production)
 walletRouter.post('/crypto/simulate-deposit-block', requireAuth, (req, res) => {
   try {
+    if (!isSimulatedDepositAllowed()) {
+      return res.status(403).json({
+        error: 'Simulasi deposit blockchain dinonaktifkan pada mode produksi.'
+      });
+    }
     const user = (req as any).user;
     const { currency, amount, network } = req.body;
 
@@ -497,13 +584,21 @@ walletRouter.post('/crypto/simulate-deposit-block', requireAuth, (req, res) => {
 });
 
 // Crypto Withdrawal for ANY supported currency
-walletRouter.post('/crypto/withdraw', requireAuth, (req, res) => {
+walletRouter.post('/crypto/withdraw', requireAuth, withdrawRateLimiter, async (req, res) => {
   try {
     const user = (req as any).user;
     const { currency, address, amount, network } = req.body;
 
     if (!currency || !address || !amount) {
       return res.status(400).json({ error: 'Mata uang, alamat penarikan, dan nominal wajib diisi' });
+    }
+
+    const idempHeader = String(req.headers['x-idempotency-key'] || '').trim();
+    if (idempHeader) {
+      const ok = await redisClient.acquireIdempotencyLock(`wd-crypto:${user.id}:${idempHeader}`, 30_000);
+      if (!ok) {
+        return res.status(409).json({ error: 'Permintaan penarikan duplikat terdeteksi.' });
+      }
     }
 
     const cleanCurr = currency.toUpperCase();
@@ -542,6 +637,7 @@ walletRouter.post('/crypto/withdraw', requireAuth, (req, res) => {
       createdAt: Date.now()
     };
     db.cryptoTransactions.set(cryptoTx.id, cryptoTx);
+    db.scheduleSave();
 
     res.json({
       success: true,
@@ -608,21 +704,8 @@ walletRouter.get('/diagnostics', requireAuth, (req, res) => {
       b => b.ownerUserId === user.id || b.accountId === user.id
     );
 
-    // Calculate locked sums per currency from open orders
-    const engineLockedPerCurrency: Record<string, bigint> = {
-      IDR: 0n,
-      BTC: 0n,
-      ETH: 0n,
-      USDT: 0n,
-      SOL: 0n
-    };
-
-    userOpenOrders.forEach(o => {
-      const curr = o.lockedCurrency;
-      if (curr && engineLockedPerCurrency[curr] !== undefined) {
-        engineLockedPerCurrency[curr] += BigInt(o.lockedAmount || '0');
-      }
-    });
+    // Calculate authoritative locked sums across Spot Orders, Futures Margins/Orders, and Pending Withdrawals
+    const engineLockedPerCurrency = computeAuthoritativeLockedByCurrency(user.id);
 
     let totalDriftCount = 0;
     const currencyDiagnostics = currencies.map(curr => {
@@ -702,56 +785,49 @@ walletRouter.get('/diagnostics', requireAuth, (req, res) => {
   }
 });
 
-// Auto-Reconcile Balance Discrepancy Endpoint
+// Auto-Reconcile Balance Discrepancy Endpoint (Audits Spot + Futures + Pending Withdrawals)
 walletRouter.post('/diagnostics/reconcile', requireAuth, (req, res) => {
   try {
     const user = (req as any).user;
-    const currencies = ['IDR', 'BTC', 'ETH', 'USDT', 'SOL'];
     const accounts = db.getUserAccounts(user.id);
-
-    const userOpenOrders = Array.from(db.orders.values()).filter(
-      o => o.userId === user.id && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')
-    );
-
-    const engineLockedPerCurrency: Record<string, bigint> = {
-      IDR: 0n, BTC: 0n, ETH: 0n, USDT: 0n, SOL: 0n
-    };
-
-    userOpenOrders.forEach(o => {
-      const curr = o.lockedCurrency;
-      if (curr && engineLockedPerCurrency[curr] !== undefined) {
-        engineLockedPerCurrency[curr] += BigInt(o.lockedAmount || '0');
-      }
-    });
+    const trueLockedByCurrency = computeAuthoritativeLockedByCurrency(user.id);
 
     let reconciledCount = 0;
-    currencies.forEach(curr => {
-      const acc = accounts.find(a => a.currency === curr);
-      if (!acc) return;
-
+    for (const acc of accounts) {
       const currentLocked = BigInt(acc.balanceLocked);
-      const trueEngineLocked = engineLockedPerCurrency[curr] || 0n;
+      const currentAvail = BigInt(acc.balanceAvailable);
+      const trueLocked = trueLockedByCurrency[acc.currency] || 0n;
 
-      if (currentLocked !== trueEngineLocked) {
-        const drift = currentLocked - trueEngineLocked;
-        const currentAvail = BigInt(acc.balanceAvailable);
-        
-        // Return leaked locked balance back to available
+      if (currentLocked !== trueLocked) {
+        const drift = currentLocked - trueLocked;
+        // Never allow negative balanceAvailable after reconciliation
+        if (currentAvail + drift < 0n) {
+          continue;
+        }
         acc.balanceAvailable = (currentAvail + drift).toString();
-        acc.balanceLocked = trueEngineLocked.toString();
+        acc.balanceLocked = trueLocked.toString();
         acc.version += 1;
         acc.updatedAt = Date.now();
+        db.ledgerAccounts.set(acc.id, acc);
+        db.auditLogs.push({
+          id: crypto.randomUUID(),
+          actorId: user.id,
+          action: 'LEDGER_RECONCILED',
+          resource: `account:${acc.id}`,
+          details: `Reconciled ${acc.currency} locked balance from ${currentLocked} to ${trueLocked} (drift=${drift}).`,
+          createdAt: Date.now(),
+        });
         reconciledCount++;
       }
-    });
+    }
 
     db.scheduleSave();
 
     res.json({
       success: true,
       message: reconciledCount > 0 
-        ? `Berhasil merekonsiliasi ${reconciledCount} akun mata uang dengan buku order engine.`
-        : 'Seluruh saldo ledger sudah 100% sinkron dengan buku order engine.',
+        ? `Berhasil merekonsiliasi ${reconciledCount} akun mata uang (Spot + Futures + Pending Withdrawals).`
+        : 'Seluruh saldo ledger sudah 100% sinkron dengan posisi aktif bursa.',
       reconciledCount
     });
   } catch (err: any) {

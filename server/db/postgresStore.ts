@@ -15,7 +15,7 @@
  */
 
 import { Pool } from 'pg';
-import type { Order, Trade, LedgerAccount, LedgerEntry } from './types.js';
+import type { Order, Trade, LedgerAccount, LedgerEntry, JournalTransaction, AuditLog, FiatTransaction, CryptoTransaction, FuturesPosition } from './types.js';
 
 export interface PostgresSnapshotRow<T = unknown> {
   key: string;
@@ -36,6 +36,8 @@ class PostgresStoreManager {
   private pendingTrades: Map<string, Trade> = new Map();
   private pendingAccounts: Map<string, LedgerAccount> = new Map();
   private pendingLedgerEntries: Map<string, LedgerEntry> = new Map();
+  private pendingJournals: Map<string, JournalTransaction> = new Map();
+  private pendingAuditLogs: Map<string, AuditLog> = new Map();
   private totalBatchesCommitted = 0;
   private totalRowsPersisted = 0;
   private lastError: string | null = null;
@@ -113,10 +115,16 @@ class PostgresStoreManager {
         trades: this.pendingTrades.size,
         accounts: this.pendingAccounts.size,
         ledgerEntries: this.pendingLedgerEntries.size,
+        journals: this.pendingJournals.size,
+        auditLogs: this.pendingAuditLogs.size,
       },
       totalBatchesCommitted: this.totalBatchesCommitted,
       totalRowsPersisted: this.totalRowsPersisted,
     };
+  }
+
+  public getPool(): Pool | null {
+    return this.pool;
   }
 
   public async ensureSchema(): Promise<boolean> {
@@ -196,6 +204,71 @@ class PostgresStoreManager {
           );
           CREATE INDEX IF NOT EXISTS idx_ledger_entries_account_created ON ledger_entries (account_id, created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_ledger_entries_journal ON ledger_entries (journal_id);
+
+          CREATE TABLE IF NOT EXISTS journal_transactions (
+            id TEXT PRIMARY KEY,
+            idempotency_key TEXT UNIQUE NOT NULL,
+            tx_type TEXT NOT NULL,
+            reference_id TEXT NOT NULL,
+            description TEXT NOT NULL,
+            created_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_journals_ref ON journal_transactions (reference_id);
+
+          CREATE TABLE IF NOT EXISTS fiat_transactions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            tx_type TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            amount TEXT NOT NULL,
+            status TEXT NOT NULL,
+            reference TEXT,
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_fiat_tx_user_status ON fiat_transactions (user_id, status, created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS crypto_transactions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            tx_type TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            amount TEXT NOT NULL,
+            address TEXT,
+            tx_hash TEXT,
+            status TEXT NOT NULL,
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_crypto_tx_user_status ON crypto_transactions (user_id, status, created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS audit_logs (
+            id TEXT PRIMARY KEY,
+            user_id TEXT,
+            action TEXT NOT NULL,
+            ip_address TEXT,
+            metadata JSONB,
+            created_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS futures_positions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            pair_id TEXT NOT NULL,
+            side TEXT NOT NULL,
+            margin_mode TEXT NOT NULL,
+            leverage INT NOT NULL,
+            size_units TEXT NOT NULL,
+            entry_price_units TEXT NOT NULL,
+            liq_price_units TEXT NOT NULL,
+            margin_locked_units TEXT NOT NULL,
+            realized_pnl_units TEXT NOT NULL,
+            status TEXT NOT NULL,
+            opened_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_futures_pos_user_status ON futures_positions (user_id, status);
         `);
 
         this.ready = true;
@@ -239,12 +312,26 @@ class PostgresStoreManager {
     this.triggerFlushIfHighWatermark();
   }
 
+  public enqueueJournalTransaction(journal: JournalTransaction): void {
+    if (!this.ready) return;
+    this.pendingJournals.set(journal.id, { ...journal });
+    this.triggerFlushIfHighWatermark();
+  }
+
+  public enqueueAuditLog(log: AuditLog): void {
+    if (!this.ready) return;
+    this.pendingAuditLogs.set(log.id, { ...log });
+    this.triggerFlushIfHighWatermark();
+  }
+
   private triggerFlushIfHighWatermark() {
     const totalPending =
       this.pendingOrders.size +
       this.pendingTrades.size +
       this.pendingAccounts.size +
-      this.pendingLedgerEntries.size;
+      this.pendingLedgerEntries.size +
+      this.pendingJournals.size +
+      this.pendingAuditLogs.size;
     if (totalPending >= 200 && !this.isFlushingBatch) {
       void this.flushBatchQueue();
     }
@@ -256,7 +343,9 @@ class PostgresStoreManager {
       this.pendingOrders.size === 0 &&
       this.pendingTrades.size === 0 &&
       this.pendingAccounts.size === 0 &&
-      this.pendingLedgerEntries.size === 0
+      this.pendingLedgerEntries.size === 0 &&
+      this.pendingJournals.size === 0 &&
+      this.pendingAuditLogs.size === 0
     ) {
       return;
     }
@@ -266,19 +355,24 @@ class PostgresStoreManager {
     const tradesBatch = Array.from(this.pendingTrades.values());
     const accountsBatch = Array.from(this.pendingAccounts.values());
     const entriesBatch = Array.from(this.pendingLedgerEntries.values());
+    const journalsBatch = Array.from(this.pendingJournals.values());
+    const auditLogsBatch = Array.from(this.pendingAuditLogs.values());
 
     this.pendingOrders.clear();
     this.pendingTrades.clear();
     this.pendingAccounts.clear();
     this.pendingLedgerEntries.clear();
+    this.pendingJournals.clear();
+    this.pendingAuditLogs.clear();
 
     const client = await this.pool.connect().catch(() => null);
     if (!client) {
-      // Restore batches on transient connect failure
       for (const o of ordersBatch) if (!this.pendingOrders.has(o.id)) this.pendingOrders.set(o.id, o);
       for (const t of tradesBatch) if (!this.pendingTrades.has(t.id)) this.pendingTrades.set(t.id, t);
       for (const a of accountsBatch) if (!this.pendingAccounts.has(a.id)) this.pendingAccounts.set(a.id, a);
       for (const e of entriesBatch) if (!this.pendingLedgerEntries.has(e.id)) this.pendingLedgerEntries.set(e.id, e);
+      for (const j of journalsBatch) if (!this.pendingJournals.has(j.id)) this.pendingJournals.set(j.id, j);
+      for (const l of auditLogsBatch) if (!this.pendingAuditLogs.has(l.id)) this.pendingAuditLogs.set(l.id, l);
       this.isFlushingBatch = false;
       return;
     }
@@ -392,9 +486,51 @@ class PostgresStoreManager {
         );
       }
 
+      if (journalsBatch.length > 0) {
+        await client.query(
+          `INSERT INTO journal_transactions (id, idempotency_key, tx_type, reference_id, description, created_at)
+           SELECT * FROM UNNEST(
+             $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[]
+           )
+           ON CONFLICT (id) DO NOTHING`,
+          [
+            journalsBatch.map(j => j.id),
+            journalsBatch.map(j => j.idempotencyKey),
+            journalsBatch.map(j => j.txType),
+            journalsBatch.map(j => j.referenceId),
+            journalsBatch.map(j => j.description),
+            journalsBatch.map(j => Number(j.createdAt || Date.now())),
+          ]
+        );
+      }
+
+      if (auditLogsBatch.length > 0) {
+        await client.query(
+          `INSERT INTO audit_logs (id, user_id, action, ip_address, metadata, created_at)
+           SELECT * FROM UNNEST(
+             $1::text[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::bigint[]
+           )
+           ON CONFLICT (id) DO NOTHING`,
+          [
+            auditLogsBatch.map(l => l.id),
+            auditLogsBatch.map(l => l.actorId || null),
+            auditLogsBatch.map(l => l.action),
+            auditLogsBatch.map(l => l.ipAddress || null),
+            auditLogsBatch.map(l => JSON.stringify({ resource: l.resource, details: l.details })),
+            auditLogsBatch.map(l => Number(l.createdAt || Date.now())),
+          ]
+        );
+      }
+
       await client.query('COMMIT');
       this.totalBatchesCommitted += 1;
-      this.totalRowsPersisted += accountsBatch.length + ordersBatch.length + tradesBatch.length + entriesBatch.length;
+      this.totalRowsPersisted +=
+        accountsBatch.length +
+        ordersBatch.length +
+        tradesBatch.length +
+        entriesBatch.length +
+        journalsBatch.length +
+        auditLogsBatch.length;
     } catch (err: any) {
       try { await client.query('ROLLBACK'); } catch {}
       this.lastError = err?.message || 'Batch commit error';
@@ -523,12 +659,87 @@ class PostgresStoreManager {
     orders: Order[];
     trades: Trade[];
     accounts: LedgerAccount[];
+    ledgerEntries?: LedgerEntry[];
+    journals?: JournalTransaction[];
+    auditLogs?: AuditLog[];
+    fiatTransactions?: FiatTransaction[];
+    cryptoTransactions?: CryptoTransaction[];
+    futuresPositions?: FuturesPosition[];
   }): Promise<void> {
     if (!this.pool || !this.ready) return;
     for (const a of params.accounts) this.pendingAccounts.set(a.id, { ...a });
     for (const o of params.orders) this.pendingOrders.set(o.id, { ...o });
     for (const t of params.trades) this.pendingTrades.set(t.id, { ...t });
+    for (const e of params.ledgerEntries || []) this.pendingLedgerEntries.set(e.id, { ...e });
+    for (const j of params.journals || []) this.pendingJournals.set(j.id, { ...j });
+    for (const l of params.auditLogs || []) this.pendingAuditLogs.set(l.id, { ...l });
     await this.flushBatchQueue();
+
+    if (params.fiatTransactions && params.fiatTransactions.length > 0) {
+      const f = params.fiatTransactions;
+      await this.pool.query(
+        `INSERT INTO fiat_transactions (id, user_id, tx_type, currency, amount, status, reference, created_at, updated_at)
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::bigint[], $9::bigint[])
+         ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+        [
+          f.map(x => x.id),
+          f.map(x => x.userId),
+          f.map(x => x.type),
+          f.map(() => 'IDR'),
+          f.map(x => String(x.amount)),
+          f.map(x => x.status),
+          f.map(x => x.method || x.accountNumber || null),
+          f.map(x => Number(x.createdAt || Date.now())),
+          f.map(x => Number(x.createdAt || Date.now())),
+        ]
+      ).catch(() => {});
+    }
+
+    if (params.cryptoTransactions && params.cryptoTransactions.length > 0) {
+      const c = params.cryptoTransactions;
+      await this.pool.query(
+        `INSERT INTO crypto_transactions (id, user_id, tx_type, currency, amount, address, tx_hash, status, created_at, updated_at)
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[])
+         ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, tx_hash = EXCLUDED.tx_hash, updated_at = EXCLUDED.updated_at`,
+        [
+          c.map(x => x.id),
+          c.map(x => x.userId),
+          c.map(x => x.type),
+          c.map(x => x.currency),
+          c.map(x => String(x.amount)),
+          c.map(x => x.address || null),
+          c.map(x => x.txHash || null),
+          c.map(x => x.status),
+          c.map(x => Number(x.createdAt || Date.now())),
+          c.map(x => Number(x.createdAt || Date.now())),
+        ]
+      ).catch(() => {});
+    }
+
+    if (params.futuresPositions && params.futuresPositions.length > 0) {
+      const fp = params.futuresPositions;
+      await this.pool.query(
+        `INSERT INTO futures_positions (id, user_id, pair_id, side, margin_mode, leverage, size_units, entry_price_units, liq_price_units, margin_locked_units, realized_pnl_units, status, opened_at, updated_at)
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::int[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::bigint[], $14::bigint[])
+         ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, realized_pnl_units = EXCLUDED.realized_pnl_units, updated_at = EXCLUDED.updated_at`,
+        [
+          fp.map(x => x.id),
+          fp.map(x => x.userId),
+          fp.map(x => x.pairId),
+          fp.map(x => x.side),
+          fp.map(x => x.marginMode),
+          fp.map(x => Number(x.leverage)),
+          fp.map(x => String(x.sizeUnits)),
+          fp.map(x => String(x.entryPriceUnits)),
+          fp.map(x => String(x.liqPriceUnits)),
+          fp.map(x => String(x.marginLockedUnits)),
+          fp.map(x => String(x.realizedPnlUnits || '0')),
+          fp.map(x => x.status),
+          fp.map(x => Number(x.openedAt || Date.now())),
+          fp.map(x => Number(x.updatedAt || Date.now())),
+        ]
+      ).catch(() => {});
+    }
   }
 
   public async shutdown(): Promise<void> {

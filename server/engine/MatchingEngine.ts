@@ -98,6 +98,31 @@ export class MatchingEngineManager {
       throw new Error(`Kuantitas order melebihi batas maksimum: ${pair.maxOrderSize}`);
     }
 
+    // Backpressure guard against unbounded book growth per pair
+    const book = this.getOrderBook(input.pairId);
+    const maxPairOpenOrders = Number(process.env.MAX_BOOK_ORDERS_PER_PAIR || 50_000);
+    if (book.totalOpenOrdersCount >= maxPairOpenOrders && input.orderType === 'LIMIT') {
+      throw new Error(`Antrean order book untuk ${input.pairId} mencapai kapasitas maksimum (${maxPairOpenOrders}). Coba sesaat lagi.`);
+    }
+
+    // Per-order clientOrderId duplicate guard within active resting orders
+    if (input.clientOrderId) {
+      const userOrders = db.ordersByUser.get(input.userId);
+      if (userOrders) {
+        for (const existingId of userOrders) {
+          const ord = db.orders.get(existingId);
+          if (
+            ord &&
+            ord.pairId === input.pairId &&
+            ord.clientOrderId === input.clientOrderId &&
+            (ord.status === 'NEW' || ord.status === 'PARTIALLY_FILLED')
+          ) {
+            throw new Error(`Duplicate clientOrderId detected for active order (${input.clientOrderId})`);
+          }
+        }
+      }
+    }
+
     let priceUnits = 0n;
     if (input.orderType === 'LIMIT') {
       if (!input.price || BigInt(input.price) <= 0n) {
@@ -105,20 +130,19 @@ export class MatchingEngineManager {
       }
       priceUnits = BigInt(input.price);
     } else {
-      // MARKET ORDER: Price estimated from book to lock funds
-      const book = this.getOrderBook(input.pairId);
+      // MARKET ORDER: O(1) top-of-book price estimate for fund locking
       if (input.side === 'BUY') {
-        if (book.asks.length === 0) {
+        const bestAsk = book.bestAskPrice;
+        if (bestAsk === null) {
           throw new Error('Tidak ada likuiditas jual (ask) untuk market order beli saat ini');
         }
-        // Use best ask with 1% slippage buffer to lock quote
-        const bestAsk = BigInt(book.asks[0].price);
         priceUnits = (bestAsk * 101n) / 100n;
       } else {
-        if (book.bids.length === 0) {
+        const bestBid = book.bestBidPrice;
+        if (bestBid === null) {
           throw new Error('Tidak ada likuiditas beli (bid) untuk market order jual saat ini');
         }
-        priceUnits = BigInt(book.bids[0].price);
+        priceUnits = bestBid;
       }
     }
 
@@ -127,7 +151,6 @@ export class MatchingEngineManager {
     let lockedCurrency = '';
 
     if (input.side === 'BUY') {
-      // Buyer pays IDR Quote: lock (Quantity * Price) + Taker Fee
       const quoteVol = PrecisionMath.calculateQuoteAmount(qtyUnits, pair.baseDecimals, priceUnits);
       const estFee = PrecisionMath.calculateFee(quoteVol, pair.takerFeeBps);
       lockedAmount = quoteVol + estFee;
@@ -135,7 +158,6 @@ export class MatchingEngineManager {
 
       LedgerService.lockBalance(input.userId, lockedCurrency, lockedAmount);
     } else {
-      // Seller provides Crypto Base: lock Quantity
       lockedAmount = qtyUnits;
       lockedCurrency = pair.baseCurrency;
 
@@ -163,14 +185,13 @@ export class MatchingEngineManager {
 
     db.orders.set(order.id, order);
 
-    // Dispatch to single-threaded OrderBook
-    const book = this.getOrderBook(input.pairId);
+    // Dispatch to single-writer OrderBook
     let result: MatchResult;
     try {
       result = book.processOrder(order);
     } catch (err) {
       const remLock = BigInt(order.lockedAmount || '0');
-      if (order.status === 'NEW' && order.filledQuantity === '0') {
+      if (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED') {
         order.status = 'CANCELLED';
         order.lockedAmount = '0';
         order.updatedAt = Date.now();

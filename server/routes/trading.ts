@@ -143,9 +143,8 @@ tradingRouter.get('/pairs', async (_req, res) => {
   res.json(enrichedPairs);
 });
 
-// Get Ticker for a pair
+// Get Ticker for a pair (maintained in O(1) by DatabaseStore.recordTradeFor24hStats)
 tradingRouter.get('/ticker/:pairId', (req, res) => {
-  db.recalculatePair24hStats(req.params.pairId);
   const pair = db.tradingPairs.get(req.params.pairId);
   if (!pair) return res.status(404).json({ error: 'Pair tidak ditemukan' });
   res.json(pair);

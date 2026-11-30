@@ -216,11 +216,13 @@ export const TradingBotsView: React.FC<Props> = ({
           reportWebSocketSuccess();
           if (!ws || ws.readyState !== WebSocket.OPEN) return;
           setWsConnected(true);
+          const wsToken = localStorage.getItem('dimonex_auth_token') || undefined;
           ws.send(
             JSON.stringify({
               action: 'subscribe',
               channel: `bots:${user.id}`,
               userId: user.id,
+              token: wsToken,
             })
           );
           ws.send(
@@ -228,6 +230,7 @@ export const TradingBotsView: React.FC<Props> = ({
               action: 'subscribe',
               channel: `orders:${user.id}`,
               userId: user.id,
+              token: wsToken,
             })
           );
         };

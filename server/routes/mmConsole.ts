@@ -32,28 +32,24 @@ import { priceThresholdService } from '../services/PriceThresholdService.js';
 
 export const mmConsoleRouter = Router();
 
-// Middleware: User must be authenticated (User, MM, or Admin)
+// Middleware: User must be authenticated with MM or ADMIN role (fail closed)
 const requireMMOrAdmin = (req: Request, res: Response, next: Function) => {
   const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7);
-    const user = AuthService.authenticateToken(token);
-    if (user) {
-      (req as any).user = user;
-      (req as any).token = token;
-      return next();
-    }
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Otorisasi diperlukan: Token tidak ditemukan' });
   }
-
-  // Graceful fallback for MM Console: use seeded MM operator
-  const mmUser = db.users.get('usr-mm-0000-0000-000000000001') ||
-                 Array.from(db.users.values()).find(u => (u.role || '').toUpperCase() === 'MM' || (u.role || '').toUpperCase() === 'ADMIN');
-  if (mmUser) {
-    (req as any).user = mmUser;
-    return next();
+  const token = authHeader.slice(7);
+  const user = AuthService.authenticateToken(token);
+  if (!user) {
+    return res.status(401).json({ error: 'Sesi tidak valid atau kedaluwarsa' });
   }
-
-  return res.status(401).json({ error: 'Otorisasi diperlukan: Token tidak ditemukan' });
+  const role = (user.role || '').toUpperCase();
+  if (role !== 'MM' && role !== 'ADMIN' && role !== 'SUPERADMIN') {
+    return res.status(403).json({ error: 'Akses ditolak: Memerlukan hak akses Market Maker (MM) atau Administrator (ADMIN)' });
+  }
+  (req as any).user = user;
+  (req as any).token = token;
+  return next();
 };
 
 // Helper: build MM Console overview + botOrderIds in one pass

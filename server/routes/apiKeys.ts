@@ -9,25 +9,51 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { requireAuth } from './auth.js';
+import { getSessionSigningKey } from '../auth/AuthService.js';
 import { db } from '../db/database.js';
+import { redisClient } from '../db/redisClient.js';
 import { ApiKey } from '../db/types.js';
 
 export const apiKeyRouter = Router();
 
+function getApiKeyCipherKey(): Buffer {
+  const master = (process.env.API_KEY_ENCRYPTION_KEY || '').trim() || getSessionSigningKey();
+  return crypto.createHash('sha256').update(`dimonex-apikey-v1:${master}`).digest();
+}
+
+function encryptApiSecret(plaintext: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getApiKeyCipherKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptApiSecret(stored: string): string {
+  if (!stored.startsWith('enc:v1:')) return stored; // Backward-compatible legacy keys
+  const parts = stored.split(':');
+  if (parts.length !== 5) throw new Error('Corrupt encrypted API key');
+  const [, , ivHex, tagHex, ctHex] = parts;
+  const decipher = crypto.createDecipheriv('aes-256-gcm', getApiKeyCipherKey(), Buffer.from(ivHex, 'hex'));
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  return Buffer.concat([decipher.update(Buffer.from(ctHex, 'hex')), decipher.final()]).toString('utf8');
+}
+
 // Middleware to verify HMAC signature for public REST endpoints
-export const requireHmacAuth = (req: Request, res: Response, next: NextFunction) => {
+export const requireHmacAuth = async (req: Request, res: Response, next: NextFunction) => {
   const apiKey = req.headers['x-dimonex-apikey'] as string;
   const signature = req.headers['x-dimonex-signature'] as string;
   const timestamp = req.headers['x-dimonex-timestamp'] as string;
+  const nonce = req.headers['x-dimonex-nonce'] as string | undefined;
 
   if (!apiKey || !signature || !timestamp) {
     return res.status(401).json({ error: 'Header autentikasi HMAC tidak lengkap (X-DIMONEX-APIKEY, X-DIMONEX-SIGNATURE, X-DIMONEX-TIMESTAMP)' });
   }
 
-  // Check timestamp drift (5 seconds window)
+  // Check timestamp drift (30s window)
   const now = Date.now();
   const requestTime = parseInt(timestamp, 10);
-  if (isNaN(requestTime) || Math.abs(now - requestTime) > 30000) {
+  if (!Number.isFinite(requestTime) || Math.abs(now - requestTime) > 30000) {
     return res.status(401).json({ error: 'Permintaan kedaluwarsa atau perbedaan waktu jam (timestamp drift > 30s)' });
   }
 
@@ -53,14 +79,33 @@ export const requireHmacAuth = (req: Request, res: Response, next: NextFunction)
     }
   }
 
-  // Validate HMAC SHA256 signature
-  // Payload string = method + path + timestamp + body
-  const bodyStr = req.body ? JSON.stringify(req.body) : '';
-  const message = `${req.method}${req.originalUrl}${timestamp}${bodyStr}`;
-  const computedSig = crypto.createHmac('sha256', foundKey.secretHash).update(message).digest('hex');
+  let secretPlain = '';
+  try {
+    secretPlain = decryptApiSecret(foundKey.secretHash);
+  } catch {
+    return res.status(401).json({ error: 'API Key tidak dapat didekripsi' });
+  }
 
-  if (computedSig !== signature) {
+  // Validate HMAC SHA256 signature using constant-time comparison
+  const rawBody = typeof (req as any).rawBody === 'string'
+    ? (req as any).rawBody
+    : (req.body && Object.keys(req.body).length > 0 ? JSON.stringify(req.body) : '');
+  const message = nonce
+    ? `${req.method}${req.originalUrl}${timestamp}${nonce}${rawBody}`
+    : `${req.method}${req.originalUrl}${timestamp}${rawBody}`;
+  const computedSig = crypto.createHmac('sha256', secretPlain).update(message).digest('hex');
+
+  const sigBuf = Buffer.from(signature.trim().toLowerCase(), 'utf8');
+  const expBuf = Buffer.from(computedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
     return res.status(401).json({ error: 'Tanda tangan digital HMAC-SHA256 tidak cocok' });
+  }
+
+  // Replay protection across the 30s validity window
+  const replayToken = nonce ? `nonce:${apiKey}:${nonce}` : `sig:${apiKey}:${timestamp}:${computedSig.slice(0, 24)}`;
+  const replayOk = await redisClient.acquireIdempotencyLock(`hmac:${replayToken}`, 35_000);
+  if (!replayOk) {
+    return res.status(409).json({ error: 'Permintaan duplikat/replay terdeteksi' });
   }
 
   const user = db.users.get(foundKey.userId);
@@ -86,7 +131,7 @@ apiKeyRouter.post('/create', requireAuth, (req, res) => {
       id: crypto.randomUUID(),
       userId: user.id,
       keyId,
-      secretHash: secretKey,
+      secretHash: encryptApiSecret(secretKey),
       label: label || 'Trading Bot Key',
       permissions: permissions || ['read', 'trade'],
       ipWhitelist: ipWhitelist || '',
@@ -95,6 +140,7 @@ apiKeyRouter.post('/create', requireAuth, (req, res) => {
     };
 
     db.apiKeys.set(newKey.id, newKey);
+    db.scheduleSave();
 
     res.json({
       success: true,

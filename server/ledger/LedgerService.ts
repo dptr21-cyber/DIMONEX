@@ -137,6 +137,7 @@ export class LedgerService {
 
     db.journalTransactions.set(journal.id, journal);
     db.journalIdempotencyIndex.set(req.idempotencyKey, journal.id);
+    postgresStore.enqueueJournalTransaction(journal);
     db.ledgerEntries.push(...createdEntries);
     for (const entry of createdEntries) {
       postgresStore.enqueueLedgerEntry(entry);
@@ -181,10 +182,13 @@ export class LedgerService {
   }
 
   /**
-   * Lock balance for placing a new order.
-   * Moves amount from BalanceAvailable to BalanceLocked.
+   * Lock balance for placing a new order or withdrawal.
+   * Moves amount from BalanceAvailable to BalanceLocked and enqueues PG persistence.
    */
   static lockBalance(userId: string, currency: string, amountUnits: bigint): void {
+    if (amountUnits <= 0n) {
+      throw new Error(`Lock amount must be strictly positive: got ${amountUnits}`);
+    }
     const userAcc = db.createOrGetAccount(userId, currency);
     const avail = BigInt(userAcc.balanceAvailable);
     const locked = BigInt(userAcc.balanceLocked);
@@ -197,14 +201,16 @@ export class LedgerService {
     userAcc.balanceLocked = (locked + amountUnits).toString();
     userAcc.version += 1;
     userAcc.updatedAt = Date.now();
+    db.ledgerAccounts.set(userAcc.id, userAcc);
     db.scheduleSave();
   }
 
   /**
    * Unlock balance when cancelling an order or after remaining IOC.
-   * Moves amount from BalanceLocked back to BalanceAvailable.
+   * Moves amount from BalanceLocked back to BalanceAvailable and enqueues PG persistence.
    */
   static unlockBalance(userId: string, currency: string, amountUnits: bigint): void {
+    if (amountUnits <= 0n) return;
     const userAcc = db.createOrGetAccount(userId, currency);
     const avail = BigInt(userAcc.balanceAvailable);
     const locked = BigInt(userAcc.balanceLocked);
@@ -217,6 +223,7 @@ export class LedgerService {
     userAcc.balanceLocked = (locked - amountUnits).toString();
     userAcc.version += 1;
     userAcc.updatedAt = Date.now();
+    db.ledgerAccounts.set(userAcc.id, userAcc);
     db.scheduleSave();
   }
 
@@ -232,7 +239,111 @@ export class LedgerService {
   }
 
   /**
-   * Settle a trade match between Maker and Taker atomically.
+   * Settle a completed withdrawal by consuming locked funds and crediting external hot wallet clearing.
+   */
+  static settleLockedWithdrawal(params: {
+    userId: string;
+    currency: string;
+    amountUnits: bigint;
+    referenceId: string;
+    idempotencyKey: string;
+    description?: string;
+  }): void {
+    const { userId, currency, amountUnits, referenceId, idempotencyKey, description } = params;
+    if (amountUnits <= 0n) throw new Error('Withdrawal amount must be positive');
+    if (db.journalIdempotencyIndex.has(idempotencyKey)) return;
+
+    const userAcc = db.createOrGetAccount(userId, currency);
+    const hotWalletAcc = db.createOrGetAccount(SYSTEM_HOT_WALLET_ID, currency);
+    const locked = BigInt(userAcc.balanceLocked);
+    if (locked < amountUnits) {
+      throw new Error(`Insufficient locked balance for withdrawal settlement: locked ${locked}, required ${amountUnits} ${currency}`);
+    }
+
+    const now = Date.now();
+    userAcc.balanceLocked = (locked - amountUnits).toString();
+    userAcc.version += 1;
+    userAcc.updatedAt = now;
+
+    hotWalletAcc.balanceAvailable = (BigInt(hotWalletAcc.balanceAvailable) + amountUnits).toString();
+    hotWalletAcc.version += 1;
+    hotWalletAcc.updatedAt = now;
+
+    db.ledgerAccounts.set(userAcc.id, userAcc);
+    db.ledgerAccounts.set(hotWalletAcc.id, hotWalletAcc);
+
+    const journalId = crypto.randomUUID();
+    const journal: JournalTransaction = {
+      id: journalId,
+      idempotencyKey,
+      txType: 'WITHDRAW',
+      referenceId,
+      description: description || `Withdrawal settled ${amountUnits} ${currency} for user ${userId}`,
+      createdAt: now,
+    };
+    const entries: LedgerEntry[] = [
+      {
+        id: crypto.randomUUID(),
+        journalId,
+        accountId: userAcc.id,
+        entryType: 'DEBIT',
+        amount: amountUnits.toString(),
+        balanceAfter: (BigInt(userAcc.balanceAvailable) + BigInt(userAcc.balanceLocked)).toString(),
+        createdAt: now,
+      },
+      {
+        id: crypto.randomUUID(),
+        journalId,
+        accountId: hotWalletAcc.id,
+        entryType: 'CREDIT',
+        amount: amountUnits.toString(),
+        balanceAfter: (BigInt(hotWalletAcc.balanceAvailable) + BigInt(hotWalletAcc.balanceLocked)).toString(),
+        createdAt: now,
+      },
+    ];
+    db.journalTransactions.set(journal.id, journal);
+    db.journalIdempotencyIndex.set(idempotencyKey, journal.id);
+    postgresStore.enqueueJournalTransaction(journal);
+    db.ledgerEntries.push(...entries);
+    for (const entry of entries) {
+      postgresStore.enqueueLedgerEntry(entry);
+    }
+    db.scheduleSave();
+  }
+
+  /**
+   * Refund a rejected/failed withdrawal from balanceLocked back to balanceAvailable.
+   */
+  static refundLockedWithdrawal(params: {
+    userId: string;
+    currency: string;
+    amountUnits: bigint;
+    referenceId: string;
+    idempotencyKey: string;
+    description?: string;
+  }): void {
+    const { userId, currency, amountUnits, referenceId, idempotencyKey, description } = params;
+    if (amountUnits <= 0n) throw new Error('Refund amount must be positive');
+    if (db.journalIdempotencyIndex.has(idempotencyKey)) return;
+
+    this.unlockBalanceUpToLocked(userId, currency, amountUnits);
+    const now = Date.now();
+    const journal: JournalTransaction = {
+      id: crypto.randomUUID(),
+      idempotencyKey,
+      txType: 'ORDER_UNLOCK',
+      referenceId,
+      description: description || `Withdrawal rejected/refunded ${amountUnits} ${currency} for user ${userId}`,
+      createdAt: now,
+    };
+    db.journalTransactions.set(journal.id, journal);
+    db.journalIdempotencyIndex.set(idempotencyKey, journal.id);
+    postgresStore.enqueueJournalTransaction(journal);
+    db.scheduleSave();
+  }
+
+  /**
+   * Settle a trade match between Maker and Taker atomically with snapshot rollback and immutable LedgerEntry logs.
    */
   static settleTrade(params: {
     tradeId: string;
@@ -265,6 +376,11 @@ export class LedgerService {
       takerLockedSliceUnits
     } = params;
 
+    const idempKey = `trade-settle-${tradeId}`;
+    if (db.journalIdempotencyIndex.has(idempKey)) {
+      return;
+    }
+
     // Accounts involved
     const makerBaseAcc = db.createOrGetAccount(makerUserId, baseCurrency);
     const makerQuoteAcc = db.createOrGetAccount(makerUserId, quoteCurrency);
@@ -272,161 +388,197 @@ export class LedgerService {
     const takerQuoteAcc = db.createOrGetAccount(takerUserId, quoteCurrency);
     const feeQuoteAcc = db.createOrGetAccount(SYSTEM_FEE_ID, quoteCurrency);
 
-    if (makerSide === 'BUY') {
-      // Maker was buying Base, paying Quote (already locked quote + est takerFee)
-      // Taker is selling Base, receiving Quote (already locked base)
+    const uniqueAccounts = Array.from(
+      new Set([makerBaseAcc, makerQuoteAcc, takerBaseAcc, takerQuoteAcc, feeQuoteAcc])
+    );
+    const snapshots = uniqueAccounts.map(acc => ({
+      acc,
+      balanceAvailable: acc.balanceAvailable,
+      balanceLocked: acc.balanceLocked,
+      totalBefore: BigInt(acc.balanceAvailable) + BigInt(acc.balanceLocked),
+      version: acc.version,
+      updatedAt: acc.updatedAt,
+    }));
 
-      // 1. Release Maker's locked quote slice & settle exact Maker cost (quoteVolume + makerFee):
-      const makerQuoteLocked = BigInt(makerQuoteAcc.balanceLocked);
-      const totalMakerCost = quoteVolumeUnits + makerFeeUnits;
+    try {
+      if (makerSide === 'BUY') {
+        // 1. Release Maker's locked quote slice & settle exact Maker cost (quoteVolume + makerFee):
+        const makerQuoteLocked = BigInt(makerQuoteAcc.balanceLocked);
+        const totalMakerCost = quoteVolumeUnits + makerFeeUnits;
 
-      if (makerLockedSliceUnits !== undefined) {
-        const releaseFromLocked = makerLockedSliceUnits <= makerQuoteLocked ? makerLockedSliceUnits : makerQuoteLocked;
-        makerQuoteAcc.balanceLocked = (makerQuoteLocked - releaseFromLocked).toString();
+        if (makerLockedSliceUnits !== undefined) {
+          const releaseFromLocked = makerLockedSliceUnits <= makerQuoteLocked ? makerLockedSliceUnits : makerQuoteLocked;
+          makerQuoteAcc.balanceLocked = (makerQuoteLocked - releaseFromLocked).toString();
 
-        if (releaseFromLocked >= totalMakerCost) {
-          const refund = releaseFromLocked - totalMakerCost;
-          if (refund > 0n) {
-            makerQuoteAcc.balanceAvailable = (BigInt(makerQuoteAcc.balanceAvailable) + refund).toString();
+          if (releaseFromLocked >= totalMakerCost) {
+            const refund = releaseFromLocked - totalMakerCost;
+            if (refund > 0n) {
+              makerQuoteAcc.balanceAvailable = (BigInt(makerQuoteAcc.balanceAvailable) + refund).toString();
+            }
+          } else {
+            const shortfall = totalMakerCost - releaseFromLocked;
+            const makerAvail = BigInt(makerQuoteAcc.balanceAvailable);
+            if (makerAvail >= shortfall) {
+              makerQuoteAcc.balanceAvailable = (makerAvail - shortfall).toString();
+            } else {
+              const remLocked = BigInt(makerQuoteAcc.balanceLocked);
+              if (makerAvail + remLocked >= shortfall) {
+                makerQuoteAcc.balanceAvailable = '0';
+                makerQuoteAcc.balanceLocked = (remLocked - (shortfall - makerAvail)).toString();
+              } else {
+                throw new Error('Maker insufficient quote balance during trade settlement');
+              }
+            }
           }
         } else {
-          const shortfall = totalMakerCost - releaseFromLocked;
-          const makerAvail = BigInt(makerQuoteAcc.balanceAvailable);
-          if (makerAvail >= shortfall) {
-            makerQuoteAcc.balanceAvailable = (makerAvail - shortfall).toString();
-          } else {
-            const remLocked = BigInt(makerQuoteAcc.balanceLocked);
-            if (makerAvail + remLocked >= shortfall) {
-              makerQuoteAcc.balanceAvailable = '0';
-              makerQuoteAcc.balanceLocked = (remLocked - (shortfall - makerAvail)).toString();
-            } else {
-              throw new Error('Maker insufficient quote balance during trade settlement');
+          if (makerQuoteLocked < quoteVolumeUnits) {
+            throw new Error('Maker locked quote balance underflow during trade settlement');
+          }
+          makerQuoteAcc.balanceLocked = (makerQuoteLocked - quoteVolumeUnits).toString();
+          if (makerFeeUnits > 0n) {
+            const makerAvail = BigInt(makerQuoteAcc.balanceAvailable);
+            if (makerAvail >= makerFeeUnits) {
+              makerQuoteAcc.balanceAvailable = (makerAvail - makerFeeUnits).toString();
             }
           }
         }
-      } else {
-        if (makerQuoteLocked < quoteVolumeUnits) {
-          throw new Error('Maker locked quote balance underflow during trade settlement');
-        }
-        makerQuoteAcc.balanceLocked = (makerQuoteLocked - quoteVolumeUnits).toString();
-        if (makerFeeUnits > 0n) {
-          const makerAvail = BigInt(makerQuoteAcc.balanceAvailable);
-          if (makerAvail >= makerFeeUnits) {
-            makerQuoteAcc.balanceAvailable = (makerAvail - makerFeeUnits).toString();
+
+        // 2. Transfer Base: Taker -> Maker (deduct from Taker's LOCKED balance FIRST)
+        const takerBaseLocked = BigInt(takerBaseAcc.balanceLocked);
+        if (takerBaseLocked >= matchQuantityUnits) {
+          takerBaseAcc.balanceLocked = (takerBaseLocked - matchQuantityUnits).toString();
+        } else {
+          const rem = matchQuantityUnits - takerBaseLocked;
+          const takerBaseAvail = BigInt(takerBaseAcc.balanceAvailable);
+          if (takerBaseAvail < rem) {
+            throw new Error('Taker insufficient base balance');
           }
+          takerBaseAcc.balanceLocked = '0';
+          takerBaseAcc.balanceAvailable = (takerBaseAvail - rem).toString();
         }
-      }
+        // Credit Maker Base:
+        makerBaseAcc.balanceAvailable = (BigInt(makerBaseAcc.balanceAvailable) + matchQuantityUnits).toString();
 
-      // 2. Transfer Base: Taker -> Maker (deduct from Taker's LOCKED balance FIRST)
-      const takerBaseLocked = BigInt(takerBaseAcc.balanceLocked);
-      if (takerBaseLocked >= matchQuantityUnits) {
-        takerBaseAcc.balanceLocked = (takerBaseLocked - matchQuantityUnits).toString();
+        // 3. Transfer Quote: Maker -> Taker (minus taker fee) & Fee Collector
+        const netTakerQuote = quoteVolumeUnits > takerFeeUnits ? quoteVolumeUnits - takerFeeUnits : 0n;
+        if (netTakerQuote > 0n) {
+          takerQuoteAcc.balanceAvailable = (BigInt(takerQuoteAcc.balanceAvailable) + netTakerQuote).toString();
+        }
+
+        // Collect fees into exchange revenue account
+        const totalFee = makerFeeUnits + takerFeeUnits;
+        if (totalFee > 0n) {
+          feeQuoteAcc.balanceAvailable = (BigInt(feeQuoteAcc.balanceAvailable) + totalFee).toString();
+        }
       } else {
-        const rem = matchQuantityUnits - takerBaseLocked;
-        const takerBaseAvail = BigInt(takerBaseAcc.balanceAvailable);
-        if (takerBaseAvail < rem) {
-          throw new Error('Taker insufficient base balance');
+        // Maker was SELLING Base (already locked base)
+        // Taker is BUYING Base, paying Quote (already locked quote + est takerFee)
+
+        // 1. Release Maker's locked Base:
+        const makerBaseLocked = BigInt(makerBaseAcc.balanceLocked);
+        if (makerBaseLocked < matchQuantityUnits) {
+          throw new Error('Maker locked base balance underflow during settlement');
         }
-        takerBaseAcc.balanceLocked = '0';
-        takerBaseAcc.balanceAvailable = (takerBaseAvail - rem).toString();
-      }
-      // Credit Maker Base:
-      makerBaseAcc.balanceAvailable = (BigInt(makerBaseAcc.balanceAvailable) + matchQuantityUnits).toString();
+        makerBaseAcc.balanceLocked = (makerBaseLocked - matchQuantityUnits).toString();
 
-      // 3. Transfer Quote: Maker -> Taker (minus taker fee) & Fee Collector
-      const netTakerQuote = quoteVolumeUnits > takerFeeUnits ? quoteVolumeUnits - takerFeeUnits : 0n;
-      if (netTakerQuote > 0n) {
-        takerQuoteAcc.balanceAvailable = (BigInt(takerQuoteAcc.balanceAvailable) + netTakerQuote).toString();
-      }
+        // 2. Transfer Base to Taker:
+        takerBaseAcc.balanceAvailable = (BigInt(takerBaseAcc.balanceAvailable) + matchQuantityUnits).toString();
 
-      // Collect fees into exchange revenue account
-      const totalFee = makerFeeUnits + takerFeeUnits;
-      if (totalFee > 0n) {
-        feeQuoteAcc.balanceAvailable = (BigInt(feeQuoteAcc.balanceAvailable) + totalFee).toString();
-      }
+        // 3. Deduct Quote from Taker (deduct from LOCKED balance FIRST, refund unused fee/price improvement):
+        const totalTakerCost = quoteVolumeUnits + takerFeeUnits;
+        const takerLocked = BigInt(takerQuoteAcc.balanceLocked);
 
-    } else {
-      // Maker was SELLING Base (already locked base)
-      // Taker is BUYING Base, paying Quote (already locked quote + est takerFee)
+        if (takerLockedSliceUnits !== undefined) {
+          const releaseFromLocked = takerLockedSliceUnits <= takerLocked ? takerLockedSliceUnits : takerLocked;
+          takerQuoteAcc.balanceLocked = (takerLocked - releaseFromLocked).toString();
 
-      // 1. Release Maker's locked Base:
-      const makerBaseLocked = BigInt(makerBaseAcc.balanceLocked);
-      if (makerBaseLocked < matchQuantityUnits) {
-        throw new Error('Maker locked base balance underflow during settlement');
-      }
-      makerBaseAcc.balanceLocked = (makerBaseLocked - matchQuantityUnits).toString();
-
-      // 2. Transfer Base to Taker:
-      takerBaseAcc.balanceAvailable = (BigInt(takerBaseAcc.balanceAvailable) + matchQuantityUnits).toString();
-
-      // 3. Deduct Quote from Taker (deduct from LOCKED balance FIRST, refund unused fee/price improvement):
-      const totalTakerCost = quoteVolumeUnits + takerFeeUnits;
-      const takerLocked = BigInt(takerQuoteAcc.balanceLocked);
-
-      if (takerLockedSliceUnits !== undefined) {
-        const releaseFromLocked = takerLockedSliceUnits <= takerLocked ? takerLockedSliceUnits : takerLocked;
-        takerQuoteAcc.balanceLocked = (takerLocked - releaseFromLocked).toString();
-
-        if (releaseFromLocked >= totalTakerCost) {
-          const refund = releaseFromLocked - totalTakerCost;
-          if (refund > 0n) {
-            takerQuoteAcc.balanceAvailable = (BigInt(takerQuoteAcc.balanceAvailable) + refund).toString();
+          if (releaseFromLocked >= totalTakerCost) {
+            const refund = releaseFromLocked - totalTakerCost;
+            if (refund > 0n) {
+              takerQuoteAcc.balanceAvailable = (BigInt(takerQuoteAcc.balanceAvailable) + refund).toString();
+            }
+          } else {
+            const shortfall = totalTakerCost - releaseFromLocked;
+            const takerQuoteAvail = BigInt(takerQuoteAcc.balanceAvailable);
+            if (takerQuoteAvail >= shortfall) {
+              takerQuoteAcc.balanceAvailable = (takerQuoteAvail - shortfall).toString();
+            } else {
+              const remLocked = BigInt(takerQuoteAcc.balanceLocked);
+              if (takerQuoteAvail + remLocked >= shortfall) {
+                takerQuoteAcc.balanceAvailable = '0';
+                takerQuoteAcc.balanceLocked = (remLocked - (shortfall - takerQuoteAvail)).toString();
+              } else {
+                throw new Error('Taker insufficient quote balance during settlement');
+              }
+            }
           }
         } else {
-          const shortfall = totalTakerCost - releaseFromLocked;
-          const takerQuoteAvail = BigInt(takerQuoteAcc.balanceAvailable);
-          if (takerQuoteAvail >= shortfall) {
-            takerQuoteAcc.balanceAvailable = (takerQuoteAvail - shortfall).toString();
+          if (takerLocked >= totalTakerCost) {
+            takerQuoteAcc.balanceLocked = (takerLocked - totalTakerCost).toString();
           } else {
-            const remLocked = BigInt(takerQuoteAcc.balanceLocked);
-            if (takerQuoteAvail + remLocked >= shortfall) {
-              takerQuoteAcc.balanceAvailable = '0';
-              takerQuoteAcc.balanceLocked = (remLocked - (shortfall - takerQuoteAvail)).toString();
-            } else {
+            const rem = totalTakerCost - takerLocked;
+            const takerQuoteAvail = BigInt(takerQuoteAcc.balanceAvailable);
+            if (takerQuoteAvail < rem) {
               throw new Error('Taker insufficient quote balance during settlement');
             }
+            takerQuoteAcc.balanceLocked = '0';
+            takerQuoteAcc.balanceAvailable = (takerQuoteAvail - rem).toString();
           }
         }
-      } else {
-        if (takerLocked >= totalTakerCost) {
-          takerQuoteAcc.balanceLocked = (takerLocked - totalTakerCost).toString();
-        } else {
-          const rem = totalTakerCost - takerLocked;
-          const takerQuoteAvail = BigInt(takerQuoteAcc.balanceAvailable);
-          if (takerQuoteAvail < rem) {
-            throw new Error('Taker insufficient quote balance during settlement');
-          }
-          takerQuoteAcc.balanceLocked = '0';
-          takerQuoteAcc.balanceAvailable = (takerQuoteAvail - rem).toString();
+
+        // 4. Credit Quote to Maker (minus maker fee):
+        const netMakerQuote = quoteVolumeUnits > makerFeeUnits ? quoteVolumeUnits - makerFeeUnits : 0n;
+        if (netMakerQuote > 0n) {
+          makerQuoteAcc.balanceAvailable = (BigInt(makerQuoteAcc.balanceAvailable) + netMakerQuote).toString();
+        }
+
+        // Collect fees
+        const totalFee = makerFeeUnits + takerFeeUnits;
+        if (totalFee > 0n) {
+          feeQuoteAcc.balanceAvailable = (BigInt(feeQuoteAcc.balanceAvailable) + totalFee).toString();
         }
       }
-
-      // 4. Credit Quote to Maker (minus maker fee):
-      const netMakerQuote = quoteVolumeUnits > makerFeeUnits ? quoteVolumeUnits - makerFeeUnits : 0n;
-      if (netMakerQuote > 0n) {
-        makerQuoteAcc.balanceAvailable = (BigInt(makerQuoteAcc.balanceAvailable) + netMakerQuote).toString();
+    } catch (err) {
+      for (const snap of snapshots) {
+        snap.acc.balanceAvailable = snap.balanceAvailable;
+        snap.acc.balanceLocked = snap.balanceLocked;
+        snap.acc.version = snap.version;
+        snap.acc.updatedAt = snap.updatedAt;
       }
+      throw err;
+    }
 
-      // Collect fees
-      const totalFee = makerFeeUnits + takerFeeUnits;
-      if (totalFee > 0n) {
-        feeQuoteAcc.balanceAvailable = (BigInt(feeQuoteAcc.balanceAvailable) + totalFee).toString();
+    // Update timestamps, versions, TrackedMap PostgreSQL enqueue, and immutable double-entry LedgerEntry rows
+    const now = Date.now();
+    const journalId = crypto.randomUUID();
+    const createdEntries: LedgerEntry[] = [];
+
+    for (const snap of snapshots) {
+      const acc = snap.acc;
+      acc.version += 1;
+      acc.updatedAt = now;
+      db.ledgerAccounts.set(acc.id, acc);
+
+      const totalAfter = BigInt(acc.balanceAvailable) + BigInt(acc.balanceLocked);
+      const netDelta = totalAfter - snap.totalBefore;
+      if (netDelta !== 0n) {
+        const entry: LedgerEntry = {
+          id: crypto.randomUUID(),
+          journalId,
+          accountId: acc.id,
+          entryType: netDelta > 0n ? 'CREDIT' : 'DEBIT',
+          amount: (netDelta > 0n ? netDelta : -netDelta).toString(),
+          balanceAfter: totalAfter.toString(),
+          createdAt: now,
+        };
+        createdEntries.push(entry);
       }
     }
 
-    // Update timestamps & versions (deduplicate accounts for self-trades)
-    const now = Date.now();
-    const uniqueAccounts = new Set([makerBaseAcc, makerQuoteAcc, takerBaseAcc, takerQuoteAcc, feeQuoteAcc]);
-    uniqueAccounts.forEach(acc => {
-      acc.version += 1;
-      acc.updatedAt = now;
-    });
-
     // Record Journal Transaction
-    const journalId = crypto.randomUUID();
     const journal: JournalTransaction = {
       id: journalId,
-      idempotencyKey: `trade-settle-${tradeId}`,
+      idempotencyKey: idempKey,
       txType: 'TRADE_SETTLEMENT',
       referenceId: tradeId,
       description: `Trade settlement ${matchQuantityUnits} units @ ${params.matchPriceUnits}`,
@@ -434,6 +586,13 @@ export class LedgerService {
     };
     db.journalTransactions.set(journal.id, journal);
     db.journalIdempotencyIndex.set(journal.idempotencyKey, journal.id);
+    postgresStore.enqueueJournalTransaction(journal);
+    if (createdEntries.length > 0) {
+      db.ledgerEntries.push(...createdEntries);
+      for (const entry of createdEntries) {
+        postgresStore.enqueueLedgerEntry(entry);
+      }
+    }
   }
 
   /**

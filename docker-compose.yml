@@ -3,6 +3,8 @@ services:
     image: postgres:16-alpine
     container_name: dimonex-postgres
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-dimonex}
       POSTGRES_USER: ${POSTGRES_USER:-dimonex}
@@ -11,11 +13,17 @@ services:
     command:
       - postgres
       - -c
-      - shared_buffers=256MB
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=3GB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - wal_buffers=16MB
+      - -c
+      - work_mem=16MB
       - -c
       - max_connections=200
-      - -c
-      - work_mem=8MB
       - -c
       - synchronous_commit=on
     volumes:
@@ -31,12 +39,14 @@ services:
     image: redis:7-alpine
     container_name: dimonex-redis
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
     command:
       - redis-server
       - --appendonly
       - "yes"
       - --maxmemory
-      - 512mb
+      - 1024mb
       - --maxmemory-policy
       - allkeys-lru
       - --requirepass
@@ -60,6 +70,13 @@ services:
     environment:
       NODE_ENV: production
       PORT: "3000"
+      NODE_OPTIONS: "--max-old-space-size=3072"
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set in .env}
+      API_KEY_ENCRYPTION_KEY: ${API_KEY_ENCRYPTION_KEY:-}
+      ALLOW_SIMULATED_DEPOSITS: ${ALLOW_SIMULATED_DEPOSITS:-false}
+      DISABLE_DEV_SEED: ${DISABLE_DEV_SEED:-true}
+      ENABLE_DISK_MIRROR: ${ENABLE_DISK_MIRROR:-true}
+      MAX_BOOK_ORDERS_PER_PAIR: ${MAX_BOOK_ORDERS_PER_PAIR:-50000}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-dimonex}

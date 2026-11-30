@@ -14,8 +14,19 @@ import { vipRewardsService } from '../services/rewards/VipRewardsService.js';
 // Base32 character set for RFC-3548 / RFC-6238 TOTP
 const BASE32_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
-// Persistent HMAC Secret for stateless serverless sessions across Vercel instances
-const SESSION_SECRET = process.env.SESSION_SECRET || 'dimonex-stateless-hmac-secret-v1-production-2026';
+// Cryptographic HMAC Secret for session tokens (prefer env var; never use predictable static secret)
+const SESSION_SECRET: string = (() => {
+  const configured = (process.env.SESSION_SECRET || '').trim();
+  if (configured.length >= 32) return configured;
+  if (process.env.NODE_ENV === 'production') {
+    console.warn('[DIMONEX Auth] WARNING: SESSION_SECRET is unset or <32 chars; generating ephemeral runtime key (tokens will not survive restarts).');
+  }
+  return configured || crypto.randomBytes(32).toString('hex');
+})();
+
+export function getSessionSigningKey(): string {
+  return SESSION_SECRET;
+}
 
 // Blocked disposable / spam / bot email domains for registration
 export const BLOCKED_REGISTRATION_DOMAINS: readonly string[] = [
@@ -278,9 +289,15 @@ export class AuthService {
       throw new Error(`Akun terkunci sementara karena percobaan gagal berulang. Coba lagi dalam ${waitMinutes} menit.`);
     }
 
-    // Verify Password
+    // Verify Password (constant-time comparison)
     const computedHash = db.hashPassword(password, targetUser.passwordSalt);
-    if (computedHash !== targetUser.passwordHash) {
+    const computedBuf = Buffer.from(computedHash, 'hex');
+    const storedBuf = Buffer.from(targetUser.passwordHash || '', 'hex');
+    const passwordMatches =
+      computedBuf.length > 0 &&
+      computedBuf.length === storedBuf.length &&
+      crypto.timingSafeEqual(computedBuf, storedBuf);
+    if (!passwordMatches) {
       targetUser.failedLoginAttempts += 1;
       if (targetUser.failedLoginAttempts >= 5) {
         targetUser.lockedUntil = now + 15 * 60 * 1000; // 15 mins lock
@@ -337,38 +354,12 @@ export class AuthService {
                 user = db.users.get(payload.userId);
               }
 
-              // If user exists and is active, return safe user
+              // Fail closed: never auto-provision missing accounts from token claims
               if (user && user.status === 'active') {
                 const { passwordHash, passwordSalt, ...safeUser } = user;
                 return safeUser;
               }
-
-              // If user was created in another serverless instance and not yet on this instance's disk,
-              // safely rehydrate active user state into in-memory store
-              if (!user && payload.email) {
-                const salt = db.generateSalt();
-                const rehydratedUser: User = {
-                  id: payload.userId,
-                  email: payload.email,
-                  passwordHash: '',
-                  passwordSalt: salt,
-                  role: (payload.role as any) || 'user',
-                  status: 'active',
-                  isTotpEnabled: false,
-                  failedLoginAttempts: 0,
-                  createdAt: payload.iat || Date.now(),
-                  updatedAt: Date.now()
-                };
-                db.users.set(rehydratedUser.id, rehydratedUser);
-                db.createOrGetAccount(rehydratedUser.id, 'IDR', '0');
-                db.createOrGetAccount(rehydratedUser.id, 'BTC', '0');
-                db.createOrGetAccount(rehydratedUser.id, 'ETH', '0');
-                db.createOrGetAccount(rehydratedUser.id, 'USDT', '0');
-                db.saveToDisk();
-
-                const { passwordHash, passwordSalt, ...safeUser } = rehydratedUser;
-                return safeUser;
-              }
+              return null;
             }
           }
         } catch {

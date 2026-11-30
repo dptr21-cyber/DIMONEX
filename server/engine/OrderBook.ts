@@ -3,17 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  * 
  * OrderBook.ts
- * High-performance In-Memory Single-Threaded Order Book per pair for DIMONEX.
- * Features:
- * - Price-Time Priority (FIFO at same price level)
- * - Limit & Market orders
- * - Time-In-Force: GTC (Good-Til-Cancelled) & IOC (Immediate-Or-Cancel)
- * - Configurable Self-Trade Policy (ALLOW_WASH default, or CANCEL_MAKER / CANCEL_TAKER / REJECT_BOTH)
- * - Atomic Event Sourcing WAL (replayable)
+ * High-Performance In-Memory Single-Writer Order Book per pair for DIMONEX.
+ * Data Structures:
+ * - Price-Level Maps (`Map<bigint, PriceLevel>`) with Intrusive Doubly-Linked FIFO Queues
+ * - Binary-Searched Sorted Price Vectors (`bidPrices` DESC, `askPrices` ASC) for O(1) top-of-book
+ * - `orderIndex` Hash Map (`Map<string, BookNode>`) for O(1) order lookup & cancellation
+ * - Dirty price-level tracking for incremental L2 WebSocket deltas without scanning the full book
+ * - Configurable Self-Trade Policy & Event-Sourced WAL
  */
 
 import crypto from 'crypto';
-import { Order, Trade, TradingPair, OrderSide, OrderStatus } from '../db/types.js';
+import { Order, Trade, TradingPair, OrderSide } from '../db/types.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { LedgerService } from '../ledger/LedgerService.js';
 import { db } from '../db/database.js';
@@ -47,15 +47,48 @@ export interface EngineEvent {
   timestamp: number;
 }
 
+export interface DepthDeltas {
+  sequence: number;
+  bids: [string, string][];
+  asks: [string, string][];
+}
+
+interface BookNode {
+  order: Order;
+  priceUnits: bigint;
+  side: OrderSide;
+  prev: BookNode | null;
+  next: BookNode | null;
+  level: PriceLevel;
+}
+
+interface PriceLevel {
+  priceUnits: bigint;
+  priceStr: string;
+  head: BookNode | null;
+  tail: BookNode | null;
+  totalRemainingQty: bigint;
+  count: number;
+}
+
 export class OrderBook {
   pairId: string;
   pairConfig: TradingPair;
-  
-  // Sorted arrays:
-  // Bids: Sorted by Price DESCENDING, then timestamp ASCENDING
-  bids: Order[] = [];
-  // Asks: Sorted by Price ASCENDING, then timestamp ASCENDING
-  asks: Order[] = [];
+
+  // Intrusive price-level maps & sorted price indices
+  private bidLevels: Map<bigint, PriceLevel> = new Map();
+  private askLevels: Map<bigint, PriceLevel> = new Map();
+  private bidPrices: bigint[] = []; // Descending (highest bid at index 0)
+  private askPrices: bigint[] = []; // Ascending (lowest ask at index 0)
+  private orderIndex: Map<string, BookNode> = new Map();
+
+  // Cached flat views invalidated only on book mutation for backward-compatible readers
+  private bidsCache: Order[] | null = null;
+  private asksCache: Order[] | null = null;
+
+  // Dirty price-level trackers for incremental L2 delta streaming
+  private dirtyBidPrices: Set<bigint> = new Set();
+  private dirtyAskPrices: Set<bigint> = new Set();
 
   eventSequence = 0;
   eventLog: EngineEvent[] = [];
@@ -63,6 +96,253 @@ export class OrderBook {
   constructor(pairConfig: TradingPair) {
     this.pairId = pairConfig.id;
     this.pairConfig = pairConfig;
+  }
+
+  private invalidateCache(side?: OrderSide) {
+    if (!side || side === 'BUY') this.bidsCache = null;
+    if (!side || side === 'SELL') this.asksCache = null;
+  }
+
+  private markPriceDirty(side: OrderSide, priceUnits: bigint) {
+    if (side === 'BUY') this.dirtyBidPrices.add(priceUnits);
+    else this.dirtyAskPrices.add(priceUnits);
+  }
+
+  /**
+   * Backward-compatible flat array getters (cached between mutations).
+   */
+  get bids(): Order[] {
+    if (this.bidsCache !== null) return this.bidsCache;
+    const out: Order[] = [];
+    for (let i = 0; i < this.bidPrices.length; i++) {
+      const lvl = this.bidLevels.get(this.bidPrices[i]);
+      let cur = lvl?.head || null;
+      while (cur) {
+        out.push(cur.order);
+        cur = cur.next;
+      }
+    }
+    this.bidsCache = out;
+    return out;
+  }
+
+  set bids(orders: Order[]) {
+    this.clearSide('BUY');
+    if (Array.isArray(orders) && orders.length > 0) {
+      this.restoreSideOrders('BUY', orders);
+    }
+  }
+
+  get asks(): Order[] {
+    if (this.asksCache !== null) return this.asksCache;
+    const out: Order[] = [];
+    for (let i = 0; i < this.askPrices.length; i++) {
+      const lvl = this.askLevels.get(this.askPrices[i]);
+      let cur = lvl?.head || null;
+      while (cur) {
+        out.push(cur.order);
+        cur = cur.next;
+      }
+    }
+    this.asksCache = out;
+    return out;
+  }
+
+  set asks(orders: Order[]) {
+    this.clearSide('SELL');
+    if (Array.isArray(orders) && orders.length > 0) {
+      this.restoreSideOrders('SELL', orders);
+    }
+  }
+
+  get bestBidPrice(): bigint | null {
+    return this.bidPrices.length > 0 ? this.bidPrices[0] : null;
+  }
+
+  get bestAskPrice(): bigint | null {
+    return this.askPrices.length > 0 ? this.askPrices[0] : null;
+  }
+
+  get bestBidOrder(): Order | null {
+    if (this.bidPrices.length === 0) return null;
+    return this.bidLevels.get(this.bidPrices[0])?.head?.order || null;
+  }
+
+  get bestAskOrder(): Order | null {
+    if (this.askPrices.length === 0) return null;
+    return this.askLevels.get(this.askPrices[0])?.head?.order || null;
+  }
+
+  get totalOpenOrdersCount(): number {
+    return this.orderIndex.size;
+  }
+
+  public snapshotSideOrders(side: OrderSide): Order[] {
+    return side === 'BUY' ? [...this.bids] : [...this.asks];
+  }
+
+  public clearSide(side: OrderSide): void {
+    const levels = side === 'BUY' ? this.bidLevels : this.askLevels;
+    const prices = side === 'BUY' ? this.bidPrices : this.askPrices;
+    for (const lvl of levels.values()) {
+      this.markPriceDirty(side, lvl.priceUnits);
+      let cur = lvl.head;
+      while (cur) {
+        this.orderIndex.delete(cur.order.id);
+        cur = cur.next;
+      }
+    }
+    levels.clear();
+    prices.length = 0;
+    this.invalidateCache(side);
+  }
+
+  public restoreSideOrders(side: OrderSide, orders: Order[]): void {
+    for (const o of orders) {
+      if (o && o.side === side) {
+        this.insertNode(o);
+      }
+    }
+  }
+
+  private insertPriceSorted(prices: bigint[], price: bigint, desc: boolean) {
+    let low = 0;
+    let high = prices.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      const midPrice = prices[mid];
+      if (desc ? midPrice > price : midPrice < price) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    if (low < prices.length && prices[low] === price) return;
+    prices.splice(low, 0, price);
+  }
+
+  private removePriceSorted(prices: bigint[], price: bigint, desc: boolean) {
+    let low = 0;
+    let high = prices.length - 1;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      const midPrice = prices[mid];
+      if (midPrice === price) {
+        prices.splice(mid, 1);
+        return;
+      }
+      if (desc ? midPrice > price : midPrice < price) {
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+  }
+
+  private insertNode(order: Order): BookNode | null {
+    if (this.orderIndex.has(order.id)) return this.orderIndex.get(order.id)!;
+
+    const rem = BigInt(order.quantity) - BigInt(order.filledQuantity);
+    if (rem <= 0n) return null;
+
+    const side = order.side;
+    const priceUnits = BigInt(order.price);
+    const levels = side === 'BUY' ? this.bidLevels : this.askLevels;
+    const prices = side === 'BUY' ? this.bidPrices : this.askPrices;
+    const desc = side === 'BUY';
+
+    let level = levels.get(priceUnits);
+    if (!level) {
+      level = {
+        priceUnits,
+        priceStr: order.price,
+        head: null,
+        tail: null,
+        totalRemainingQty: 0n,
+        count: 0,
+      };
+      levels.set(priceUnits, level);
+      this.insertPriceSorted(prices, priceUnits, desc);
+    }
+
+    const node: BookNode = {
+      order,
+      priceUnits,
+      side,
+      prev: null,
+      next: null,
+      level,
+    };
+
+    // Strict FIFO append; walk back only if replaying out-of-order timestamps
+    if (!level.tail) {
+      level.head = node;
+      level.tail = node;
+    } else if (order.createdAt >= level.tail.order.createdAt) {
+      node.prev = level.tail;
+      level.tail.next = node;
+      level.tail = node;
+    } else {
+      let cursor: BookNode | null = level.tail;
+      while (cursor && order.createdAt < cursor.order.createdAt) {
+        cursor = cursor.prev;
+      }
+      if (!cursor) {
+        node.next = level.head;
+        if (level.head) level.head.prev = node;
+        level.head = node;
+      } else {
+        node.prev = cursor;
+        node.next = cursor.next;
+        if (cursor.next) cursor.next.prev = node;
+        else level.tail = node;
+        cursor.next = node;
+      }
+    }
+
+    level.totalRemainingQty += rem;
+    level.count += 1;
+    this.orderIndex.set(order.id, node);
+    this.markPriceDirty(side, priceUnits);
+    this.invalidateCache(side);
+    return node;
+  }
+
+  private removeNode(node: BookNode, remainingToSubtract?: bigint) {
+    const level = node.level;
+    const side = node.side;
+    const levels = side === 'BUY' ? this.bidLevels : this.askLevels;
+    const prices = side === 'BUY' ? this.bidPrices : this.askPrices;
+    const desc = side === 'BUY';
+
+    if (node.prev) node.prev.next = node.next;
+    else level.head = node.next;
+
+    if (node.next) node.next.prev = node.prev;
+    else level.tail = node.prev;
+
+    node.prev = null;
+    node.next = null;
+
+    const rem = remainingToSubtract !== undefined
+      ? remainingToSubtract
+      : (() => {
+          const r = BigInt(node.order.quantity) - BigInt(node.order.filledQuantity);
+          return r > 0n ? r : 0n;
+        })();
+
+    level.totalRemainingQty -= rem;
+    if (level.totalRemainingQty < 0n) level.totalRemainingQty = 0n;
+    level.count -= 1;
+
+    this.orderIndex.delete(node.order.id);
+    this.markPriceDirty(side, level.priceUnits);
+    this.invalidateCache(side);
+
+    if (level.count <= 0 || !level.head) {
+      levels.delete(level.priceUnits);
+      this.removePriceSorted(prices, level.priceUnits, desc);
+    }
   }
 
   recordEvent(type: EngineEvent['type'], data: any): EngineEvent {
@@ -80,6 +360,13 @@ export class OrderBook {
       this.eventLog.splice(0, this.eventLog.length - 800);
     }
     return evt;
+  }
+
+  private isAuthorizedMMWashTrade(makerUserId: string, takerUserId: string): boolean {
+    const makerRole = (db.users.get(makerUserId)?.role || '').toUpperCase();
+    const takerRole = (db.users.get(takerUserId)?.role || '').toUpperCase();
+    const isPrivilegedRole = (r: string) => r === 'MM' || r === 'ADMIN' || r === 'SUPERADMIN';
+    return isPrivilegedRole(makerRole) && isPrivilegedRole(takerRole);
   }
 
   private calculateRemainingLockForOrder(order: Order, remainingQty: bigint): bigint {
@@ -156,46 +443,41 @@ export class OrderBook {
     let takerRemainingQty = BigInt(takerOrder.quantity) - BigInt(takerOrder.filledQuantity);
     const stpPolicy = db.riskControls?.selfTradePreventionPolicy || 'ALLOW_WASH';
 
-    const bookSide = isBuy ? this.asks : this.bids;
+    const oppPrices = isBuy ? this.askPrices : this.bidPrices;
+    const oppLevels = isBuy ? this.askLevels : this.bidLevels;
 
-    let bookIdx = 0;
-    while (bookIdx < bookSide.length && takerRemainingQty > 0n) {
-      const makerOrder = bookSide[bookIdx];
-      const makerRemCheck = BigInt(makerOrder.quantity) - BigInt(makerOrder.filledQuantity);
-      if (makerRemCheck <= 0n || makerOrder.status === 'FILLED' || makerOrder.status === 'CANCELLED') {
-        bookSide.splice(bookIdx, 1);
+    while (oppPrices.length > 0 && takerRemainingQty > 0n) {
+      const bestPrice = oppPrices[0];
+      const level = oppLevels.get(bestPrice);
+      if (!level || !level.head) {
+        oppLevels.delete(bestPrice);
+        oppPrices.shift();
         continue;
       }
-      const makerPriceUnits = BigInt(makerOrder.price);
 
-      // Check price matching condition
+      // Price boundary check
       if (takerOrder.orderType === 'LIMIT') {
-        if (isBuy && takerPriceUnits < makerPriceUnits) {
-          // Buy limit price is lower than lowest ask -> no match
-          break;
-        }
-        if (!isBuy && takerPriceUnits > makerPriceUnits) {
-          // Sell limit price is higher than highest bid -> no match
-          break;
-        }
+        if (isBuy && takerPriceUnits < bestPrice) break;
+        if (!isBuy && takerPriceUnits > bestPrice) break;
       }
 
-      // Self-Trade Policy check: ALLOW_WASH matches same-user BUY/SELL directly without jumping over levels
-      const isSelfTrade = makerOrder.userId === takerOrder.userId;
-      const isVolumeBotMatch = Boolean(
-        takerOrder.clientOrderId?.includes('-vol-') ||
-        makerOrder.clientOrderId?.includes('-vol-') ||
-        takerOrder.clientOrderId?.includes('vol') ||
-        makerOrder.clientOrderId?.includes('vol') ||
-        takerOrder.clientOrderId?.includes('shft') ||
-        makerOrder.clientOrderId?.includes('shft')
-      );
+      const makerNode = level.head;
+      const makerOrder = makerNode.order;
+      const makerRemainingQty = BigInt(makerOrder.quantity) - BigInt(makerOrder.filledQuantity);
 
-      if (isSelfTrade && !isVolumeBotMatch && stpPolicy !== 'ALLOW_WASH') {
+      if (makerRemainingQty <= 0n || makerOrder.status === 'FILLED' || makerOrder.status === 'CANCELLED') {
+        this.removeNode(makerNode, 0n);
+        continue;
+      }
+
+      // Self-Trade Policy check: tied to configured policy & verified MM/Admin account roles (never clientOrderId strings)
+      const isSelfTrade = makerOrder.userId === takerOrder.userId;
+      const allowMMWash = isSelfTrade && this.isAuthorizedMMWashTrade(makerOrder.userId, takerOrder.userId);
+
+      if (isSelfTrade && !allowMMWash && stpPolicy !== 'ALLOW_WASH') {
         if (stpPolicy === 'CANCEL_MAKER' || stpPolicy === 'REJECT_BOTH') {
-          bookSide.splice(bookIdx, 1);
-          const makerRem = BigInt(makerOrder.quantity) - BigInt(makerOrder.filledQuantity);
-          const makerUnlock = this.calculateRemainingLockForOrder(makerOrder, makerRem);
+          this.removeNode(makerNode, makerRemainingQty);
+          const makerUnlock = this.calculateRemainingLockForOrder(makerOrder, makerRemainingQty);
           makerOrder.status = 'CANCELLED';
           makerOrder.lockedAmount = '0';
           makerOrder.updatedAt = Date.now();
@@ -209,11 +491,10 @@ export class OrderBook {
           }
 
           if (stpPolicy === 'CANCEL_MAKER') {
-            continue; // do not advance bookIdx, try next maker
+            continue;
           }
         }
 
-        // CANCEL_TAKER or REJECT_BOTH: cancel remaining taker order and exit matching loop
         const takerUnlock = this.calculateRemainingLockForOrder(takerOrder, takerRemainingQty);
         takerOrder.status = 'CANCELLED';
         takerOrder.lockedAmount = '0';
@@ -230,25 +511,21 @@ export class OrderBook {
         break;
       }
 
-      // Determine match quantity
-      const makerRemainingQty = BigInt(makerOrder.quantity) - BigInt(makerOrder.filledQuantity);
       const matchQty = takerRemainingQty < makerRemainingQty ? takerRemainingQty : makerRemainingQty;
-
-      // Price is determined by MAKER (price improvement benefits taker)
-      const executionPriceUnits = makerPriceUnits;
+      const executionPriceUnits = bestPrice;
       const quoteVolumeUnits = PrecisionMath.calculateQuoteAmount(
         matchQty,
         this.pairConfig.baseDecimals,
         executionPriceUnits
       );
 
-      // Calculate Maker Fee (0.10%) and Taker Fee (0.20%) (waived for same-user self-matches)
       const makerFeeUnits = isSelfTrade ? 0n : PrecisionMath.calculateFee(quoteVolumeUnits, this.pairConfig.makerFeeBps);
       const takerFeeUnits = isSelfTrade ? 0n : PrecisionMath.calculateFee(quoteVolumeUnits, this.pairConfig.takerFeeBps);
 
-      // Consume exact pre-locked slices before settlement
       const makerRemAfter = makerRemainingQty - matchQty;
       const takerRemAfter = takerRemainingQty - matchQty;
+      const makerPrevLock = makerOrder.lockedAmount;
+      const takerPrevLock = takerOrder.lockedAmount;
       const makerLockedSliceUnits = this.consumeOrderLockSlice(makerOrder, matchQty, makerRemainingQty, makerRemAfter);
       const takerLockedSliceUnits = this.consumeOrderLockSlice(takerOrder, matchQty, takerRemainingQty, takerRemAfter);
 
@@ -269,31 +546,64 @@ export class OrderBook {
         createdAt: Date.now()
       };
 
-      // Atomic Ledger settlement
-      LedgerService.settleTrade({
-        tradeId: trade.id,
-        pairId: this.pairId,
-        baseCurrency: this.pairConfig.baseCurrency,
-        quoteCurrency: this.pairConfig.quoteCurrency,
-        makerUserId: makerOrder.userId,
-        takerUserId: takerOrder.userId,
-        makerSide: makerOrder.side,
-        matchPriceUnits: executionPriceUnits,
-        matchQuantityUnits: matchQty,
-        quoteVolumeUnits,
-        makerFeeUnits,
-        takerFeeUnits,
-        makerLockedSliceUnits,
-        takerLockedSliceUnits
-      });
+      try {
+        LedgerService.settleTrade({
+          tradeId: trade.id,
+          pairId: this.pairId,
+          baseCurrency: this.pairConfig.baseCurrency,
+          quoteCurrency: this.pairConfig.quoteCurrency,
+          makerUserId: makerOrder.userId,
+          takerUserId: takerOrder.userId,
+          makerSide: makerOrder.side,
+          matchPriceUnits: executionPriceUnits,
+          matchQuantityUnits: matchQty,
+          quoteVolumeUnits,
+          makerFeeUnits,
+          takerFeeUnits,
+          makerLockedSliceUnits,
+          takerLockedSliceUnits
+        });
+      } catch (err: any) {
+        makerOrder.lockedAmount = makerPrevLock;
+        takerOrder.lockedAmount = takerPrevLock;
+        const msg = String(err?.message || err);
+        if (msg.includes('Maker')) {
+          console.warn(`[OrderBook] Evicting insolvent resting maker order (${makerOrder.id}) during processOrder:`, msg);
+          const makerUnlock = this.calculateRemainingLockForOrder(makerOrder, makerRemainingQty);
+          this.removeNode(makerNode, makerRemainingQty);
+          makerOrder.status = 'CANCELLED';
+          makerOrder.lockedAmount = '0';
+          makerOrder.updatedAt = Date.now();
+          db.orders.set(makerOrder.id, makerOrder);
+          result.cancelledOrders.push(makerOrder);
+          result.events.push(this.recordEvent('ORDER_CANCELLED', { orderId: makerOrder.id, reason: 'SETTLEMENT_INVARIANT_EVICTION' }));
+          if (makerUnlock > 0n) {
+            const unlockCurrency = makerOrder.side === 'BUY' ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
+            try {
+              LedgerService.unlockBalanceUpToLocked(makerOrder.userId, unlockCurrency, makerUnlock);
+            } catch {}
+          }
+          continue;
+        }
+        throw err;
+      }
 
-      // Update Maker Order state
+      // Update Maker Order state & intrusive level totals
       const newMakerFilled = BigInt(makerOrder.filledQuantity) + matchQty;
       makerOrder.filledQuantity = newMakerFilled.toString();
       makerOrder.status = newMakerFilled === BigInt(makerOrder.quantity) ? 'FILLED' : 'PARTIALLY_FILLED';
       makerOrder.updatedAt = Date.now();
       db.orders.set(makerOrder.id, makerOrder);
       result.makerOrdersUpdated.push(makerOrder);
+
+      if (makerOrder.status === 'FILLED') {
+        this.removeNode(makerNode, makerRemainingQty);
+      } else {
+        level.totalRemainingQty -= matchQty;
+        if (level.totalRemainingQty < 0n) level.totalRemainingQty = 0n;
+        this.markPriceDirty(makerNode.side, bestPrice);
+        this.invalidateCache(makerNode.side);
+      }
 
       // Update Taker Order state
       takerRemainingQty = takerRemAfter;
@@ -303,7 +613,7 @@ export class OrderBook {
       takerOrder.updatedAt = Date.now();
       db.orders.set(takerOrder.id, takerOrder);
 
-      // Push to trade history first so 24h stats derive from accurate trade log
+      // Persist & notify
       db.trades.push(trade);
       postgresStore.enqueueTrade(trade);
       this.updateTickerWithTrade(trade);
@@ -318,18 +628,11 @@ export class OrderBook {
           console.warn('[OrderBook] Trade listener error:', err?.message || err);
         }
       }
-
-      if (makerOrder.status === 'FILLED') {
-        bookSide.splice(bookIdx, 1);
-      } else {
-        bookIdx += 1;
-      }
     }
 
     // Handle Unfilled Portion of Taker Order
     if (takerRemainingQty > 0n) {
       if (takerOrder.orderType === 'MARKET' || takerOrder.timeInForce === 'IOC') {
-        // Immediate-Or-Cancel: Cancel remaining unfilled quantity
         const remainingLock = this.calculateRemainingLockForOrder(takerOrder, takerRemainingQty);
         takerOrder.status = 'CANCELLED';
         takerOrder.lockedAmount = '0';
@@ -338,13 +641,11 @@ export class OrderBook {
         result.cancelledOrders.push(takerOrder);
         result.events.push(this.recordEvent('IOC_EXPIRED', { orderId: takerOrder.id, unfilled: takerRemainingQty.toString() }));
 
-        // Unlock remaining locked funds for IOC/Market
         if (remainingLock > 0n) {
           const unlockCurrency = takerOrder.side === 'BUY' ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
           LedgerService.unlockBalanceUpToLocked(takerOrder.userId, unlockCurrency, remainingLock);
         }
       } else {
-        // Limit GTC: Insert remaining order into book and ensure no crossed resting book remains
         this.insertOrderIntoBook(takerOrder, result);
       }
     }
@@ -361,31 +662,47 @@ export class OrderBook {
       events: []
     };
 
-    while (this.bids.length > 0 && this.asks.length > 0) {
-      const bestBid = this.bids[0];
-      const bestAsk = this.asks[0];
-      const bidPrice = BigInt(bestBid.price);
-      const askPrice = BigInt(bestAsk.price);
+    while (this.bidPrices.length > 0 && this.askPrices.length > 0) {
+      const bidPrice = this.bidPrices[0];
+      const askPrice = this.askPrices[0];
 
       if (bidPrice < askPrice) {
         break;
       }
 
+      const bidLevel = this.bidLevels.get(bidPrice);
+      const askLevel = this.askLevels.get(askPrice);
+      if (!bidLevel || !bidLevel.head) {
+        this.bidLevels.delete(bidPrice);
+        this.bidPrices.shift();
+        continue;
+      }
+      if (!askLevel || !askLevel.head) {
+        this.askLevels.delete(askPrice);
+        this.askPrices.shift();
+        continue;
+      }
+
+      const bestBidNode = bidLevel.head;
+      const bestAskNode = askLevel.head;
+      const bestBid = bestBidNode.order;
+      const bestAsk = bestAskNode.order;
+
       const isBidMaker = bestBid.createdAt <= bestAsk.createdAt;
-      const makerOrder = isBidMaker ? bestBid : bestAsk;
-      const takerOrder = isBidMaker ? bestAsk : bestBid;
+      const makerNode = isBidMaker ? bestBidNode : bestAskNode;
+      const takerNode = isBidMaker ? bestAskNode : bestBidNode;
+      const makerOrder = makerNode.order;
+      const takerOrder = takerNode.order;
 
       const makerRem = BigInt(makerOrder.quantity) - BigInt(makerOrder.filledQuantity);
       const takerRem = BigInt(takerOrder.quantity) - BigInt(takerOrder.filledQuantity);
 
       if (makerRem <= 0n) {
-        if (isBidMaker) this.bids.shift();
-        else this.asks.shift();
+        this.removeNode(makerNode, 0n);
         continue;
       }
       if (takerRem <= 0n) {
-        if (isBidMaker) this.asks.shift();
-        else this.bids.shift();
+        this.removeNode(takerNode, 0n);
         continue;
       }
 
@@ -443,23 +760,22 @@ export class OrderBook {
           quoteCurrency: this.pairConfig.quoteCurrency
         });
       } catch (err: any) {
-        // Restore lock metadata and safely evict unbacked resting order(s) rather than faking a trade
         makerOrder.lockedAmount = makerPrevLock;
         takerOrder.lockedAmount = takerPrevLock;
         const msg = String(err?.message || err);
         console.error(`[OrderBook] Match settlement failed for resting cross (${makerOrder.id} vs ${takerOrder.id}):`, msg);
 
-        const evictOrder = (ord: Order, isBid: boolean) => {
+        const evictNode = (node: BookNode) => {
+          const ord = node.order;
           const rem = BigInt(ord.quantity) - BigInt(ord.filledQuantity);
           const unlockAmt = this.calculateRemainingLockForOrder(ord, rem);
+          this.removeNode(node, rem > 0n ? rem : 0n);
           ord.status = 'CANCELLED';
           ord.lockedAmount = '0';
           ord.updatedAt = Date.now();
           db.orders.set(ord.id, ord);
           res.cancelledOrders.push(ord);
           res.events.push(this.recordEvent('ORDER_CANCELLED', { orderId: ord.id, reason: 'SETTLEMENT_INVARIANT_EVICTION' }));
-          if (isBid) this.bids.shift();
-          else this.asks.shift();
           if (unlockAmt > 0n) {
             const unlockCurr = ord.side === 'BUY' ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
             try {
@@ -468,12 +784,10 @@ export class OrderBook {
           }
         };
 
-        if (msg.includes('Maker')) {
-          evictOrder(makerOrder, isBidMaker);
-        } else if (msg.includes('Taker')) {
-          evictOrder(takerOrder, !isBidMaker);
+        if (msg.includes('Taker')) {
+          evictNode(takerNode);
         } else {
-          evictOrder(makerOrder, isBidMaker);
+          evictNode(makerNode);
         }
         continue;
       }
@@ -483,10 +797,13 @@ export class OrderBook {
       if (BigInt(makerOrder.filledQuantity) >= BigInt(makerOrder.quantity)) {
         makerOrder.status = 'FILLED';
         makerOrder.lockedAmount = '0';
-        if (isBidMaker) this.bids.shift();
-        else this.asks.shift();
+        this.removeNode(makerNode, makerRem);
       } else {
         makerOrder.status = 'PARTIALLY_FILLED';
+        makerNode.level.totalRemainingQty -= matchQty;
+        if (makerNode.level.totalRemainingQty < 0n) makerNode.level.totalRemainingQty = 0n;
+        this.markPriceDirty(makerNode.side, makerNode.priceUnits);
+        this.invalidateCache(makerNode.side);
       }
       db.orders.set(makerOrder.id, makerOrder);
       if (!res.makerOrdersUpdated.some(o => o.id === makerOrder.id)) {
@@ -498,10 +815,13 @@ export class OrderBook {
       if (BigInt(takerOrder.filledQuantity) >= BigInt(takerOrder.quantity)) {
         takerOrder.status = 'FILLED';
         takerOrder.lockedAmount = '0';
-        if (isBidMaker) this.asks.shift();
-        else this.bids.shift();
+        this.removeNode(takerNode, takerRem);
       } else {
         takerOrder.status = 'PARTIALLY_FILLED';
+        takerNode.level.totalRemainingQty -= matchQty;
+        if (takerNode.level.totalRemainingQty < 0n) takerNode.level.totalRemainingQty = 0n;
+        this.markPriceDirty(takerNode.side, takerNode.priceUnits);
+        this.invalidateCache(takerNode.side);
       }
       db.orders.set(takerOrder.id, takerOrder);
       if (!res.makerOrdersUpdated.some(o => o.id === takerOrder.id) && takerOrder.id !== res.takerOrder?.id) {
@@ -528,59 +848,15 @@ export class OrderBook {
   }
 
   insertOrderIntoBook(order: Order, result?: MatchResult): MatchResult {
-    if (this.bids.some(o => o.id === order.id) || this.asks.some(o => o.id === order.id)) {
-      return this.matchRestingBook(result);
+    if (!this.orderIndex.has(order.id)) {
+      this.insertNode(order);
     }
-
-    if (order.side === 'BUY') {
-      const price = BigInt(order.price);
-      let i = 0;
-      while (i < this.bids.length) {
-        const otherPrice = BigInt(this.bids[i].price);
-        if (price > otherPrice) {
-          break;
-        } else if (price === otherPrice && order.createdAt < this.bids[i].createdAt) {
-          break;
-        }
-        i++;
-      }
-      this.bids.splice(i, 0, order);
-    } else {
-      const price = BigInt(order.price);
-      let i = 0;
-      while (i < this.asks.length) {
-        const otherPrice = BigInt(this.asks[i].price);
-        if (price < otherPrice) {
-          break;
-        } else if (price === otherPrice && order.createdAt < this.asks[i].createdAt) {
-          break;
-        }
-        i++;
-      }
-      this.asks.splice(i, 0, order);
-    }
-
     return this.matchRestingBook(result);
   }
 
   cancelOrder(orderId: string, userId: string, userRole?: string): Order {
-    let targetOrder: Order | undefined;
-    let foundIn = '';
-    let index = -1;
-
-    // Check bids
-    index = this.bids.findIndex(o => o.id === orderId);
-    if (index !== -1) {
-      targetOrder = this.bids[index];
-      foundIn = 'bids';
-    } else {
-      // Check asks
-      index = this.asks.findIndex(o => o.id === orderId);
-      if (index !== -1) {
-        targetOrder = this.asks[index];
-        foundIn = 'asks';
-      }
-    }
+    const node = this.orderIndex.get(orderId);
+    let targetOrder: Order | undefined = node?.order;
 
     if (!targetOrder) {
       const dbOrder = db.orders.get(orderId);
@@ -597,36 +873,23 @@ export class OrderBook {
     const roleUpper = (userRole || '').toUpperCase();
     const isOwner = targetOrder.userId === userId;
     const isPrivileged = roleUpper === 'ADMIN' || roleUpper === 'SUPERADMIN' || roleUpper === 'MM';
-    const isBotOrder = Boolean(
-      targetOrder.clientOrderId && (
-        targetOrder.clientOrderId.startsWith('bot-') ||
-        targetOrder.clientOrderId.startsWith('shft-') ||
-        targetOrder.clientOrderId.includes('-ord-') ||
-        targetOrder.clientOrderId.includes('-vol-') ||
-        targetOrder.clientOrderId.includes('shft')
-      )
-    );
 
-    if (!isOwner && !isPrivileged && !isBotOrder) {
+    if (!isOwner && !isPrivileged) {
       throw new Error('Anda tidak memiliki otorisasi untuk membatalkan order ini');
     }
 
-    // Remove from in-memory book if present
-    if (foundIn === 'bids' && index !== -1) {
-      this.bids.splice(index, 1);
-    } else if (foundIn === 'asks' && index !== -1) {
-      this.asks.splice(index, 1);
+    const remainingQty = BigInt(targetOrder.quantity) - BigInt(targetOrder.filledQuantity);
+
+    if (node) {
+      this.removeNode(node, remainingQty > 0n ? remainingQty : 0n);
     }
 
-    // Update status
-    const remainingQty = BigInt(targetOrder.quantity) - BigInt(targetOrder.filledQuantity);
     const unlockAmount = this.calculateRemainingLockForOrder(targetOrder, remainingQty);
     targetOrder.status = 'CANCELLED';
     targetOrder.lockedAmount = '0';
     targetOrder.updatedAt = Date.now();
     db.orders.set(targetOrder.id, targetOrder);
 
-    // Unlock remaining funds
     if (unlockAmount > 0n) {
       const unlockCurrency = targetOrder.side === 'BUY' ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
       LedgerService.unlockBalanceUpToLocked(targetOrder.userId, unlockCurrency, unlockAmount);
@@ -637,65 +900,64 @@ export class OrderBook {
   }
 
   updateTickerWithTrade(trade: Trade) {
-    const updated = db.recalculatePair24hStats(this.pairId) as TradingPair;
+    const updated = db.recordTradeFor24hStats(trade);
     if (updated) {
       this.pairConfig = { ...updated };
     }
   }
 
   /**
-   * Get L2 Depth Snapshot (Aggregated by Price level)
+   * Consume incremental L2 price-level changes since last check for sequence-numbered WS delta broadcasts.
+   */
+  public consumeDepthDeltas(): DepthDeltas {
+    const bids: [string, string][] = [];
+    const asks: [string, string][] = [];
+
+    for (const p of this.dirtyBidPrices) {
+      const lvl = this.bidLevels.get(p);
+      bids.push([p.toString(), lvl ? lvl.totalRemainingQty.toString() : '0']);
+    }
+    for (const p of this.dirtyAskPrices) {
+      const lvl = this.askLevels.get(p);
+      asks.push([p.toString(), lvl ? lvl.totalRemainingQty.toString() : '0']);
+    }
+
+    this.dirtyBidPrices.clear();
+    this.dirtyAskPrices.clear();
+
+    return {
+      sequence: this.eventSequence,
+      bids,
+      asks,
+    };
+  }
+
+  /**
+   * Get L2 Depth Snapshot in O(limit) directly from aggregated PriceLevel queues.
    */
   getDepth(limit = 60): { bids: [string, string, string][]; asks: [string, string, string][]; spread: string } {
-    // Aggregate bids by price
-    const bidMap = new Map<string, bigint>();
-    for (const b of this.bids) {
-      const rem = BigInt(b.quantity) - BigInt(b.filledQuantity);
-      if (rem > 0n) {
-        bidMap.set(b.price, (bidMap.get(b.price) || 0n) + rem);
-      }
-    }
-
-    const askMap = new Map<string, bigint>();
-    for (const a of this.asks) {
-      const rem = BigInt(a.quantity) - BigInt(a.filledQuantity);
-      if (rem > 0n) {
-        askMap.set(a.price, (askMap.get(a.price) || 0n) + rem);
-      }
-    }
-
-    // Sort bids Price DESCENDING
-    const sortedBids = Array.from(bidMap.entries()).sort((a, b) => {
-      const diff = BigInt(b[0]) - BigInt(a[0]);
-      return diff > 0n ? 1 : diff < 0n ? -1 : 0;
-    });
-
     let cumBid = 0n;
     const aggregatedBids: [string, string, string][] = [];
-    for (const [p, q] of sortedBids) {
-      cumBid += q;
-      aggregatedBids.push([p, q.toString(), cumBid.toString()]);
-      if (aggregatedBids.length >= limit) break;
+    for (let i = 0; i < this.bidPrices.length && aggregatedBids.length < limit; i++) {
+      const lvl = this.bidLevels.get(this.bidPrices[i]);
+      if (!lvl || lvl.totalRemainingQty <= 0n) continue;
+      cumBid += lvl.totalRemainingQty;
+      aggregatedBids.push([lvl.priceStr, lvl.totalRemainingQty.toString(), cumBid.toString()]);
     }
-
-    // Sort asks Price ASCENDING
-    const sortedAsks = Array.from(askMap.entries()).sort((a, b) => {
-      const diff = BigInt(a[0]) - BigInt(b[0]);
-      return diff > 0n ? 1 : diff < 0n ? -1 : 0;
-    });
 
     let cumAsk = 0n;
     const aggregatedAsks: [string, string, string][] = [];
-    for (const [p, q] of sortedAsks) {
-      cumAsk += q;
-      aggregatedAsks.push([p, q.toString(), cumAsk.toString()]);
-      if (aggregatedAsks.length >= limit) break;
+    for (let i = 0; i < this.askPrices.length && aggregatedAsks.length < limit; i++) {
+      const lvl = this.askLevels.get(this.askPrices[i]);
+      if (!lvl || lvl.totalRemainingQty <= 0n) continue;
+      cumAsk += lvl.totalRemainingQty;
+      aggregatedAsks.push([lvl.priceStr, lvl.totalRemainingQty.toString(), cumAsk.toString()]);
     }
 
     let spread = '0';
-    if (sortedBids.length > 0 && sortedAsks.length > 0) {
-      const bestBid = BigInt(sortedBids[0][0]);
-      const bestAsk = BigInt(sortedAsks[0][0]);
+    if (aggregatedBids.length > 0 && aggregatedAsks.length > 0) {
+      const bestBid = BigInt(aggregatedBids[0][0]);
+      const bestAsk = BigInt(aggregatedAsks[0][0]);
       if (bestAsk > bestBid) {
         spread = (bestAsk - bestBid).toString();
       }

@@ -10,8 +10,17 @@ import { Router } from 'express';
 import { requireAuth } from './auth.js';
 import { futuresEngine } from '../services/FuturesEngine.js';
 import { db } from '../db/database.js';
+import { redisClient } from '../db/redisClient.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 
 export const futuresRouter = Router();
+
+const futuresOrderRateLimiter = createRateLimiter({
+  prefix: 'futures-order',
+  limit: 60,
+  windowMs: 10_000,
+  keyByUser: true,
+});
 
 // Public: List all active Perpetual Futures Markets (exact decimal metadata & live funding)
 futuresRouter.get('/markets', (_req, res) => {
@@ -41,13 +50,21 @@ futuresRouter.get('/state', requireAuth, (req, res) => {
 });
 
 // Authenticated: Place real Perpetual Futures MARKET or LIMIT order
-futuresRouter.post('/order', requireAuth, (req, res) => {
+futuresRouter.post('/order', requireAuth, futuresOrderRateLimiter, async (req, res) => {
   try {
     const user = (req as any).user;
     const { pairId, side, orderType, marginMode, leverage, quantity, limitPrice } = req.body;
 
     if (!pairId || !side || !orderType || !quantity) {
       return res.status(400).json({ error: 'Parameter pairId, side, orderType, dan quantity wajib diisi.' });
+    }
+
+    const idempKey = req.headers['x-idempotency-key'] as string | undefined;
+    if (idempKey && idempKey.trim()) {
+      const acquired = await redisClient.acquireIdempotencyLock(`futures-ord:${user.id}:${idempKey.trim()}`, 10_000);
+      if (!acquired) {
+        return res.status(409).json({ error: 'Duplicate futures order request detected (idempotency protection).' });
+      }
     }
 
     const result = futuresEngine.placeOrder({
@@ -76,7 +93,7 @@ futuresRouter.post('/order', requireAuth, (req, res) => {
 });
 
 // Authenticated: Cancel open LIMIT futures order & unlock collateral
-futuresRouter.delete('/order/:orderId', requireAuth, (req, res) => {
+futuresRouter.delete('/order/:orderId', requireAuth, futuresOrderRateLimiter, (req, res) => {
   try {
     const user = (req as any).user;
     const order = futuresEngine.cancelOrder(user.id, req.params.orderId);
@@ -93,10 +110,15 @@ futuresRouter.delete('/order/:orderId', requireAuth, (req, res) => {
 });
 
 // Authenticated: Close open Futures position at live market price & settle realized PnL
-futuresRouter.post('/position/:positionId/close', requireAuth, (req, res) => {
+futuresRouter.post('/position/:positionId/close', requireAuth, futuresOrderRateLimiter, async (req, res) => {
   try {
     const user = (req as any).user;
-    const position = futuresEngine.closePosition(user.id, req.params.positionId, false);
+    const posId = req.params.positionId;
+    const lockAcquired = await redisClient.acquireIdempotencyLock(`futures-close:${user.id}:${posId}`, 5_000);
+    if (!lockAcquired) {
+      return res.status(409).json({ error: 'Permintaan penutupan posisi sedang diproses.' });
+    }
+    const position = futuresEngine.closePosition(user.id, posId, false);
     const state = futuresEngine.getUserFuturesState(user.id);
     res.json({
       success: true,

@@ -268,6 +268,16 @@ class DatabaseStore {
   private isHydrating = false;
   public lastSavedAt = 0;
 
+  // O(1) Rolling 24h Trade Window Cache per Pair
+  private trades24hWindow: Map<string, Trade[]> = new Map();
+  private priorCloseByPair: Map<string, bigint> = new Map();
+  private stats24hAggByPair: Map<string, {
+    high24h: bigint;
+    low24h: bigint;
+    volBase: bigint;
+    volQuote: bigint;
+  }> = new Map();
+
   constructor() {
     this.ledgerAccounts = new TrackedMap<string, LedgerAccount>({
       onWrite: (_id, acc) => {
@@ -963,8 +973,100 @@ class DatabaseStore {
   }
 
   /**
+   * Incremental O(1) amortized rolling 24h market stats update invoked on each executed trade.
+   * Keeps lastPrice, high24h, low24h, volume24h, quoteVolume24h, and priceChange24h exact
+   * without scanning db.trades in the matching critical path.
+   */
+  public recordTradeFor24hStats(trade: Trade): TradingPair | undefined {
+    const pair = this.tradingPairs.get(trade.pairId);
+    if (!pair) return undefined;
+
+    if (!this.trades24hWindow.has(trade.pairId)) {
+      // Seed window once from historical trades (already includes `trade` if pushed before call)
+      return this.recalculatePair24hStats(trade.pairId) as TradingPair | undefined;
+    }
+
+    const window24hStart = trade.createdAt - 24 * 60 * 60 * 1000;
+    const windowArr = this.trades24hWindow.get(trade.pairId)!;
+    let agg = this.stats24hAggByPair.get(trade.pairId);
+    if (!agg) {
+      agg = { high24h: 0n, low24h: 0n, volBase: 0n, volQuote: 0n };
+      this.stats24hAggByPair.set(trade.pairId, agg);
+    }
+
+    const lastIdx = windowArr.length - 1;
+    if (lastIdx < 0 || windowArr[lastIdx].id !== trade.id) {
+      windowArr.push(trade);
+    }
+
+    const tradePrice = safeBigInt(trade.price);
+    const tradeQty = safeBigInt(trade.quantity);
+    const tradeQuote = safeBigInt(trade.quoteVolume || '0');
+
+    // Evict trades older than 24h from front of deque
+    let needExtremumRecompute = false;
+    while (windowArr.length > 0 && windowArr[0].createdAt < window24hStart) {
+      const expired = windowArr.shift()!;
+      const expPrice = safeBigInt(expired.price);
+      if (expPrice > 0n) {
+        this.priorCloseByPair.set(trade.pairId, expPrice);
+      }
+      agg.volBase -= safeBigInt(expired.quantity);
+      if (agg.volBase < 0n) agg.volBase = 0n;
+      agg.volQuote -= safeBigInt(expired.quoteVolume || '0');
+      if (agg.volQuote < 0n) agg.volQuote = 0n;
+      if (expPrice === agg.high24h || expPrice === agg.low24h) {
+        needExtremumRecompute = true;
+      }
+    }
+
+    if (needExtremumRecompute) {
+      let hi = 0n;
+      let lo = 0n;
+      for (let i = 0; i < windowArr.length; i++) {
+        const p = safeBigInt(windowArr[i].price);
+        if (p <= 0n) continue;
+        if (hi === 0n || p > hi) hi = p;
+        if (lo === 0n || p < lo) lo = p;
+      }
+      agg.high24h = hi;
+      agg.low24h = lo;
+    } else if (tradePrice > 0n) {
+      if (agg.high24h === 0n || tradePrice > agg.high24h) agg.high24h = tradePrice;
+      if (agg.low24h === 0n || tradePrice < agg.low24h) agg.low24h = tradePrice;
+    }
+
+    agg.volBase += tradeQty;
+    agg.volQuote += tradeQuote;
+
+    if (tradePrice > 0n) {
+      pair.lastPrice = trade.price;
+    }
+    pair.high24h = (agg.high24h > 0n ? agg.high24h : tradePrice).toString();
+    pair.low24h = (agg.low24h > 0n ? agg.low24h : tradePrice).toString();
+    pair.volume24h = agg.volBase.toString();
+    pair.quoteVolume24h = agg.volQuote.toString();
+
+    const priorPrice = this.priorCloseByPair.get(trade.pairId) || 0n;
+    const openPrice = priorPrice > 0n ? priorPrice : (windowArr.length > 0 ? safeBigInt(windowArr[0].price) : tradePrice);
+    if (openPrice > 0n && tradePrice > 0n) {
+      const diff = tradePrice - openPrice;
+      const basisPoints = (diff * 10000n) / openPrice;
+      const pctNum = Number(basisPoints) / 100;
+      pair.priceChange24h = `${pctNum >= 0 ? '+' : ''}${pctNum.toFixed(2)}`;
+      pair.priceChangePercent24h = pctNum.toFixed(2);
+    } else {
+      pair.priceChange24h = '+0.00';
+      pair.priceChangePercent24h = '0.00';
+    }
+
+    this.tradingPairs.set(pair.id, pair);
+    return pair;
+  }
+
+  /**
    * Authoritative calculation of rolling 24h market statistics derived strictly from executed trades in db.trades.
-   * Calculates true lastPrice, high24h, low24h, volume24h, quoteVolume24h, and priceChange24h.
+   * Calculates true lastPrice, high24h, low24h, volume24h, quoteVolume24h, and priceChange24h, and populates O(1) caches.
    */
   public recalculatePair24hStats(pairId?: string): TradingPair | TradingPair[] {
     const pairsToUpdate = pairId
@@ -996,6 +1098,8 @@ class DatabaseStore {
         : (tradesByPair.get(pair.id) || []);
 
       if (pairTrades.length === 0) {
+        this.trades24hWindow.set(pair.id, []);
+        this.stats24hAggByPair.set(pair.id, { high24h: 0n, low24h: 0n, volBase: 0n, volQuote: 0n });
         // Zero trades executed historically: freeze at lastPrice or seed defaults
         const lastP = pair.lastPrice && pair.lastPrice !== '0' ? pair.lastPrice : '0';
         pair.lastPrice = lastP;
@@ -1012,6 +1116,8 @@ class DatabaseStore {
 
       // Trades executed within the rolling 24-hour window
       const trades24h = pairTrades.filter(t => t && t.createdAt >= window24hStart);
+      this.trades24hWindow.set(pair.id, trades24h);
+
       const latestTrade = pairTrades[pairTrades.length - 1];
       if (latestTrade && latestTrade.price) {
         pair.lastPrice = latestTrade.price;
@@ -1019,11 +1125,12 @@ class DatabaseStore {
       const lastPriceBig = safeBigInt(latestTrade?.price);
 
       if (trades24h.length === 0) {
-        // Trades exist historically but none in the last 24h
         if (latestTrade?.price) {
+          this.priorCloseByPair.set(pair.id, safeBigInt(latestTrade.price));
           pair.high24h = latestTrade.price;
           pair.low24h = latestTrade.price;
         }
+        this.stats24hAggByPair.set(pair.id, { high24h: 0n, low24h: 0n, volBase: 0n, volQuote: 0n });
         pair.volume24h = '0';
         pair.quoteVolume24h = '0';
         pair.priceChange24h = '+0.00';
@@ -1043,21 +1150,33 @@ class DatabaseStore {
           volQuoteBig += safeBigInt(t.quoteVolume || '0');
         }
 
+        this.stats24hAggByPair.set(pair.id, {
+          high24h: highBig,
+          low24h: lowBig,
+          volBase: volBaseBig,
+          volQuote: volQuoteBig,
+        });
+
         pair.high24h = highBig.toString();
         pair.low24h = lowBig.toString();
         pair.volume24h = volBaseBig.toString();
         pair.quoteVolume24h = volQuoteBig.toString();
 
         // Determine 24h Open Price
-        // If trades exist before the 24h window, the latest trade prior to window start is the open price
-        const priorTrades = pairTrades.filter(t => t && t.createdAt < window24hStart);
-        const openPriceBig = priorTrades.length > 0
-          ? safeBigInt(priorTrades[priorTrades.length - 1]?.price)
-          : safeBigInt(trades24h[0]?.price);
+        let priorPriceBig = 0n;
+        for (let i = pairTrades.length - 1; i >= 0; i--) {
+          if (pairTrades[i] && pairTrades[i].createdAt < window24hStart) {
+            priorPriceBig = safeBigInt(pairTrades[i].price);
+            break;
+          }
+        }
+        if (priorPriceBig > 0n) {
+          this.priorCloseByPair.set(pair.id, priorPriceBig);
+        }
+        const openPriceBig = priorPriceBig > 0n ? priorPriceBig : safeBigInt(trades24h[0]?.price);
 
         if (openPriceBig > 0n) {
           const diff = lastPriceBig - openPriceBig;
-          // Basis points precision calculation (diff * 10000 / openPrice)
           const basisPoints = (diff * 10000n) / openPriceBig;
           const pctNum = Number(basisPoints) / 100;
           pair.priceChange24h = `${pctNum >= 0 ? '+' : ''}${pctNum.toFixed(2)}`;
@@ -1154,7 +1273,25 @@ class DatabaseStore {
   }
 
   public ensureRequiredAccounts() {
-    // Definisi 8 Akun Resmi untuk Pengujian Lengkap
+    // Always ensure system custody & treasury accounts exist for all active currencies
+    for (const curr of this.getAllCurrencies()) {
+      this.createOrGetAccount(SYSTEM_TREASURY_ID, curr);
+      this.createOrGetAccount(SYSTEM_FEE_ID, curr);
+      this.createOrGetAccount(SYSTEM_HOT_WALLET_ID, curr);
+      this.createOrGetAccount(SYSTEM_EARN_CUSTODY_ID, curr);
+      this.createOrGetAccount(SYSTEM_COPY_CUSTODY_ID, curr);
+    }
+
+    // In production with existing users, never overwrite passwords or mint test balances automatically
+    const isProdWithUsers = process.env.NODE_ENV === 'production' && this.users.size > 0;
+    const allowSeed =
+      process.env.DISABLE_DEV_SEED !== 'true' &&
+      (process.env.ENABLE_DEV_SEED === 'true' || !isProdWithUsers);
+
+    if (!allowSeed) {
+      return;
+    }
+
     const requiredTestAccounts = [
       {
         id: 'usr-admin-0000-0000-000000000001',
@@ -1238,17 +1375,19 @@ class DatabaseStore {
       }
     ];
 
+    const forceDevReset = process.env.ENABLE_DEV_SEED === 'true';
+
     for (const acc of requiredTestAccounts) {
       let user = Array.from(this.users.values()).find(u => u.email.toLowerCase() === acc.email.toLowerCase());
-      const salt = user?.passwordSalt || this.generateSalt();
-      const hash = this.hashPassword(acc.password, salt);
+      const isNewUser = !user;
 
       if (!user) {
+        const salt = this.generateSalt();
         user = {
           id: acc.id,
           email: acc.email,
           passwordSalt: salt,
-          passwordHash: hash,
+          passwordHash: this.hashPassword(acc.password, salt),
           role: acc.role,
           status: 'active',
           isTotpEnabled: false,
@@ -1257,17 +1396,17 @@ class DatabaseStore {
           updatedAt: Date.now()
         };
         this.users.set(user.id, user);
-      } else {
+      } else if (forceDevReset && process.env.NODE_ENV !== 'production') {
+        const salt = user.passwordSalt || this.generateSalt();
         user.role = acc.role;
         user.status = 'active';
         user.passwordSalt = salt;
-        user.passwordHash = hash;
+        user.passwordHash = this.hashPassword(acc.password, salt);
         user.failedLoginAttempts = 0;
         user.lockedUntil = undefined;
         user.updatedAt = Date.now();
       }
 
-      // KYC
       if (!this.kyc.has(user.id)) {
         this.kyc.set(user.id, {
           id: crypto.randomUUID(),
@@ -1282,23 +1421,16 @@ class DatabaseStore {
         });
       }
 
-      // Balances
-      for (const [curr, minBal] of Object.entries(acc.balances)) {
-        if (this.deletedAssetSymbols.has(curr)) continue;
-        const ledgerAcc = this.createOrGetAccount(user.id, curr);
-        if (safeBigInt(ledgerAcc.balanceAvailable) < safeBigInt(minBal)) {
-          ledgerAcc.balanceAvailable = minBal;
+      if (isNewUser || (forceDevReset && process.env.NODE_ENV !== 'production')) {
+        for (const [curr, minBal] of Object.entries(acc.balances)) {
+          if (this.deletedAssetSymbols.has(curr)) continue;
+          const ledgerAcc = this.createOrGetAccount(user.id, curr);
+          if (safeBigInt(ledgerAcc.balanceAvailable) < safeBigInt(minBal)) {
+            ledgerAcc.balanceAvailable = minBal;
+            this.ledgerAccounts.set(ledgerAcc.id, ledgerAcc);
+          }
         }
       }
-    }
-
-    // Ensure system custody & treasury accounts exist for all active currencies
-    for (const curr of this.getAllCurrencies()) {
-      this.createOrGetAccount(SYSTEM_TREASURY_ID, curr);
-      this.createOrGetAccount(SYSTEM_FEE_ID, curr);
-      this.createOrGetAccount(SYSTEM_HOT_WALLET_ID, curr);
-      this.createOrGetAccount(SYSTEM_EARN_CUSTODY_ID, curr);
-      this.createOrGetAccount(SYSTEM_COPY_CUSTODY_ID, curr);
     }
   }
 
@@ -1394,23 +1526,21 @@ class DatabaseStore {
       fs.mkdirSync(dir, { recursive: true });
     }
 
-    // Memory & snapshot pruning to prevent multi-megabyte bloat and ensure fast atomic writes:
-    // Keep ALL active orders (NEW, PARTIALLY_FILLED)
-    // For completed/cancelled/rejected orders, keep only the 1,000 most recent
+    // Memory & snapshot pruning (in-place so TrackedMap hooks & secondary indexes remain intact):
+    // Keep ALL active orders (NEW, PARTIALLY_FILLED); for closed orders, retain the 1,000 most recent.
     if (this.orders.size > 1500) {
-      const openOrders: [string, Order][] = [];
       const closedOrders: [string, Order][] = [];
       for (const [id, order] of this.orders.entries()) {
-        if (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED') {
-          openOrders.push([id, order]);
-        } else {
+        if (order.status !== 'NEW' && order.status !== 'PARTIALLY_FILLED') {
           closedOrders.push([id, order]);
         }
       }
       if (closedOrders.length > 1000) {
-        closedOrders.sort((a, b) => b[1].createdAt - a[1].createdAt);
-        const keepClosed = closedOrders.slice(0, 1000);
-        this.orders = new Map([...openOrders, ...keepClosed]);
+        closedOrders.sort((a, b) => a[1].createdAt - b[1].createdAt);
+        const pruneCount = closedOrders.length - 1000;
+        for (let i = 0; i < pruneCount; i++) {
+          this.orders.delete(closedOrders[i][0]);
+        }
       }
     }
 
@@ -1424,17 +1554,20 @@ class DatabaseStore {
       this.auditLogs = this.auditLogs.slice(-1000);
     }
 
-    // Keep recent journal transactions (last 1,000)
-    if (this.journalTransactions.size > 1500) {
+    // Keep recent journal transactions (last 2,000) in-place & retain idempotency index safely up to 10,000 keys
+    if (this.journalTransactions.size > 2500) {
       const jEntries = Array.from(this.journalTransactions.entries());
-      jEntries.sort((a, b) => b[1].createdAt - a[1].createdAt);
-      const keepJ = jEntries.slice(0, 1000);
-      this.journalTransactions = new Map(keepJ);
-      const keepIds = new Set(keepJ.map(e => e[0]));
-      for (const [k, v] of this.journalIdempotencyIndex.entries()) {
-        if (!keepIds.has(v)) {
-          this.journalIdempotencyIndex.delete(k);
-        }
+      jEntries.sort((a, b) => a[1].createdAt - b[1].createdAt);
+      const pruneJ = jEntries.length - 2000;
+      for (let i = 0; i < pruneJ; i++) {
+        this.journalTransactions.delete(jEntries[i][0]);
+      }
+    }
+    if (this.journalIdempotencyIndex.size > 10_000) {
+      let toDelete = this.journalIdempotencyIndex.size - 8000;
+      for (const k of this.journalIdempotencyIndex.keys()) {
+        if (toDelete-- <= 0) break;
+        this.journalIdempotencyIndex.delete(k);
       }
     }
 
@@ -1461,14 +1594,20 @@ class DatabaseStore {
       }
     }
 
-    // Bound outbox and idempotency records
+    // Bound outbox and idempotency records in-place
     if (this.outboxEvents.size > 1500) {
-      const entries = Array.from(this.outboxEvents.entries()).slice(-1000);
-      this.outboxEvents = new Map(entries);
+      let del = this.outboxEvents.size - 1000;
+      for (const k of this.outboxEvents.keys()) {
+        if (del-- <= 0) break;
+        this.outboxEvents.delete(k);
+      }
     }
     if (this.idempotencyRecords.size > 1500) {
-      const entries = Array.from(this.idempotencyRecords.entries()).slice(-1000);
-      this.idempotencyRecords = new Map(entries);
+      let del = this.idempotencyRecords.size - 1000;
+      for (const k of this.idempotencyRecords.keys()) {
+        if (del-- <= 0) break;
+        this.idempotencyRecords.delete(k);
+      }
     }
 
     const state: PersistedExchangeState = {

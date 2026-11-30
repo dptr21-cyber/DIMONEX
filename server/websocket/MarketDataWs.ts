@@ -3,32 +3,40 @@
  * SPDX-License-Identifier: Apache-2.0
  * 
  * MarketDataWs.ts
- * Real-time WebSocket market data broadcaster for DIMONEX.
- * Topics:
- * - depth:<pairId> (Order Book Level 2 depth)
- * - trades:<pairId> (Public trade executions)
- * - ticker (24h price and volume stats)
- * - orders:<userId> (Private user fill and balance notifications)
+ * Real-time WebSocket market data gateway for DIMONEX.
+ * Features:
+ * - Token-verified authentication for private channels (orders:*, bots:*, modular_bots:*, notifications:*)
+ * - Sequence-numbered snapshot + incremental L2 depth delta broadcasts
+ * - Per-client backpressure protection & slow-client eviction (>2MB buffer)
+ * - 15s ping/pong heartbeat reaper
  */
 
 import { WebSocketServer, WebSocket } from 'ws';
 import { matchingEngine } from '../engine/MatchingEngine.js';
 import { db } from '../db/database.js';
+import { AuthService } from '../auth/AuthService.js';
 import { Trade, Order } from '../db/types.js';
 
 interface ClientSubscription {
   ws: WebSocket;
   channels: Set<string>;
   userId?: string;
+  userRole?: string;
+  isAlive: boolean;
 }
+
+const SOFT_BUFFER_LIMIT_BYTES = 1024 * 1024; // 1 MB backpressure skip threshold
+const HARD_BUFFER_LIMIT_BYTES = 2 * 1024 * 1024; // 2 MB slow-client disconnect threshold
 
 export class MarketDataWebSocketService {
   private wss: WebSocketServer | null = null;
   private clients: Set<ClientSubscription> = new Set();
   private depthInterval: NodeJS.Timeout | null = null;
+  private heartbeatInterval: NodeJS.Timeout | null = null;
   private lastBroadcastDepthSeq: Map<string, number> = new Map();
   private botProvider?: (userId: string) => any[];
   private modularBotsProvider?: (userId: string) => any[];
+  private slowClientsDropped = 0;
 
   setBotProvider(fn: (userId: string) => any[]) {
     this.botProvider = fn;
@@ -38,15 +46,87 @@ export class MarketDataWebSocketService {
     this.modularBotsProvider = fn;
   }
 
+  public getConnectionStats() {
+    return {
+      activeConnections: this.clients.size,
+      slowClientsDropped: this.slowClientsDropped,
+    };
+  }
+
+  private safeSend(client: ClientSubscription, message: string): boolean {
+    if (client.ws.readyState !== WebSocket.OPEN) return false;
+    const buffered = client.ws.bufferedAmount;
+    if (buffered >= HARD_BUFFER_LIMIT_BYTES) {
+      this.slowClientsDropped += 1;
+      this.clients.delete(client);
+      try {
+        client.ws.terminate();
+      } catch {}
+      return false;
+    }
+    if (buffered >= SOFT_BUFFER_LIMIT_BYTES) {
+      return false;
+    }
+    try {
+      client.ws.send(message);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private isPrivateChannel(channel: string): boolean {
+    return (
+      channel.startsWith('orders:') ||
+      channel === 'orders' ||
+      channel.startsWith('bots:') ||
+      channel === 'bots' ||
+      channel.startsWith('modular_bots:') ||
+      channel === 'modular_bots' ||
+      channel.startsWith('notifications:') ||
+      channel === 'notifications'
+    );
+  }
+
+  private authenticateSubscription(sub: ClientSubscription, token?: string): boolean {
+    if (typeof token === 'string' && token.trim().length > 0) {
+      const cleanToken = token.startsWith('Bearer ') ? token.slice(7).trim() : token.trim();
+      const verified = AuthService.authenticateToken(cleanToken);
+      if (verified) {
+        sub.userId = verified.id;
+        sub.userRole = (verified.role || '').toUpperCase();
+        return true;
+      }
+      return false;
+    }
+    return Boolean(sub.userId);
+  }
+
+  private canSubscribePrivateChannel(sub: ClientSubscription, channel: string): boolean {
+    if (!sub.userId) return false;
+    const isAdmin = sub.userRole === 'ADMIN' || sub.userRole === 'SUPERADMIN';
+    if (!channel.includes(':')) {
+      return channel === 'bots' || channel === 'modular_bots'
+        ? isAdmin || sub.userRole === 'MM'
+        : isAdmin;
+    }
+    const targetUserId = channel.split(':')[1];
+    return isAdmin || targetUserId === sub.userId;
+  }
+
   initialize(wss: WebSocketServer) {
     this.wss = wss;
 
     wss.on('connection', (ws: WebSocket) => {
-      const sub: ClientSubscription = { ws, channels: new Set(['ticker']) };
+      const sub: ClientSubscription = { ws, channels: new Set(['ticker']), isAlive: true };
       this.clients.add(sub);
 
+      ws.on('pong', () => {
+        sub.isAlive = true;
+      });
+
       // Send initial ticker snapshot
-      ws.send(JSON.stringify({
+      this.safeSend(sub, JSON.stringify({
         type: 'snapshot',
         channel: 'ticker',
         data: Array.from(db.tradingPairs.values())
@@ -55,54 +135,89 @@ export class MarketDataWebSocketService {
       ws.on('message', (message: string) => {
         try {
           const payload = JSON.parse(message.toString());
-          if (payload.action === 'subscribe' && payload.channel) {
-            sub.channels.add(payload.channel);
-            if (payload.userId) sub.userId = payload.userId;
+          if (!payload || typeof payload !== 'object') return;
 
-            // Send immediate snapshot if depth subscribed
-            if (payload.channel.startsWith('depth:')) {
-              const pairId = payload.channel.split(':')[1];
+          if (payload.action === 'ping') {
+            this.safeSend(sub, JSON.stringify({ type: 'pong', ts: Date.now() }));
+            return;
+          }
+
+          if (payload.action === 'auth' && typeof payload.token === 'string') {
+            const ok = this.authenticateSubscription(sub, payload.token);
+            this.safeSend(sub, JSON.stringify(
+              ok
+                ? { type: 'auth_ok', userId: sub.userId }
+                : { type: 'error', code: 'UNAUTHORIZED', message: 'Invalid WebSocket authentication token' }
+            ));
+            return;
+          }
+
+          if (payload.action === 'subscribe' && typeof payload.channel === 'string') {
+            const channel = payload.channel;
+
+            if (payload.token) {
+              this.authenticateSubscription(sub, payload.token);
+            }
+
+            if (this.isPrivateChannel(channel)) {
+              if (!this.canSubscribePrivateChannel(sub, channel)) {
+                this.safeSend(sub, JSON.stringify({
+                  type: 'error',
+                  code: 'UNAUTHORIZED',
+                  channel,
+                  message: 'Authentication required or unauthorized for private channel'
+                }));
+                return;
+              }
+            }
+
+            sub.channels.add(channel);
+
+            // Send immediate snapshot + seq if depth subscribed
+            if (channel.startsWith('depth:')) {
+              const pairId = channel.split(':')[1];
               const book = matchingEngine.getOrderBook(pairId);
               const depthData = book.getDepth(60);
-              ws.send(JSON.stringify({
+              this.safeSend(sub, JSON.stringify({
                 type: 'depth',
                 pairId,
-                channel: payload.channel,
+                channel,
+                seq: book.eventSequence,
                 data: depthData
               }));
             }
 
-            // Send immediate bot snapshot if bot channel subscribed
-            if (payload.channel.startsWith('bots') || payload.channel === 'bots') {
-              const targetUserId = payload.channel.includes(':')
-                ? payload.channel.split(':')[1]
-                : (sub.userId || payload.userId);
+            // Send immediate bot snapshot if bot channel subscribed (only for verified user)
+            if ((channel.startsWith('bots:') || channel === 'bots') && sub.userId) {
+              const requestedId = channel.includes(':') ? channel.split(':')[1] : sub.userId;
+              const isAdmin = sub.userRole === 'ADMIN' || sub.userRole === 'SUPERADMIN';
+              const targetUserId = isAdmin ? requestedId : sub.userId;
               if (targetUserId && this.botProvider) {
                 const userBots = this.botProvider(targetUserId);
-                ws.send(JSON.stringify({
+                this.safeSend(sub, JSON.stringify({
                   type: 'bot_snapshot',
-                  channel: payload.channel,
+                  channel,
                   data: userBots
                 }));
               }
             }
 
-            if (payload.channel.startsWith('modular_bots')) {
-              const targetUserId = payload.channel.includes(':')
-                ? payload.channel.split(':')[1]
-                : (sub.userId || payload.userId);
+            if ((channel.startsWith('modular_bots:') || channel === 'modular_bots') && sub.userId) {
+              const requestedId = channel.includes(':') ? channel.split(':')[1] : sub.userId;
+              const isAdmin = sub.userRole === 'ADMIN' || sub.userRole === 'SUPERADMIN';
+              const targetUserId = isAdmin ? requestedId : sub.userId;
               if (targetUserId && this.modularBotsProvider) {
-                ws.send(JSON.stringify({
+                this.safeSend(sub, JSON.stringify({
                   type: 'modular_bot_snapshot',
-                  channel: payload.channel,
+                  channel,
                   data: this.modularBotsProvider(targetUserId)
                 }));
               }
             }
-          } else if (payload.action === 'unsubscribe' && payload.channel) {
+          } else if (payload.action === 'unsubscribe' && typeof payload.channel === 'string') {
             sub.channels.delete(payload.channel);
           }
-        } catch (err) {
+        } catch {
           // ignore malformed ws messages
         }
       });
@@ -110,15 +225,37 @@ export class MarketDataWebSocketService {
       ws.on('close', () => {
         this.clients.delete(sub);
       });
+
+      ws.on('error', () => {
+        this.clients.delete(sub);
+      });
     });
+
+    // 15s WebSocket Ping/Pong Heartbeat Reaper
+    this.heartbeatInterval = setInterval(() => {
+      for (const client of this.clients) {
+        if (!client.isAlive) {
+          this.clients.delete(client);
+          try {
+            client.ws.terminate();
+          } catch {}
+          continue;
+        }
+        client.isAlive = false;
+        try {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.ping();
+          }
+        } catch {}
+      }
+    }, 15_000);
+    this.heartbeatInterval.unref?.();
 
     // 250ms Periodic Depth broadcast (dirty-checked via OrderBook.eventSequence)
     this.depthInterval = setInterval(() => {
       this.broadcastPeriodicDepth();
     }, 250);
-    if (typeof this.depthInterval.unref === 'function') {
-      this.depthInterval.unref();
-    }
+    this.depthInterval.unref?.();
   }
 
   private broadcastPeriodicDepth() {
@@ -143,7 +280,8 @@ export class MarketDataWebSocketService {
         }
         this.lastBroadcastDepthSeq.set(pairId, book.eventSequence);
         const depth = book.getDepth(60);
-        this.broadcast(channel, { type: 'depth', pairId, data: depth });
+        const delta = book.consumeDepthDeltas();
+        this.broadcast(channel, { type: 'depth', pairId, seq: book.eventSequence, delta, data: depth });
       }
     }
   }
@@ -153,7 +291,8 @@ export class MarketDataWebSocketService {
     const book = matchingEngine.getOrderBook(pairId);
     this.lastBroadcastDepthSeq.set(pairId, book.eventSequence);
     const depth = book.getDepth(60);
-    this.broadcast(`depth:${pairId}`, { type: 'depth', pairId, data: depth });
+    const delta = book.consumeDepthDeltas();
+    this.broadcast(`depth:${pairId}`, { type: 'depth', pairId, seq: book.eventSequence, delta, data: depth });
   }
 
   broadcastTicker(pair?: any) {
@@ -181,12 +320,8 @@ export class MarketDataWebSocketService {
     }
     const message = JSON.stringify({ channel, ...payload });
     for (const client of this.clients) {
-      if (
-        (client.channels.has(channel) || channel === 'ticker') &&
-        client.ws.readyState === WebSocket.OPEN &&
-        client.ws.bufferedAmount < 1024 * 1024
-      ) {
-        client.ws.send(message);
+      if (client.channels.has(channel) || channel === 'ticker') {
+        this.safeSend(client, message);
       }
     }
   }
@@ -199,13 +334,11 @@ export class MarketDataWebSocketService {
       pair: db.tradingPairs.get(trade.pairId)
     });
 
-    // Notify individual users if subscribed
+    // Notify authenticated owner(s) of fill
     for (const client of this.clients) {
-      if (
-        (client.userId === trade.makerUserId || client.userId === trade.takerUserId) &&
-        client.ws.readyState === WebSocket.OPEN
-      ) {
-        client.ws.send(JSON.stringify({
+      if (!client.userId) continue;
+      if (client.userId === trade.makerUserId || client.userId === trade.takerUserId) {
+        this.safeSend(client, JSON.stringify({
           type: 'trade_notification',
           channel: `orders:${client.userId}`,
           data: trade
@@ -216,13 +349,16 @@ export class MarketDataWebSocketService {
 
   broadcastOrderUpdate(order: Order) {
     const channel = `orders:${order.userId}`;
+    const msg = JSON.stringify({
+      type: 'order_update',
+      channel,
+      data: order
+    });
     for (const client of this.clients) {
-      if (client.userId === order.userId && client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(JSON.stringify({
-          type: 'order_update',
-          channel,
-          data: order
-        }));
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === 'ADMIN' || client.userRole === 'SUPERADMIN';
+      if (client.userId === order.userId || (isAdmin && client.channels.has(channel))) {
+        this.safeSend(client, msg);
       }
     }
   }
@@ -235,14 +371,14 @@ export class MarketDataWebSocketService {
       data: bot
     });
     for (const client of this.clients) {
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === 'ADMIN' || client.userRole === 'SUPERADMIN';
       if (
-        (client.userId === bot.userId ||
-          client.channels.has(channel) ||
-          client.channels.has('bots') ||
-          client.channels.has(`bots:${bot.userId}`)) &&
-        client.ws.readyState === WebSocket.OPEN
+        client.userId === bot.userId ||
+        client.channels.has(channel) ||
+        (isAdmin && client.channels.has('bots'))
       ) {
-        client.ws.send(message);
+        this.safeSend(client, message);
       }
     }
   }
@@ -255,14 +391,14 @@ export class MarketDataWebSocketService {
       data: bot || { id: botId, status: 'STOPPED' }
     });
     for (const client of this.clients) {
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === 'ADMIN' || client.userRole === 'SUPERADMIN';
       if (
-        (client.userId === userId ||
-          client.channels.has(channel) ||
-          client.channels.has('bots') ||
-          client.channels.has(`bots:${userId}`)) &&
-        client.ws.readyState === WebSocket.OPEN
+        client.userId === userId ||
+        client.channels.has(channel) ||
+        (isAdmin && client.channels.has('bots'))
       ) {
-        client.ws.send(message);
+        this.safeSend(client, message);
       }
     }
   }
@@ -274,9 +410,7 @@ export class MarketDataWebSocketService {
       data: assets
     });
     for (const client of this.clients) {
-      if (client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(message);
-      }
+      this.safeSend(client, message);
     }
   }
 
@@ -288,12 +422,9 @@ export class MarketDataWebSocketService {
       data: notification
     });
     for (const client of this.clients) {
-      if (
-        (client.userId === userId || client.channels.has(channel)) &&
-        client.ws.readyState === WebSocket.OPEN &&
-        client.ws.bufferedAmount < 1024 * 1024
-      ) {
-        client.ws.send(message);
+      if (!client.userId) continue;
+      if (client.userId === userId || client.channels.has(channel)) {
+        this.safeSend(client, message);
       }
     }
   }
@@ -305,9 +436,7 @@ export class MarketDataWebSocketService {
       data: announcement
     });
     for (const client of this.clients) {
-      if (client.ws.readyState === WebSocket.OPEN && client.ws.bufferedAmount < 1024 * 1024) {
-        client.ws.send(message);
-      }
+      this.safeSend(client, message);
     }
   }
 
@@ -319,14 +448,14 @@ export class MarketDataWebSocketService {
       data: bot,
     });
     for (const client of this.clients) {
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === 'ADMIN' || client.userRole === 'SUPERADMIN';
       if (
-        (client.userId === bot.ownerUserId ||
-          client.channels.has(channel) ||
-          client.channels.has('modular_bots')) &&
-        client.ws.readyState === WebSocket.OPEN &&
-        client.ws.bufferedAmount < 1024 * 1024
+        client.userId === bot.ownerUserId ||
+        client.channels.has(channel) ||
+        (isAdmin && client.channels.has('modular_bots'))
       ) {
-        client.ws.send(message);
+        this.safeSend(client, message);
       }
     }
   }
@@ -339,12 +468,14 @@ export class MarketDataWebSocketService {
       data: signal,
     });
     for (const client of this.clients) {
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === 'ADMIN' || client.userRole === 'SUPERADMIN';
       if (
-        (client.userId === userId || client.channels.has(channel) || client.channels.has('modular_bots')) &&
-        client.ws.readyState === WebSocket.OPEN &&
-        client.ws.bufferedAmount < 1024 * 1024
+        client.userId === userId ||
+        client.channels.has(channel) ||
+        (isAdmin && client.channels.has('modular_bots'))
       ) {
-        client.ws.send(message);
+        this.safeSend(client, message);
       }
     }
   }
@@ -357,12 +488,14 @@ export class MarketDataWebSocketService {
       data: execution,
     });
     for (const client of this.clients) {
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === 'ADMIN' || client.userRole === 'SUPERADMIN';
       if (
-        (client.userId === userId || client.channels.has(channel) || client.channels.has('modular_bots')) &&
-        client.ws.readyState === WebSocket.OPEN &&
-        client.ws.bufferedAmount < 1024 * 1024
+        client.userId === userId ||
+        client.channels.has(channel) ||
+        (isAdmin && client.channels.has('modular_bots'))
       ) {
-        client.ws.send(message);
+        this.safeSend(client, message);
       }
     }
   }
