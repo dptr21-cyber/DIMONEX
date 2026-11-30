@@ -34,16 +34,26 @@ export class MatchingEngineManager {
   }
 
   private initializeBooks() {
+    this.orderBooks.clear();
     for (const [pairId, pair] of db.tradingPairs.entries()) {
       const book = new OrderBook(pair);
-      // Load any existing initial orders into book
-      for (const order of db.orders.values()) {
-        if (order.pairId === pairId && (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED')) {
-          book.insertOrderIntoBook(order);
-        }
-      }
       this.orderBooks.set(pairId, book);
     }
+    for (const id of db.openOrderIds) {
+      const order = db.orders.get(id);
+      if (order && (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED')) {
+        const book = this.orderBooks.get(order.pairId);
+        if (book) book.insertOrderIntoBook(order);
+      }
+    }
+  }
+
+  public reinitializeBooks() {
+    this.initializeBooks();
+  }
+
+  public getOpenOrderCount(): number {
+    return db.openOrderIds.size;
   }
 
   getOrderBook(pairId: string): OrderBook {

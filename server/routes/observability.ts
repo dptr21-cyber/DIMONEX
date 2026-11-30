@@ -9,6 +9,9 @@
 import { Router } from 'express';
 import { db } from '../db/database.js';
 import { LedgerService } from '../ledger/LedgerService.js';
+import { matchingEngine } from '../engine/MatchingEngine.js';
+import { postgresStore } from '../db/postgresStore.js';
+import { redisClient } from '../db/redisClient.js';
 
 export const observabilityRouter = Router();
 
@@ -25,15 +28,19 @@ observabilityRouter.get('/health', (req, res) => {
     },
     engine: {
       pairsActive: Array.from(db.tradingPairs.values()).filter(p => p.isActive && !p.isHalted).length,
-      openOrders: Array.from(db.orders.values()).filter(o => o.status === 'NEW' || o.status === 'PARTIALLY_FILLED').length,
+      openOrders: matchingEngine.getOpenOrderCount(),
       totalTradesExecuted: db.trades.length
+    },
+    infrastructure: {
+      postgres: postgresStore.getHealthSummary(),
+      redis: redisClient.getHealthSummary()
     }
   });
 });
 
 // Prometheus Standard /metrics Endpoint
 observabilityRouter.get('/metrics', (req, res) => {
-  const openOrdersCount = Array.from(db.orders.values()).filter(o => o.status === 'NEW' || o.status === 'PARTIALLY_FILLED').length;
+  const openOrdersCount = matchingEngine.getOpenOrderCount();
   const invariant = LedgerService.verifyGlobalInvariants();
 
   let metrics = `# HELP dimonex_uptime_seconds Process uptime in seconds

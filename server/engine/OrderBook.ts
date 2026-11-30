@@ -17,6 +17,7 @@ import { Order, Trade, TradingPair, OrderSide, OrderStatus } from '../db/types.j
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { LedgerService } from '../ledger/LedgerService.js';
 import { db } from '../db/database.js';
+import { postgresStore } from '../db/postgresStore.js';
 import { klineService } from './KlineService.js';
 
 export type TradeSettledListener = (trade: Trade) => void;
@@ -304,6 +305,7 @@ export class OrderBook {
 
       // Push to trade history first so 24h stats derive from accurate trade log
       db.trades.push(trade);
+      postgresStore.enqueueTrade(trade);
       this.updateTickerWithTrade(trade);
       klineService.processTrade(trade);
       result.trades.push(trade);
@@ -507,6 +509,7 @@ export class OrderBook {
       }
 
       db.trades.push(trade);
+      postgresStore.enqueueTrade(trade);
       this.updateTickerWithTrade(trade);
       klineService.processTrade(trade);
       res.trades.push(trade);

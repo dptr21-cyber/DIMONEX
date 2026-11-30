@@ -29,6 +29,47 @@ import {
 } from './types.js';
 import type { ModularBotRecord, BacktestReport } from '../services/modularBot/types.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
+import { postgresStore } from './postgresStore.js';
+
+class TrackedMap<K, V> extends Map<K, V> {
+  private onWrite?: (key: K, value: V, prev?: V) => void;
+  private onRemove?: (key: K, prev: V) => void;
+  private onClearHook?: () => void;
+
+  constructor(
+    hooks?: {
+      onWrite?: (key: K, value: V, prev?: V) => void;
+      onRemove?: (key: K, prev: V) => void;
+      onClear?: () => void;
+    }
+  ) {
+    super();
+    this.onWrite = hooks?.onWrite;
+    this.onRemove = hooks?.onRemove;
+    this.onClearHook = hooks?.onClear;
+  }
+
+  set(key: K, value: V): this {
+    const prev = this.get(key);
+    super.set(key, value);
+    this.onWrite?.(key, value, prev);
+    return this;
+  }
+
+  delete(key: K): boolean {
+    const prev = this.get(key);
+    const deleted = super.delete(key);
+    if (deleted && prev !== undefined) {
+      this.onRemove?.(key, prev);
+    }
+    return deleted;
+  }
+
+  clear(): void {
+    super.clear();
+    this.onClearHook?.();
+  }
+}
 
 export const SYSTEM_TREASURY_ID = 'sys-treasury-0000-0000-000000000000';
 export const SYSTEM_FEE_ID = 'sys-fees-0000-0000-000000000000';
@@ -163,13 +204,15 @@ function safeBigInt(val: string | number | bigint | undefined | null): bigint {
 class DatabaseStore {
   users: Map<string, User> = new Map();
   kyc: Map<string, UserKyc> = new Map(); // key: userId
-  ledgerAccounts: Map<string, LedgerAccount> = new Map(); // key: accountId
+  ledgerAccounts: Map<string, LedgerAccount>;
   accountIndex: Map<string, string> = new Map(); // key: `${userId}:${currency}` -> accountId
   journalTransactions: Map<string, JournalTransaction> = new Map();
   journalIdempotencyIndex: Map<string, string> = new Map(); // key: idempotencyKey -> journalId
   ledgerEntries: LedgerEntry[] = [];
   tradingPairs: Map<string, TradingPair> = new Map();
-  orders: Map<string, Order> = new Map();
+  orders: Map<string, Order>;
+  ordersByUser: Map<string, Set<string>> = new Map();
+  openOrderIds: Set<string> = new Set();
   trades: Trade[] = [];
   fiatTransactions: Map<string, FiatTransaction> = new Map();
   cryptoTransactions: Map<string, CryptoTransaction> = new Map();
@@ -222,8 +265,47 @@ class DatabaseStore {
   private saveTimer: NodeJS.Timeout | null = null;
   private isSaving = false;
   private isDirty = false;
+  private isHydrating = false;
+  public lastSavedAt = 0;
 
   constructor() {
+    this.ledgerAccounts = new TrackedMap<string, LedgerAccount>({
+      onWrite: (_id, acc) => {
+        if (!this.isHydrating) {
+          postgresStore.enqueueAccount(acc);
+        }
+      },
+    });
+
+    this.orders = new TrackedMap<string, Order>({
+      onWrite: (id, order) => {
+        let userSet = this.ordersByUser.get(order.userId);
+        if (!userSet) {
+          userSet = new Set();
+          this.ordersByUser.set(order.userId, userSet);
+        }
+        userSet.add(id);
+
+        if (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED') {
+          this.openOrderIds.add(id);
+        } else {
+          this.openOrderIds.delete(id);
+        }
+
+        if (!this.isHydrating) {
+          postgresStore.enqueueOrder(order);
+        }
+      },
+      onRemove: (id, prev) => {
+        this.ordersByUser.get(prev.userId)?.delete(id);
+        this.openOrderIds.delete(id);
+      },
+      onClear: () => {
+        this.ordersByUser.clear();
+        this.openOrderIds.clear();
+      },
+    });
+
     const loaded = this.loadFromDisk();
     if (!loaded) {
       console.log('[DIMONEX Database] Menginisialisasi data awal (seed bootstrap)...');
@@ -815,6 +897,47 @@ class DatabaseStore {
     return result;
   }
 
+  public getUserOrders(userId: string): Order[] {
+    const ids = this.ordersByUser.get(userId);
+    if (!ids || ids.size === 0) return [];
+    const list: Order[] = [];
+    for (const id of ids) {
+      const o = this.orders.get(id);
+      if (o) list.push(o);
+    }
+    return list;
+  }
+
+  public getUserOpenOrders(userId: string, includeMMBotOrders = false): Order[] {
+    const list: Order[] = [];
+    if (!includeMMBotOrders) {
+      const ids = this.ordersByUser.get(userId);
+      if (!ids || ids.size === 0) return [];
+      for (const id of ids) {
+        if (!this.openOrderIds.has(id)) continue;
+        const o = this.orders.get(id);
+        if (o && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')) {
+          list.push(o);
+        }
+      }
+      return list;
+    }
+
+    for (const id of this.openOrderIds) {
+      const o = this.orders.get(id);
+      if (!o || (o.status !== 'NEW' && o.status !== 'PARTIALLY_FILLED')) continue;
+      const isOwner = o.userId === userId;
+      const isMMBotOrder = Boolean(
+        o.clientOrderId &&
+        (o.clientOrderId.startsWith('bot-') || o.clientOrderId.includes('-ord-') || o.clientOrderId.includes('-vol-'))
+      );
+      if (isOwner || isMMBotOrder) {
+        list.push(o);
+      }
+    }
+    return list;
+  }
+
   public scheduleSave() {
     this.isDirty = true;
     if (process.env.VERCEL === '1') {
@@ -825,7 +948,7 @@ class DatabaseStore {
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       void this.saveToDiskAsync();
-    }, 25_000);
+    }, postgresStore.isReady() ? 15_000 : 25_000);
     if (typeof this.saveTimer.unref === 'function') {
       this.saveTimer.unref();
     }
@@ -836,7 +959,7 @@ class DatabaseStore {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    this.saveToDisk();
+    this.writeDiskSnapshotSync();
   }
 
   /**
@@ -1432,6 +1555,19 @@ class DatabaseStore {
     this.isDirty = false;
     try {
       const { jsonStr, targetFiles } = this.prepareSnapshotPayload();
+      const savedAt = Date.now();
+      this.lastSavedAt = savedAt;
+
+      if (postgresStore.isReady()) {
+        await Promise.all([
+          postgresStore.flushBatchQueue(),
+          postgresStore.saveSnapshot('exchange_state', jsonStr, savedAt),
+        ]);
+        if (process.env.ENABLE_DISK_MIRROR !== 'true') {
+          return true;
+        }
+      }
+
       for (const filePath of targetFiles) {
         try {
           const tempFile = `${filePath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
@@ -1448,7 +1584,7 @@ class DatabaseStore {
       }
       return true;
     } catch (err) {
-      console.error('[DIMONEX Database] Gagal menyimpan snapshot asinkron ke disk:', err);
+      console.error('[DIMONEX Database] Gagal menyimpan snapshot asinkron:', err);
       return false;
     } finally {
       this.isSaving = false;
@@ -1458,12 +1594,13 @@ class DatabaseStore {
     }
   }
 
-  public saveToDisk(): boolean {
+  private writeDiskSnapshotSync(): boolean {
     if (this.isSaving) return false;
     this.isSaving = true;
     this.isDirty = false;
     try {
       const { jsonStr, targetFiles } = this.prepareSnapshotPayload();
+      this.lastSavedAt = Date.now();
 
       for (const filePath of targetFiles) {
         try {
@@ -1475,7 +1612,7 @@ class DatabaseStore {
             fs.copyFileSync(tempFile, filePath);
             try { fs.unlinkSync(tempFile); } catch {}
           }
-        } catch (fErr) {
+        } catch {
           // Continue to next path if write fails
         }
       }
@@ -1485,6 +1622,190 @@ class DatabaseStore {
       return false;
     } finally {
       this.isSaving = false;
+    }
+  }
+
+  public saveToDisk(): boolean {
+    // When PostgreSQL is active in production, avoid blocking the Node.js event loop
+    // on synchronous JSON stringify/disk writes for routine operations; flush asynchronously.
+    if (postgresStore.isReady()) {
+      this.scheduleSave();
+      void this.saveToDiskAsync();
+      return true;
+    }
+    return this.writeDiskSnapshotSync();
+  }
+
+  public hydrateFromPersistedState(data: PersistedExchangeState, sourceLabel = 'disk'): boolean {
+    if (!data || !Array.isArray(data.users) || !Array.isArray(data.ledgerAccounts)) {
+      return false;
+    }
+    this.isHydrating = true;
+    try {
+      this.users = new Map(data.users);
+      this.kyc = new Map(data.kyc || []);
+      this.ledgerAccounts.clear();
+      for (const [id, acc] of data.ledgerAccounts) {
+        this.ledgerAccounts.set(id, acc);
+      }
+      this.accountIndex = new Map(data.accountIndex || []);
+      const rawJournals = data.journalTransactions || [];
+      if (rawJournals.length > 1000) {
+        rawJournals.sort((a, b) => b[1].createdAt - a[1].createdAt);
+        rawJournals.length = 1000;
+      }
+      this.journalTransactions = new Map(rawJournals);
+      const keepJournalIds = new Set(rawJournals.map(e => e[0]));
+      const rawIdemp = (data.journalIdempotencyIndex || []).filter(e => keepJournalIds.has(e[1]));
+      this.journalIdempotencyIndex = new Map(rawIdemp);
+      this.ledgerEntries = data.ledgerEntries || [];
+      this.tradingPairs = new Map(data.tradingPairs || []);
+
+      const rawOrders = data.orders || [];
+      const openOrders: [string, Order][] = [];
+      const closedOrders: [string, Order][] = [];
+      for (const [id, order] of rawOrders) {
+        if (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED') {
+          if (order.status === 'PARTIALLY_FILLED' && (order.timeInForce === 'IOC' || order.orderType === 'MARKET')) {
+            order.status = 'CANCELLED';
+            order.lockedAmount = '0';
+            closedOrders.push([id, order]);
+          } else {
+            openOrders.push([id, order]);
+          }
+        } else {
+          closedOrders.push([id, order]);
+        }
+      }
+      if (closedOrders.length > 1000) {
+        closedOrders.sort((a, b) => b[1].createdAt - a[1].createdAt);
+        closedOrders.length = 1000;
+      }
+      this.orders.clear();
+      for (const [id, order] of openOrders) {
+        this.orders.set(id, order);
+      }
+      for (const [id, order] of closedOrders) {
+        this.orders.set(id, order);
+      }
+
+      this.trades = (data.trades || []).slice(-2000);
+      this.fiatTransactions = new Map(data.fiatTransactions || []);
+      this.cryptoTransactions = new Map(data.cryptoTransactions || []);
+      this.apiKeys = new Map(data.apiKeys || []);
+      this.auditLogs = (data.auditLogs || []).slice(-1000);
+      this.sessions = new Map(data.sessions || []);
+      this.botInstances = new Map(data.botInstances || []);
+      if (data.riskControls) {
+        this.riskControls = { ...DEFAULT_RISK_CONTROLS, ...data.riskControls };
+        if (!data.riskControls.riskControlsPolicyVersion || data.riskControls.riskControlsPolicyVersion < 2) {
+          if (this.riskControls.selfTradePreventionPolicy === 'CANCEL_MAKER') {
+            this.riskControls.selfTradePreventionPolicy = 'ALLOW_WASH';
+          }
+          this.riskControls.riskControlsPolicyVersion = 2;
+        }
+      }
+      if (data.assets) this.assets = new Map(data.assets);
+      if (data.listingRequests) this.listingRequests = new Map(data.listingRequests);
+      if (data.listingApprovals) this.listingApprovals = new Map(data.listingApprovals);
+      if (data.markets) this.markets = new Map(data.markets);
+      if (data.listingAuditEvents) this.listingAuditEvents = data.listingAuditEvents;
+      if (data.outboxEvents) this.outboxEvents = new Map(data.outboxEvents);
+      if (data.idempotencyRecords) this.idempotencyRecords = new Map(data.idempotencyRecords);
+      if (data.portfolioRebalanceConfigs) this.portfolioRebalanceConfigs = new Map(data.portfolioRebalanceConfigs);
+      if (data.externalWsWhitelist) this.externalWsWhitelist = new Map(data.externalWsWhitelist);
+      if (data.priceThresholdTriggers) this.priceThresholdTriggers = new Map(data.priceThresholdTriggers);
+      if (data.priceThresholdEvents) this.priceThresholdEvents = data.priceThresholdEvents.slice(-500);
+      if (data.futuresOrders) this.futuresOrders = new Map(data.futuresOrders);
+      if (data.futuresPositions) this.futuresPositions = new Map(data.futuresPositions);
+      if (data.mediaAssets) this.mediaAssets = new Map(data.mediaAssets);
+      if (data.announcements) this.announcements = new Map(data.announcements);
+      if (data.announcementVersions) this.announcementVersions = data.announcementVersions;
+      if (data.cmsAuditLogs) this.cmsAuditLogs = data.cmsAuditLogs;
+      if (data.notificationCampaigns) this.notificationCampaigns = new Map(data.notificationCampaigns);
+      if (data.notificationOutboxJobs) this.notificationOutboxJobs = new Map(data.notificationOutboxJobs);
+      if (data.notificationDeliveries) this.notificationDeliveries = new Map(data.notificationDeliveries);
+      if (data.userNotifications) this.userNotifications = new Map(data.userNotifications);
+      if (data.userNotificationPreferences) this.userNotificationPreferences = new Map(data.userNotificationPreferences);
+      if (data.rewardTasks) this.rewardTasks = new Map(data.rewardTasks);
+      if (data.rewardVouchers) this.rewardVouchers = new Map(data.rewardVouchers);
+      if (data.voucherRedemptions) this.voucherRedemptions = new Map(data.voucherRedemptions);
+      if (data.rewardClaims) this.rewardClaims = new Map(data.rewardClaims);
+      if (data.referralRelations) this.referralRelations = new Map(data.referralRelations);
+      if (data.referralPayouts) this.referralPayouts = new Map(data.referralPayouts);
+      if (data.volumeExecutionV2Bots) this.volumeExecutionV2Bots = new Map(data.volumeExecutionV2Bots);
+      if (data.chartDrawings) this.chartDrawings = new Map(data.chartDrawings);
+      if (data.earnVaults) this.earnVaults = new Map(data.earnVaults);
+      if (data.earnPositions) this.earnPositions = new Map(data.earnPositions);
+      if (data.earnPayouts) this.earnPayouts = data.earnPayouts;
+      if (data.copyMasters) this.copyMasters = new Map(data.copyMasters);
+      if (data.copyRelationships) this.copyRelationships = new Map(data.copyRelationships);
+      if (data.copyMirroredOrders) this.copyMirroredOrders = data.copyMirroredOrders;
+      if (data.dailyPnlSnapshots) this.dailyPnlSnapshots = new Map(data.dailyPnlSnapshots);
+      if (data.deletedAssetSymbols) this.deletedAssetSymbols = new Set(data.deletedAssetSymbols);
+      if (data.modularBots) this.modularBots = new Map(data.modularBots);
+      if (data.modularBacktests) this.modularBacktests = data.modularBacktests;
+
+      this.lastSavedAt = Number(data.savedAt || Date.now());
+      console.log(`[DIMONEX Database] Berhasil memuat snapshot ${sourceLabel}: ${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi, ${this.sessions.size} sesi login aktif.`);
+      return true;
+    } finally {
+      this.isHydrating = false;
+    }
+  }
+
+  public async bootstrapPostgresPersistence(): Promise<void> {
+    if (!postgresStore.isEnabled()) return;
+    const ok = await postgresStore.ensureSchema();
+    if (!ok) return;
+
+    const pgSnap = await postgresStore.loadSnapshot<PersistedExchangeState>('exchange_state');
+    if (pgSnap && pgSnap.payload && pgSnap.updatedAt >= this.lastSavedAt) {
+      this.hydrateFromPersistedState(pgSnap.payload, 'PostgreSQL');
+      const delta = await postgresStore.fetchChangesSince(pgSnap.updatedAt);
+      if (delta.accounts.length > 0 || delta.orders.length > 0 || delta.trades.length > 0) {
+        this.isHydrating = true;
+        try {
+          for (const acc of delta.accounts) {
+            this.ledgerAccounts.set(acc.id, acc);
+            this.accountIndex.set(`${acc.userId}:${acc.currency}`, acc.id);
+          }
+          for (const ord of delta.orders) {
+            this.orders.set(ord.id, ord);
+          }
+          if (delta.trades.length > 0) {
+            const seen = new Set(this.trades.map(t => t.id));
+            for (const tr of delta.trades) {
+              if (!seen.has(tr.id)) {
+                this.trades.push(tr);
+                seen.add(tr.id);
+              }
+            }
+            if (this.trades.length > 2000) {
+              this.trades = this.trades.slice(-2000);
+            }
+          }
+        } finally {
+          this.isHydrating = false;
+        }
+        console.log(`[DIMONEX PostgreSQL] Memulihkan delta crash-recovery: ${delta.orders.length} order, ${delta.trades.length} trade, ${delta.accounts.length} akun.`);
+      }
+      this.ensureTradingPairs();
+      this.ensureRequiredAccounts();
+      this.ensureInitialListingData();
+      this.ensureExternalWsWhitelist();
+      this.cleanExpiredSessions();
+      this.recalculatePair24hStats();
+    } else {
+      const { jsonStr } = this.prepareSnapshotPayload();
+      const ts = this.lastSavedAt || Date.now();
+      await postgresStore.saveSnapshot('exchange_state', jsonStr, ts);
+      await postgresStore.seedInitialRows({
+        accounts: Array.from(this.ledgerAccounts.values()),
+        orders: Array.from(this.orders.values()),
+        trades: this.trades,
+      });
+      console.log(`[DIMONEX PostgreSQL] Migrasi state awal selesai (${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi).`);
     }
   }
 
@@ -1503,110 +1824,10 @@ class DatabaseStore {
             const raw = fs.readFileSync(p, 'utf-8');
             if (!raw || raw.trim().length === 0) continue;
             const data: PersistedExchangeState = JSON.parse(raw);
-            if (!data || !Array.isArray(data.users) || !Array.isArray(data.ledgerAccounts)) {
-              continue;
+            if (this.hydrateFromPersistedState(data, `disk (${p})`)) {
+              this.lastLoadedMtime = fs.statSync(p).mtimeMs;
+              return true;
             }
-
-            this.users = new Map(data.users);
-            this.kyc = new Map(data.kyc || []);
-            this.ledgerAccounts = new Map(data.ledgerAccounts);
-            this.accountIndex = new Map(data.accountIndex || []);
-            const rawJournals = data.journalTransactions || [];
-            if (rawJournals.length > 1000) {
-              rawJournals.sort((a, b) => b[1].createdAt - a[1].createdAt);
-              rawJournals.length = 1000;
-            }
-            this.journalTransactions = new Map(rawJournals);
-            const keepJournalIds = new Set(rawJournals.map(e => e[0]));
-            const rawIdemp = (data.journalIdempotencyIndex || []).filter(e => keepJournalIds.has(e[1]));
-            this.journalIdempotencyIndex = new Map(rawIdemp);
-            this.ledgerEntries = data.ledgerEntries || [];
-            this.tradingPairs = new Map(data.tradingPairs || []);
-
-            // Normalize and prune orders on boot
-            const rawOrders = data.orders || [];
-            const openOrders: [string, Order][] = [];
-            const closedOrders: [string, Order][] = [];
-            for (const [id, order] of rawOrders) {
-              if (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED') {
-                // Expired IOC / MARKET orders from legacy snapshots should never stay open in the book
-                if (order.status === 'PARTIALLY_FILLED' && (order.timeInForce === 'IOC' || order.orderType === 'MARKET')) {
-                  order.status = 'CANCELLED';
-                  order.lockedAmount = '0';
-                  closedOrders.push([id, order]);
-                } else {
-                  openOrders.push([id, order]);
-                }
-              } else {
-                closedOrders.push([id, order]);
-              }
-            }
-            if (closedOrders.length > 1000) {
-              closedOrders.sort((a, b) => b[1].createdAt - a[1].createdAt);
-              closedOrders.length = 1000;
-            }
-            this.orders = new Map([...openOrders, ...closedOrders]);
-
-            this.trades = (data.trades || []).slice(-2000);
-            this.fiatTransactions = new Map(data.fiatTransactions || []);
-            this.cryptoTransactions = new Map(data.cryptoTransactions || []);
-            this.apiKeys = new Map(data.apiKeys || []);
-            this.auditLogs = (data.auditLogs || []).slice(-1000);
-            this.sessions = new Map(data.sessions || []);
-            this.botInstances = new Map(data.botInstances || []);
-            if (data.riskControls) {
-              this.riskControls = { ...DEFAULT_RISK_CONTROLS, ...data.riskControls };
-              if (!data.riskControls.riskControlsPolicyVersion || data.riskControls.riskControlsPolicyVersion < 2) {
-                if (this.riskControls.selfTradePreventionPolicy === 'CANCEL_MAKER') {
-                  this.riskControls.selfTradePreventionPolicy = 'ALLOW_WASH';
-                }
-                this.riskControls.riskControlsPolicyVersion = 2;
-              }
-            }
-            if (data.assets) this.assets = new Map(data.assets);
-            if (data.listingRequests) this.listingRequests = new Map(data.listingRequests);
-            if (data.listingApprovals) this.listingApprovals = new Map(data.listingApprovals);
-            if (data.markets) this.markets = new Map(data.markets);
-            if (data.listingAuditEvents) this.listingAuditEvents = data.listingAuditEvents;
-            if (data.outboxEvents) this.outboxEvents = new Map(data.outboxEvents);
-            if (data.idempotencyRecords) this.idempotencyRecords = new Map(data.idempotencyRecords);
-            if (data.portfolioRebalanceConfigs) this.portfolioRebalanceConfigs = new Map(data.portfolioRebalanceConfigs);
-            if (data.externalWsWhitelist) this.externalWsWhitelist = new Map(data.externalWsWhitelist);
-            if (data.priceThresholdTriggers) this.priceThresholdTriggers = new Map(data.priceThresholdTriggers);
-            if (data.priceThresholdEvents) this.priceThresholdEvents = data.priceThresholdEvents.slice(-500);
-            if (data.futuresOrders) this.futuresOrders = new Map(data.futuresOrders);
-            if (data.futuresPositions) this.futuresPositions = new Map(data.futuresPositions);
-            if (data.mediaAssets) this.mediaAssets = new Map(data.mediaAssets);
-            if (data.announcements) this.announcements = new Map(data.announcements);
-            if (data.announcementVersions) this.announcementVersions = data.announcementVersions;
-            if (data.cmsAuditLogs) this.cmsAuditLogs = data.cmsAuditLogs;
-            if (data.notificationCampaigns) this.notificationCampaigns = new Map(data.notificationCampaigns);
-            if (data.notificationOutboxJobs) this.notificationOutboxJobs = new Map(data.notificationOutboxJobs);
-            if (data.notificationDeliveries) this.notificationDeliveries = new Map(data.notificationDeliveries);
-            if (data.userNotifications) this.userNotifications = new Map(data.userNotifications);
-            if (data.userNotificationPreferences) this.userNotificationPreferences = new Map(data.userNotificationPreferences);
-            if (data.rewardTasks) this.rewardTasks = new Map(data.rewardTasks);
-            if (data.rewardVouchers) this.rewardVouchers = new Map(data.rewardVouchers);
-            if (data.voucherRedemptions) this.voucherRedemptions = new Map(data.voucherRedemptions);
-            if (data.rewardClaims) this.rewardClaims = new Map(data.rewardClaims);
-            if (data.referralRelations) this.referralRelations = new Map(data.referralRelations);
-            if (data.referralPayouts) this.referralPayouts = new Map(data.referralPayouts);
-            if (data.volumeExecutionV2Bots) this.volumeExecutionV2Bots = new Map(data.volumeExecutionV2Bots);
-            if (data.chartDrawings) this.chartDrawings = new Map(data.chartDrawings);
-            if (data.earnVaults) this.earnVaults = new Map(data.earnVaults);
-            if (data.earnPositions) this.earnPositions = new Map(data.earnPositions);
-            if (data.earnPayouts) this.earnPayouts = data.earnPayouts;
-            if (data.copyMasters) this.copyMasters = new Map(data.copyMasters);
-            if (data.copyRelationships) this.copyRelationships = new Map(data.copyRelationships);
-            if (data.copyMirroredOrders) this.copyMirroredOrders = data.copyMirroredOrders;
-            if (data.dailyPnlSnapshots) this.dailyPnlSnapshots = new Map(data.dailyPnlSnapshots);
-            if (data.deletedAssetSymbols) this.deletedAssetSymbols = new Set(data.deletedAssetSymbols);
-            if (data.modularBots) this.modularBots = new Map(data.modularBots);
-            if (data.modularBacktests) this.modularBacktests = data.modularBacktests;
-
-            this.lastLoadedMtime = fs.statSync(p).mtimeMs;
-            console.log(`[DIMONEX Database] Berhasil memuat snapshot disk (${p}): ${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi, ${this.sessions.size} sesi login aktif.`);
-            return true;
           } catch (readErr) {
             console.warn(`[DIMONEX Database] Gagal membaca ${p}:`, readErr);
           }

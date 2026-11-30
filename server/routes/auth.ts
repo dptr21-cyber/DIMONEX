@@ -9,8 +9,15 @@
 import { Router, Request, Response } from 'express';
 import { AuthService, BlockedEmailDomainError } from '../auth/AuthService.js';
 import { db } from '../db/database.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 
 export const authRouter = Router();
+
+const authRateLimiter = createRateLimiter({
+  prefix: 'auth-ip',
+  limit: 30,
+  windowMs: 60_000,
+});
 
 // Middleware to extract logged-in user
 export const requireAuth = (req: Request, res: Response, next: Function) => {
@@ -52,7 +59,7 @@ export const requireMM = (req: Request, res: Response, next: Function) => {
   });
 };
 
-authRouter.post('/register', (req, res) => {
+authRouter.post('/register', authRateLimiter, (req, res) => {
   try {
     const { email, password, referralCode } = req.body;
     if (!email || !password) {
@@ -78,7 +85,7 @@ authRouter.post('/register', (req, res) => {
   }
 });
 
-authRouter.post('/login', (req, res) => {
+authRouter.post('/login', authRateLimiter, (req, res) => {
   try {
     const { email, password, totpCode } = req.body;
     if (!email || !password) {

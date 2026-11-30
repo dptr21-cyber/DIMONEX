@@ -17,6 +17,7 @@ import fs from 'fs';
 import path from 'path';
 import { Trade, TradingPair } from '../db/types.js';
 import { db, getExchangeDataDirectory } from '../db/database.js';
+import { postgresStore } from '../db/postgresStore.js';
 
 export interface Candle {
   time: number; // Unix timestamp in seconds (aligned to timeframe interval)
@@ -126,6 +127,33 @@ export class KlineService {
     }
   }
 
+  public async syncWithPostgres(): Promise<void> {
+    if (!postgresStore.isReady()) return;
+    const snap = await postgresStore.loadSnapshot<Record<string, Candle[]>>('klines_state');
+    if (snap && snap.payload && typeof snap.payload === 'object' && Object.keys(snap.payload).length > 0) {
+      let pgCandles = 0;
+      for (const arr of Object.values(snap.payload)) {
+        if (Array.isArray(arr)) pgCandles += arr.length;
+      }
+      let localCandles = 0;
+      for (const arr of this.klineStore.values()) localCandles += arr.length;
+
+      if (pgCandles >= localCandles) {
+        this.klineStore.clear();
+        for (const [k, v] of Object.entries(snap.payload)) {
+          if (Array.isArray(v)) {
+            this.klineStore.set(k, v.length > 1000 ? v.slice(-1000) : v);
+          }
+        }
+        console.log(`[KlineService] Memuat ${this.klineStore.size} timeframe candle dari PostgreSQL (${pgCandles} candle total).`);
+        return;
+      }
+    }
+
+    const jsonStr = this.fastStringify(this.buildPayloadObject());
+    await postgresStore.saveSnapshot('klines_state', jsonStr, Date.now());
+  }
+
   public async saveToDiskAsync(): Promise<boolean> {
     if (!this.isDirty && this.klineStore.size > 0) return true;
     if (this.isSavingAsync) return false;
@@ -133,6 +161,12 @@ export class KlineService {
     this.isDirty = false;
     try {
       const jsonStr = this.fastStringify(this.buildPayloadObject());
+      if (postgresStore.isReady()) {
+        await postgresStore.saveSnapshot('klines_state', jsonStr, Date.now());
+        if (process.env.ENABLE_DISK_MIRROR !== 'true') {
+          return true;
+        }
+      }
       const targetFiles = this.getTargetFilePaths();
       for (const filePath of targetFiles) {
         try {
@@ -161,6 +195,11 @@ export class KlineService {
   }
 
   public saveToDisk(): boolean {
+    if (postgresStore.isReady()) {
+      this.scheduleSave();
+      void this.saveToDiskAsync();
+      return true;
+    }
     try {
       this.isDirty = false;
       const jsonStr = this.fastStringify(this.buildPayloadObject());

@@ -16,6 +16,7 @@ import { requireAuth } from './auth.js';
 import { requireHmacAuth } from './apiKeys.js';
 import { matchingEngine } from '../engine/MatchingEngine.js';
 import { db, SYSTEM_TREASURY_ID } from '../db/database.js';
+import { postgresStore } from '../db/postgresStore.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { marketWsService } from '../websocket/MarketDataWs.js';
 
@@ -143,6 +144,12 @@ export async function saveBotsToDiskAsync() {
   isBotsDirty = false;
   try {
     const { jsonStr, targetFiles } = prepareBotsSnapshotPayload();
+    if (postgresStore.isReady()) {
+      await postgresStore.saveSnapshot('bots_state', jsonStr, Date.now());
+      if (process.env.ENABLE_DISK_MIRROR !== 'true') {
+        return;
+      }
+    }
     for (const filePath of targetFiles) {
       try {
         const tempFile = `${filePath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
@@ -167,7 +174,11 @@ export async function saveBotsToDiskAsync() {
   }
 }
 
-export function saveBotsToDisk() {
+export function flushBotsSync() {
+  if (saveBotsTimer) {
+    clearTimeout(saveBotsTimer);
+    saveBotsTimer = null;
+  }
   try {
     isBotsDirty = false;
     const { jsonStr, targetFiles } = prepareBotsSnapshotPayload();
@@ -182,13 +193,22 @@ export function saveBotsToDisk() {
           fs.copyFileSync(tempFile, filePath);
           try { fs.unlinkSync(tempFile); } catch {}
         }
-      } catch (fErr) {
+      } catch {
         // Continue to other file paths
       }
     }
   } catch (err) {
     console.error('[DIMONEX Bot Engine] Gagal menyimpan bots ke disk:', err);
   }
+}
+
+export function saveBotsToDisk() {
+  if (postgresStore.isReady()) {
+    scheduleSaveBots();
+    void saveBotsToDiskAsync();
+    return;
+  }
+  flushBotsSync();
 }
 
 function addBotLog(bot: ActiveBot, message: string, type: 'INFO' | 'ORDER' | 'FILL' | 'ERROR' = 'INFO') {
@@ -241,8 +261,9 @@ botRouter.get('/open-orders', requireAuthOrHmac, (req, res) => {
   const botOrderIds = new Set<string>();
   userBots.forEach(b => b.deployedOrderIds.forEach(id => botOrderIds.add(id)));
 
-  const openOrders = Array.from(db.orders.values())
-    .filter(o => o.userId === user.id && (botOrderIds.has(o.id) || (o.clientOrderId && o.clientOrderId.startsWith('bot-'))) && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED'))
+  const openOrders = db
+    .getUserOpenOrders(user.id, false)
+    .filter(o => botOrderIds.has(o.id) || (o.clientOrderId && o.clientOrderId.startsWith('bot-')))
     .sort((a, b) => b.createdAt - a.createdAt);
 
   res.json(openOrders);
@@ -861,13 +882,52 @@ export function loadBotsFromDisk() {
 
     // Register exit handlers to ensure bot state is always flushed
     const onExit = () => {
-      saveBotsToDisk();
+      flushBotsSync();
     };
     process.on('SIGINT', onExit);
     process.on('SIGTERM', onExit);
     process.on('beforeExit', onExit);
   } catch (err) {
     console.warn('[DIMONEX Bot Engine] Gagal memuat bots dari disk:', err);
+  }
+}
+
+export async function bootstrapBotsFromPostgres(): Promise<void> {
+  if (!postgresStore.isReady()) return;
+  try {
+    const snap = await postgresStore.loadSnapshot<ActiveBot[]>('bots_state');
+    if (snap && Array.isArray(snap.payload) && snap.payload.length >= activeBots.size && snap.payload.length > 0) {
+      for (const timer of botIntervals.values()) {
+        clearInterval(timer);
+      }
+      botIntervals.clear();
+      activeBots.clear();
+
+      let volIdx = 0;
+      for (const bot of snap.payload) {
+        if (bot.deployedOrderIds && bot.deployedOrderIds.length > 80) {
+          bot.deployedOrderIds = bot.deployedOrderIds.slice(-80);
+        }
+        if (bot.logs && bot.logs.length > 80) {
+          bot.logs = bot.logs.slice(0, 80);
+        }
+        activeBots.set(bot.id, bot);
+        if (bot.status === 'RUNNING' && bot.strategy === 'VOLUME_BOT') {
+          const delay = 2500 + volIdx * 250;
+          volIdx++;
+          setTimeout(() => {
+            startVolumeBotRunner(bot.id);
+          }, delay);
+        }
+      }
+      console.log(`[DIMONEX Bot Engine] Berhasil memuat ${activeBots.size} bot dari PostgreSQL.`);
+      return;
+    }
+
+    const { jsonStr } = prepareBotsSnapshotPayload();
+    await postgresStore.saveSnapshot('bots_state', jsonStr, Date.now());
+  } catch (err: any) {
+    console.warn('[DIMONEX Bot Engine] Sinkronisasi PostgreSQL gagal:', err?.message || err);
   }
 }
 

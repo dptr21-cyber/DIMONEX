@@ -1,0 +1,12 @@
+node_modules
+.git
+.gitignore
+dist
+server.js
+*.log
+.env
+.env.*
+!.env.example
+coverage
+.DS_Store
+server/data/*.tmp.*

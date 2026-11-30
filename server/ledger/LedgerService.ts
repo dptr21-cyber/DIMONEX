@@ -15,6 +15,7 @@
 
 import crypto from 'crypto';
 import { db, SYSTEM_FEE_ID, SYSTEM_HOT_WALLET_ID } from '../db/database.js';
+import { postgresStore } from '../db/postgresStore.js';
 import { JournalTransaction, LedgerEntry, LedgerAccount, JournalTxType } from '../db/types.js';
 
 export interface EntryDraft {
@@ -137,6 +138,9 @@ export class LedgerService {
     db.journalTransactions.set(journal.id, journal);
     db.journalIdempotencyIndex.set(req.idempotencyKey, journal.id);
     db.ledgerEntries.push(...createdEntries);
+    for (const entry of createdEntries) {
+      postgresStore.enqueueLedgerEntry(entry);
+    }
     db.scheduleSave();
 
     return { journal, entries: createdEntries };

@@ -10,6 +10,8 @@ import { Router } from 'express';
 import { requireAuth } from './auth.js';
 import { matchingEngine } from '../engine/MatchingEngine.js';
 import { db } from '../db/database.js';
+import { redisClient } from '../db/redisClient.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 import { marketWsService } from '../websocket/MarketDataWs.js';
 import { klineService } from '../engine/KlineService.js';
 import { ensureScheduledPairEntry } from '../services/MarketLifecycleScheduler.js';
@@ -18,15 +20,30 @@ import { ChartDrawingRecord } from '../db/types.js';
 
 export const tradingRouter = Router();
 
+const spotOrderRateLimiter = createRateLimiter({
+  prefix: 'spot-order',
+  limit: 120,
+  windowMs: 10_000,
+  keyByUser: true,
+});
+
 let cachedPairsPayload: { data: any[]; sig: string; expiresAt: number } | null = null;
 
 // Get All Active Trading Pairs
-tradingRouter.get('/pairs', (req, res) => {
+tradingRouter.get('/pairs', async (_req, res) => {
   const latestTrade = db.trades.length > 0 ? db.trades[db.trades.length - 1] : null;
   const sig = `${db.tradingPairs.size}:${db.markets.size}:${db.listingRequests.size}:${db.assets.size}:${db.trades.length}:${latestTrade?.id || ''}`;
   const now = Date.now();
   if (cachedPairsPayload && cachedPairsPayload.sig === sig && now < cachedPairsPayload.expiresAt) {
     return res.json(cachedPairsPayload.data);
+  }
+  const redisKey = `dimonex:pairs:${sig}`;
+  if (redisClient.isConnected()) {
+    const cachedRedis = await redisClient.cacheGetJson<any[]>(redisKey);
+    if (cachedRedis) {
+      cachedPairsPayload = { data: cachedRedis, sig, expiresAt: now + 1500 };
+      return res.json(cachedRedis);
+    }
   }
   // Sync active markets from db.markets into db.tradingPairs if not already present
   for (const market of db.markets.values()) {
@@ -121,6 +138,7 @@ tradingRouter.get('/pairs', (req, res) => {
     sig,
     expiresAt: now + 1500,
   };
+  void redisClient.cacheSetJson(redisKey, enrichedPairs, 1500);
 
   res.json(enrichedPairs);
 });
@@ -134,10 +152,21 @@ tradingRouter.get('/ticker/:pairId', (req, res) => {
 });
 
 // Get L2 Order Book Depth
-tradingRouter.get('/depth/:pairId', (req, res) => {
+tradingRouter.get('/depth/:pairId', async (req, res) => {
   try {
-    const book = matchingEngine.getOrderBook(req.params.pairId);
+    const pairId = req.params.pairId;
+    const depthCacheKey = `depth:${pairId}`;
+    if (redisClient.isConnected()) {
+      const cached = await redisClient.cacheGetJson(depthCacheKey);
+      if (cached) {
+        return res.json(cached);
+      }
+    }
+    const book = matchingEngine.getOrderBook(pairId);
     const depth = book.getDepth(100);
+    if (redisClient.isConnected()) {
+      void redisClient.cacheSetJson(depthCacheKey, depth, 250);
+    }
     res.json(depth);
   } catch (err: any) {
     res.status(404).json({ error: err.message });
@@ -335,13 +364,23 @@ tradingRouter.get('/history', (req, res) => {
 });
 
 // Place New Order
-tradingRouter.post('/order', requireAuth, (req, res) => {
+tradingRouter.post('/order', requireAuth, spotOrderRateLimiter, async (req, res) => {
   try {
     const user = (req as any).user;
     const { pairId, side, orderType, timeInForce, price, quantity, clientOrderId } = req.body;
 
     if (!pairId || !side || !orderType || !quantity) {
       return res.status(400).json({ error: 'Parameter order tidak lengkap' });
+    }
+
+    const idempRaw = (req.headers['x-idempotency-key'] as string) || (typeof clientOrderId === 'string' ? clientOrderId.trim() : '');
+    if (idempRaw) {
+      const acquired = await redisClient.acquireIdempotencyLock(`order:${user.id}:${pairId}:${idempRaw}`, 5000);
+      if (!acquired) {
+        return res.status(409).json({
+          error: 'Order duplikat terdeteksi dalam jeda singkat (idempotency protection).'
+        });
+      }
     }
 
     const targetPair = db.tradingPairs.get(pairId);
@@ -366,6 +405,12 @@ tradingRouter.post('/order', requireAuth, (req, res) => {
       quantity: String(quantity),
       clientOrderId
     });
+
+    // Invalidate cached depth (and pairs payload if trade executed)
+    void redisClient.cacheDel(`depth:${pairId}`);
+    if (result.trades.length > 0) {
+      cachedPairsPayload = null;
+    }
 
     // Broadcast trades via WebSocket
     for (const trade of result.trades) {
@@ -404,6 +449,7 @@ function performCancelOrder(orderId: string, user: any, pairId?: string) {
   }
 
   const cancelledOrder = matchingEngine.cancelOrder(orderId, user.id, resolvedPairId, user.role);
+  void redisClient.cacheDel(`depth:${resolvedPairId}`);
   marketWsService.broadcastOrderUpdate(cancelledOrder);
 
   // Immediately broadcast updated depth to all subscribers
@@ -461,15 +507,7 @@ tradingRouter.get('/orders/open', requireAuth, (req, res) => {
   const isMMOrAdmin = role === 'MM' || role === 'ADMIN' || role === 'SUPERADMIN';
   const limit = Math.min(500, Math.max(20, parseInt(String(req.query.limit || '200'), 10) || 200));
 
-  const userOpenOrders = [];
-  for (const o of db.orders.values()) {
-    if (o.status !== 'NEW' && o.status !== 'PARTIALLY_FILLED') continue;
-    const isOwner = o.userId === user.id;
-    const isMMBotOrder = isMMOrAdmin && Boolean(o.clientOrderId && (o.clientOrderId.startsWith('bot-') || o.clientOrderId.includes('-ord-') || o.clientOrderId.includes('-vol-')));
-    if (isOwner || isMMBotOrder) {
-      userOpenOrders.push(o);
-    }
-  }
+  const userOpenOrders = db.getUserOpenOrders(user.id, isMMOrAdmin);
   userOpenOrders.sort((a, b) => b.createdAt - a.createdAt);
 
   res.json(userOpenOrders.length > limit ? userOpenOrders.slice(0, limit) : userOpenOrders);
@@ -479,12 +517,7 @@ tradingRouter.get('/orders/open', requireAuth, (req, res) => {
 tradingRouter.get('/orders/history', requireAuth, (req, res) => {
   const user = (req as any).user;
   const limit = Math.min(200, Math.max(10, parseInt(String(req.query.limit || '100'), 10) || 100));
-  const userOrders = [];
-  for (const o of db.orders.values()) {
-    if (o.userId === user.id) {
-      userOrders.push(o);
-    }
-  }
+  const userOrders = db.getUserOrders(user.id);
   userOrders.sort((a, b) => b.createdAt - a.createdAt);
 
   res.json(userOrders.slice(0, limit));

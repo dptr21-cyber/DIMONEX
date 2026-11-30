@@ -7,6 +7,7 @@
  * Mounts Express API Gateway, WebSocket Server, and Vite Middlewares / static assets.
  */
 
+import 'dotenv/config';
 import express from 'express';
 import http from 'http';
 import { WebSocketServer } from 'ws';
@@ -29,7 +30,7 @@ import { adminRouter } from './routes/admin.js';
 import { listingRouter } from './routes/listing.js';
 import { marketsRouter } from './routes/markets.js';
 import { riskRouter } from './routes/risk.js';
-import { botRouter } from './routes/bot.js';
+import { botRouter, bootstrapBotsFromPostgres, flushBotsSync } from './routes/bot.js';
 import { volumeExecutionV2Router } from './routes/volumeExecutionV2.js';
 import { volumeExecutionV2Service } from './services/bots/VolumeExecutionV2Service.js';
 import { mmConsoleRouter } from './routes/mmConsole.js';
@@ -38,6 +39,10 @@ import { observabilityRouter } from './routes/observability.js';
 import { marketWsService } from './websocket/MarketDataWs.js';
 import { fxConversionService } from './services/external/FxConversionService.js';
 import { db } from './db/database.js';
+import { postgresStore } from './db/postgresStore.js';
+import { redisClient } from './db/redisClient.js';
+import { matchingEngine } from './engine/MatchingEngine.js';
+import { klineService } from './engine/KlineService.js';
 import { priceAggregatorService } from './services/external/PriceAggregatorService.js';
 import { priceThresholdService } from './services/PriceThresholdService.js';
 import { futuresEngine } from './services/FuturesEngine.js';
@@ -70,6 +75,16 @@ export async function startServer() {
     portVal || (process.env.PORT && process.env.PORT !== '8080' ? process.env.PORT : '3000'),
     10
   );
+
+  // Reject malformed percent-encoded URLs early (prevents URIError stacktrace spam from internet scanners like /%c0)
+  app.use((req, res, next) => {
+    try {
+      decodeURIComponent(req.path);
+      next();
+    } catch {
+      res.status(400).json({ error: 'Malformed URI', status: 400 });
+    }
+  });
 
   // JSON Body Parser (10mb limit supports base64-encoded 5 MB cover & asset image uploads)
   app.use(express.json({ limit: '10mb' }));
@@ -198,6 +213,19 @@ export async function startServer() {
       return;
     }
     if (res.headersSent) return next(err);
+
+    const status = Number(err?.status || err?.statusCode || 500);
+    if (status >= 400 && status < 500) {
+      return res.status(status).json({
+        error: err?.type === 'encoding.unsupported'
+          ? 'Unsupported Content-Encoding'
+          : status === 413
+            ? 'Payload Too Large'
+            : 'Bad Request',
+        status
+      });
+    }
+
     console.error('[DIMONEX Server Error]:', err);
     res.status(500).json({ error: 'Internal Server Error', message: err?.message || 'Server error' });
   });
@@ -205,6 +233,18 @@ export async function startServer() {
   server.on('error', (err: any) => {
     console.error('[DIMONEX] HTTP Server error:', err);
   });
+
+  // Hydrate or migrate existing state from/to PostgreSQL before opening traffic
+  try {
+    await db.bootstrapPostgresPersistence();
+    await klineService.syncWithPostgres();
+    await bootstrapBotsFromPostgres();
+    if (postgresStore.isReady()) {
+      matchingEngine.reinitializeBooks();
+    }
+  } catch (err: any) {
+    console.warn('[DIMONEX] PostgreSQL bootstrap fallback ke disk/memory:', err?.message || err);
+  }
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[DIMONEX] Full-Stack Exchange Engine listening on http://0.0.0.0:${PORT} (Mode: ${distExists ? 'PRODUCTION / STATIC' : 'DEVELOPMENT / VITE'})`);
@@ -245,14 +285,23 @@ export async function startServer() {
     modularBotOrchestrator.startRecovery();
   });
 
-  // Clean graceful shutdown for PM2 / Cloud Run SIGTERM & SIGINT
+  // Clean graceful shutdown for Docker / PM2 / Cloud Run SIGTERM & SIGINT
   let isShuttingDown = false;
-  const gracefulShutdown = (signal: string) => {
+  const gracefulShutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log(`[DIMONEX] Received ${signal}, flushing state and shutting down cleanly...`);
+    const forceExitTimer = setTimeout(() => process.exit(0), 4000);
+    forceExitTimer.unref?.();
     try {
       db.flushSync();
+      flushBotsSync();
+    } catch {}
+    try {
+      await Promise.allSettled([
+        postgresStore.shutdown(),
+        redisClient.shutdown(),
+      ]);
     } catch {}
     try {
       wss.close();
@@ -264,11 +313,9 @@ export async function startServer() {
     } catch {
       process.exit(0);
     }
-    const forceExitTimer = setTimeout(() => process.exit(0), 1500);
-    forceExitTimer.unref?.();
   };
-  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
-  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => { void gracefulShutdown('SIGINT'); });
+  process.on('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
 }
 
 // Auto-start if executed directly
