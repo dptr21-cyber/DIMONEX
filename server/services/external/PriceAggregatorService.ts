@@ -88,20 +88,37 @@ export class PriceAggregatorService {
     this.bybit = new BybitPublicFeed();
     this.cmc = new CoinMarketCapFeed();
 
-    // Register Binance WS USDTIDR live stream as primary real-time FX source
-    fxConversionService.registerBinanceWsFxProvider(() => {
-      const tick = this.binance.getTick('USDTIDR');
-      if (!tick) return null;
+    // Register Binance WS USDTIDR live stream + REST bootstrap refresher as FX source option
+    const toFxTickInfo = (tick: ExternalPriceTick | null) => {
+      if (!tick) {
+        return {
+          rate: 0,
+          receivedAt: 0,
+          isFresh: false,
+          isValid: false,
+          wsStatus: this.binance.getConnectionStatus(),
+          lastError: this.binance.getMetrics().lastError,
+        };
+      }
       const mid = tick.bestBid > 0 && tick.bestAsk >= tick.bestBid
         ? parseFloat(((tick.bestBid + tick.bestAsk) / 2).toFixed(2))
         : tick.lastPrice;
       return {
         rate: mid,
+        bestBid: tick.bestBid,
+        bestAsk: tick.bestAsk,
         receivedAt: tick.receivedAt,
         isFresh: tick.isFresh,
-        isValid: tick.isValid && mid > 0
+        isValid: tick.isValid && mid > 0,
+        wsStatus: this.binance.getConnectionStatus(),
+        lastError: this.binance.getMetrics().lastError,
       };
-    });
+    };
+
+    fxConversionService.registerBinanceWsFxProvider(
+      () => toFxTickInfo(this.binance.getTick('USDTIDR')),
+      async () => toFxTickInfo(await this.binance.bootstrapUsdtIdrSnapshot(true))
+    );
 
     this.binance.onTick((tick) => {
       if (tick.symbol === 'USDTIDR' && tick.isValid) {

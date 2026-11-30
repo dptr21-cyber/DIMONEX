@@ -244,6 +244,7 @@ export async function startServer() {
   // Hydrate or migrate existing state from/to PostgreSQL before opening traffic
   try {
     await db.bootstrapPostgresPersistence();
+    fxConversionService.hydrateFromDatabase();
     await klineService.syncWithPostgres();
     await bootstrapBotsFromPostgres();
     if (postgresStore.isReady()) {

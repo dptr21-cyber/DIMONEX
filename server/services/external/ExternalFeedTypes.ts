@@ -86,9 +86,21 @@ export interface AggregatedReferencePrice {
   updatedAt: number;
 }
 
+export type FxSourceMode = 'AUTO' | 'COINGECKO' | 'BINANCE_WS' | 'COINMARKETCAP';
+
+export type FxRateSource =
+  | 'MANUAL_ADMIN'
+  | 'EXTERNAL_FEED'
+  | 'COINMARKETCAP'
+  | 'COINGECKO'
+  | 'BINANCE_WS'
+  | 'INDODAX'
+  | 'LIVE_API'
+  | 'SYSTEM_DEFAULT';
+
 export interface FxRateRecord {
   rate: number;                     // IDR per 1 USDT (e.g. 16350.00)
-  source: 'MANUAL_ADMIN' | 'EXTERNAL_FEED' | 'COINMARKETCAP' | 'BINANCE_WS' | 'INDODAX' | 'LIVE_API' | 'SYSTEM_DEFAULT';
+  source: FxRateSource;
   updatedBy: string;                // Admin email or system
   updatedAt: number;
   validUntil: number;               // Epoch ms until this rate is considered valid
@@ -103,18 +115,20 @@ export interface FxRateAuditEntry {
   previousRate: number;
   newRate: number;
   percentChange: number;
-  source: 'MANUAL_ADMIN' | 'EXTERNAL_FEED' | 'COINMARKETCAP' | 'BINANCE_WS' | 'INDODAX' | 'LIVE_API' | 'SYSTEM_DEFAULT';
+  source: FxRateSource;
   notes?: string;
   hash?: string;
 }
 
 export interface FxConversionConfig {
+  preferredSource: FxSourceMode;    // Admin-selectable FX feed mode: AUTO | COINGECKO | BINANCE_WS | COINMARKETCAP
   syncIntervalMinutes: number;      // e.g. 5, 15, 30, 60, 360, 1440, 0 = manual only
   isManualLocked: boolean;          // When true, automatic background sync will not override manual admin rate
   lastCmcFetchTimestamp: number;
   nextCmcFetchTimestamp: number;
   cmcApiCallsCount: number;
   quotaSavedCount: number;
+  lastError?: string;
+  lastSyncAttemptAt?: number;
 }
-
 

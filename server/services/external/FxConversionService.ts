@@ -15,7 +15,13 @@
 import crypto from 'crypto';
 import dns from 'node:dns';
 import { db } from '../../db/database.js';
-import { FxRateRecord, FxRateAuditEntry, FxConversionConfig } from './ExternalFeedTypes.js';
+import {
+  FxRateRecord,
+  FxRateAuditEntry,
+  FxConversionConfig,
+  FxSourceMode,
+  FxRateSource,
+} from './ExternalFeedTypes.js';
 
 try {
   dns.setDefaultResultOrder('ipv4first');
@@ -25,6 +31,17 @@ const FX_FETCH_HEADERS = {
   Accept: 'application/json',
   'User-Agent': 'DIMONEX-FX-Engine/1.0',
 };
+
+export interface BinanceWsFxTickInfo {
+  rate: number;
+  bestBid?: number;
+  bestAsk?: number;
+  receivedAt: number;
+  isFresh: boolean;
+  isValid: boolean;
+  wsStatus?: string;
+  lastError?: string;
+}
 
 export class FxConversionService {
   private currentRate: FxRateRecord;
@@ -36,7 +53,13 @@ export class FxConversionService {
   private hasLoggedCmcQuota = false;
   private providerCooldownUntil: Map<string, number> = new Map();
   private providerCooldownLogged: Set<string> = new Set();
-  private binanceWsTickProvider: (() => { rate: number; receivedAt: number; isFresh: boolean; isValid: boolean } | null) | null = null;
+  private providerLastError: Map<string, string> = new Map();
+  private lastCoinGeckoRate: number | null = null;
+  private lastCoinGeckoFetchedAt = 0;
+  private lastBinanceRestRate: number | null = null;
+  private lastBinanceRestFetchedAt = 0;
+  private binanceWsTickProvider: (() => BinanceWsFxTickInfo | null) | null = null;
+  private binanceWsSnapshotRefresher: (() => Promise<BinanceWsFxTickInfo | null>) | null = null;
   private lastBinanceWsSyncAt = 0;
   private inFlightSyncPromise: Promise<{
     success: boolean;
@@ -60,10 +83,10 @@ export class FxConversionService {
       notes: 'Initial production baseline USDT/IDR rate.'
     };
 
-    // Default configuration: 15 minutes sync interval to conserve CoinMarketCap API quota.
-    // nextCmcFetchTimestamp starts at 0 so the initial boot sync immediately fetches a real live rate.
+    // Default configuration: 15 minutes sync interval, AUTO (CoinGecko primary with Binance WS failover).
     this.config = {
-      syncIntervalMinutes: 15, // 15 mins (saves API calls: ~96 calls/day instead of 86,400)
+      preferredSource: 'AUTO',
+      syncIntervalMinutes: 15,
       isManualLocked: false,
       lastCmcFetchTimestamp: 0,
       nextCmcFetchTimestamp: 0,
@@ -84,7 +107,55 @@ export class FxConversionService {
     };
     this.auditHistory.push(initialAudit);
 
+    this.hydrateFromDatabase();
     this.startBackgroundSync();
+  }
+
+  public hydrateFromDatabase(): void {
+    const saved = db.fxSettings;
+    if (!saved) return;
+    if (
+      saved.preferredSource === 'AUTO' ||
+      saved.preferredSource === 'COINGECKO' ||
+      saved.preferredSource === 'BINANCE_WS' ||
+      saved.preferredSource === 'COINMARKETCAP'
+    ) {
+      this.config.preferredSource = saved.preferredSource;
+    }
+    if (typeof saved.syncIntervalMinutes === 'number' && Number.isFinite(saved.syncIntervalMinutes)) {
+      this.config.syncIntervalMinutes = Math.max(0, Math.trunc(saved.syncIntervalMinutes));
+    }
+    if (typeof saved.isManualLocked === 'boolean') {
+      this.config.isManualLocked = saved.isManualLocked;
+    }
+    if (saved.currentRate && this.isValidIdrRate(saved.currentRate.rate)) {
+      this.currentRate = {
+        rate: saved.currentRate.rate,
+        source: (saved.currentRate.source as FxRateSource) || 'SYSTEM_DEFAULT',
+        updatedBy: saved.currentRate.updatedBy || 'system@dimonex.id',
+        updatedAt: saved.currentRate.updatedAt || Date.now(),
+        validUntil: saved.currentRate.validUntil || Date.now() + 24 * 60 * 60 * 1000,
+        isStale: Date.now() > (saved.currentRate.validUntil || 0),
+        notes: saved.currentRate.notes,
+      };
+    }
+  }
+
+  private persistFxSettings(): void {
+    db.fxSettings = {
+      preferredSource: this.config.preferredSource,
+      syncIntervalMinutes: this.config.syncIntervalMinutes,
+      isManualLocked: this.config.isManualLocked,
+      currentRate: {
+        rate: this.currentRate.rate,
+        source: this.currentRate.source,
+        updatedBy: this.currentRate.updatedBy,
+        updatedAt: this.currentRate.updatedAt,
+        validUntil: this.currentRate.validUntil,
+        notes: this.currentRate.notes,
+      },
+    };
+    db.scheduleSave();
   }
 
   /**
@@ -155,14 +226,23 @@ export class FxConversionService {
   }
 
   /**
-   * Update configuration (Sync interval, Manual lock)
+   * Update configuration (Preferred FX source, Sync interval, Manual lock)
    */
   public updateConfig(newConfig: Partial<FxConversionConfig>, actorEmail: string): FxConversionConfig {
+    if (
+      newConfig.preferredSource === 'AUTO' ||
+      newConfig.preferredSource === 'COINGECKO' ||
+      newConfig.preferredSource === 'BINANCE_WS' ||
+      newConfig.preferredSource === 'COINMARKETCAP'
+    ) {
+      this.config.preferredSource = newConfig.preferredSource;
+      this.config.lastError = undefined;
+    }
     if (newConfig.syncIntervalMinutes !== undefined) {
       const minutes = Math.max(0, parseInt(String(newConfig.syncIntervalMinutes), 10));
-      this.config.syncIntervalMinutes = minutes;
+      this.config.syncIntervalMinutes = Number.isFinite(minutes) ? minutes : 15;
       const now = Date.now();
-      this.config.nextCmcFetchTimestamp = minutes > 0 ? now + minutes * 60 * 1000 : 0;
+      this.config.nextCmcFetchTimestamp = this.config.syncIntervalMinutes > 0 ? now + this.config.syncIntervalMinutes * 60 * 1000 : 0;
     }
     if (newConfig.isManualLocked !== undefined) {
       this.config.isManualLocked = Boolean(newConfig.isManualLocked);
@@ -173,10 +253,10 @@ export class FxConversionService {
       actorId: actorEmail,
       action: 'FX_CONFIG_UPDATE',
       resource: 'USDT-IDR',
-      details: `Konfigurasi FX diubah: Interval CMC = ${this.config.syncIntervalMinutes} menit, Kunci Manual = ${this.config.isManualLocked}`,
+      details: `Konfigurasi FX diubah: Sumber = ${this.config.preferredSource}, Interval = ${this.config.syncIntervalMinutes} menit, Kunci Manual = ${this.config.isManualLocked}`,
       createdAt: Date.now()
     });
-    db.scheduleSave();
+    this.persistFxSettings();
 
     return this.getConfig();
   }
@@ -245,26 +325,41 @@ export class FxConversionService {
       details: `Kurs USDT/IDR diubah dari Rp ${prevRate.toLocaleString()} ke Rp ${this.currentRate.rate.toLocaleString()} (Δ ${pctChange.toFixed(2)}%). Berlaku sampai ${new Date(validUntil).toISOString()}`,
       createdAt: now
     });
-    db.scheduleSave();
+    this.persistFxSettings();
 
     return { success: true, rateRecord: this.getCurrentRate() };
   }
 
   /**
-   * Register reader for live Binance WebSocket USDTIDR ticks (injected by PriceAggregatorService)
+   * Register reader & snapshot refresher for live Binance WebSocket USDTIDR ticks (injected by PriceAggregatorService)
    */
   public registerBinanceWsFxProvider(
-    provider: () => { rate: number; receivedAt: number; isFresh: boolean; isValid: boolean } | null
+    provider: () => BinanceWsFxTickInfo | null,
+    refresher?: () => Promise<BinanceWsFxTickInfo | null>
   ): void {
     this.binanceWsTickProvider = provider;
+    if (refresher) {
+      this.binanceWsSnapshotRefresher = refresher;
+    }
   }
 
   /**
-   * Ingest incoming Binance WebSocket USDTIDR tick directly into FX rate engine
-   * while respecting manual admin lock and throttling audit/disk persistence.
+   * Ingest incoming Binance WebSocket USDTIDR tick directly into FX rate engine.
+   * Only applies automatically when preferredSource === 'BINANCE_WS' (or when AUTO is failing over from CoinGecko).
    */
   public ingestBinanceWsTick(rate: number, receivedAt = Date.now()): void {
     if (this.config.isManualLocked || !this.isValidIdrRate(rate)) return;
+
+    const allowLiveWsOverwrite =
+      this.config.preferredSource === 'BINANCE_WS' ||
+      (this.config.preferredSource === 'AUTO' &&
+        (this.currentRate.source === 'BINANCE_WS' ||
+          this.currentRate.source === 'SYSTEM_DEFAULT' ||
+          this.isProviderInCooldown('CoinGecko', receivedAt)));
+
+    if (!allowLiveWsOverwrite) {
+      return;
+    }
 
     const prevRate = this.currentRate.rate;
     const pctChange = prevRate > 0 ? Math.abs((rate - prevRate) / prevRate) * 100 : 100;
@@ -301,7 +396,7 @@ export class FxConversionService {
    */
   public syncWithLiveRate(
     liveRate: number,
-    source: 'COINMARKETCAP' | 'BINANCE_WS' | 'INDODAX' | 'LIVE_API' = 'COINMARKETCAP',
+    source: FxRateSource = 'COINMARKETCAP',
     actorEmail = 'system@dimonex.id',
     validityHours = 6,
     customNotes?: string
@@ -314,11 +409,13 @@ export class FxConversionService {
     const sourceLabel =
       source === 'BINANCE_WS'
         ? 'Binance WebSocket (USDTIDR)'
-        : source === 'INDODAX'
-          ? 'Indodax Ticker'
-          : source === 'LIVE_API'
-            ? 'Live Forex API'
-            : 'CoinMarketCap';
+        : source === 'COINGECKO'
+          ? 'CoinGecko (tether/idr)'
+          : source === 'INDODAX'
+            ? 'Indodax Ticker'
+            : source === 'LIVE_API'
+              ? 'Live Forex API'
+              : 'CoinMarketCap';
 
     const changedMeaningfully = pctChange >= 0.1 || source !== this.currentRate.source;
     this.currentRate = {
@@ -330,6 +427,7 @@ export class FxConversionService {
       isStale: false,
       notes: customNotes || `Disinkronkan secara otomatis dari ${sourceLabel} live market stream`
     };
+    this.config.lastError = undefined;
 
     if (changedMeaningfully) {
       const auditEntry: FxRateAuditEntry = {
@@ -355,7 +453,7 @@ export class FxConversionService {
         details: `Kurs USDT/IDR disinkronkan dari ${sourceLabel}: Rp ${this.currentRate.rate.toLocaleString()} (Δ ${pctChange.toFixed(2)}%)`,
         createdAt: now
       });
-      db.scheduleSave();
+      this.persistFxSettings();
     }
 
     return { success: true, rateRecord: this.getCurrentRate() };
@@ -369,9 +467,10 @@ export class FxConversionService {
     return now < (this.providerCooldownUntil.get(providerKey) || 0);
   }
 
-  private markProviderFailure(providerKey: string, errMsg: string, cooldownMs = 30 * 60 * 1000) {
+  private markProviderFailure(providerKey: string, errMsg: string, cooldownMs = 10 * 60 * 1000) {
     const now = Date.now();
     this.providerCooldownUntil.set(providerKey, now + cooldownMs);
+    this.providerLastError.set(providerKey, errMsg);
     if (!this.providerCooldownLogged.has(providerKey)) {
       this.providerCooldownLogged.add(providerKey);
       console.log(`[FxConversionService] ${providerKey} unavailable (${errMsg}); backing off for ${Math.round(cooldownMs / 60000)}m and using alternate FX feeds.`);
@@ -381,18 +480,109 @@ export class FxConversionService {
   private markProviderHealthy(providerKey: string) {
     this.providerCooldownUntil.delete(providerKey);
     this.providerCooldownLogged.delete(providerKey);
+    this.providerLastError.delete(providerKey);
+  }
+
+  public getProviderDiagnostics() {
+    const now = Date.now();
+    const wsTick = this.binanceWsTickProvider?.() || null;
+    const cgCooldownUntil = this.providerCooldownUntil.get('CoinGecko') || 0;
+    const binanceRestCooldownUntil = this.providerCooldownUntil.get('BinanceSpotRest') || 0;
+
+    return {
+      preferredSource: this.config.preferredSource,
+      binanceWs: {
+        symbol: 'USDTIDR',
+        wsStatus: wsTick?.wsStatus || 'DISCONNECTED',
+        rate: wsTick?.isValid ? wsTick.rate : this.lastBinanceRestRate,
+        bestBid: wsTick?.bestBid ?? null,
+        bestAsk: wsTick?.bestAsk ?? null,
+        receivedAt: wsTick?.receivedAt || this.lastBinanceRestFetchedAt || null,
+        ageMs: wsTick?.receivedAt ? Math.max(0, now - wsTick.receivedAt) : null,
+        isFresh: Boolean(wsTick?.isFresh),
+        isValid: Boolean(wsTick?.isValid),
+        cooldownUntil: binanceRestCooldownUntil > now ? binanceRestCooldownUntil : null,
+        lastError: wsTick?.lastError || this.providerLastError.get('BinanceSpotRest') || null,
+      },
+      coingecko: {
+        status: cgCooldownUntil > now ? 'COOLDOWN' : this.lastCoinGeckoRate ? 'ONLINE' : 'READY',
+        rate: this.lastCoinGeckoRate,
+        fetchedAt: this.lastCoinGeckoFetchedAt || null,
+        ageMs: this.lastCoinGeckoFetchedAt ? Math.max(0, now - this.lastCoinGeckoFetchedAt) : null,
+        cooldownUntil: cgCooldownUntil > now ? cgCooldownUntil : null,
+        lastError: this.providerLastError.get('CoinGecko') || null,
+      },
+      coinmarketcap: {
+        status: this.isCmcQuotaExhausted(now) ? 'QUOTA_LIMIT' : 'READY',
+        callsCount: this.config.cmcApiCallsCount,
+        quotaExhaustedUntil: this.isCmcQuotaExhausted(now) ? this.cmcRateLimitedUntil : null,
+        lastError: this.providerLastError.get('CoinMarketCap') || null,
+      },
+    };
+  }
+
+  private async fetchCoinGeckoRate(): Promise<number> {
+    const res = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=tether&vs_currencies=idr', {
+      headers: FX_FETCH_HEADERS,
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const rate = parseFloat(data?.tether?.idr);
+    if (!this.isValidIdrRate(rate)) throw new Error('Invalid CoinGecko payload');
+    this.lastCoinGeckoRate = rate;
+    this.lastCoinGeckoFetchedAt = Date.now();
+    this.markProviderHealthy('CoinGecko');
+    return rate;
+  }
+
+  private async fetchBinanceSpotUsdtIdrRest(): Promise<number> {
+    const endpoints = [
+      'https://api.binance.com/api/v3/ticker/bookTicker?symbol=USDTIDR',
+      'https://data-api.binance.vision/api/v3/ticker/bookTicker?symbol=USDTIDR',
+    ];
+    let lastErr = 'Binance USDTIDR unreachable';
+    for (const url of endpoints) {
+      try {
+        const res = await fetch(url, {
+          headers: FX_FETCH_HEADERS,
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!res.ok) {
+          lastErr = `HTTP ${res.status}`;
+          continue;
+        }
+        const data = await res.json();
+        const bid = parseFloat(data?.bidPrice);
+        const ask = parseFloat(data?.askPrice);
+        if (bid > 0 && ask >= bid && (ask - bid) / bid <= 0.10) {
+          const mid = parseFloat(((bid + ask) / 2).toFixed(2));
+          if (this.isValidIdrRate(mid)) {
+            this.lastBinanceRestRate = mid;
+            this.lastBinanceRestFetchedAt = Date.now();
+            this.markProviderHealthy('BinanceSpotRest');
+            return mid;
+          }
+        }
+        lastErr = 'Invalid or wide-spread Binance USDTIDR bookTicker';
+      } catch (err: any) {
+        lastErr = err?.message || 'Network error';
+      }
+    }
+    throw new Error(lastErr);
   }
 
   /**
-   * Fetch live USDT/IDR FX rate directly from external APIs with intelligent cache, single-flight lock & interval control.
-   * If called within the configured sync interval and force is false: returns cached rate, saving API credits.
+   * Fetch live USDT/IDR FX rate directly from external APIs with intelligent cache, single-flight lock & source routing.
    */
   public async fetchAndSyncLiveRate(
     actorEmail = 'system@dimonex.id',
     validityHours = 6,
-    force = false
+    force = false,
+    overrideSource?: FxSourceMode
   ): Promise<{ success: boolean; rateRecord?: FxRateRecord; error?: string; source?: string; cached?: boolean; message?: string }> {
     const now = Date.now();
+    const activeMode: FxSourceMode = overrideSource || this.config.preferredSource || 'AUTO';
 
     // 1. Check if rate is manually locked by Admin
     if (this.config.isManualLocked && !force) {
@@ -401,120 +591,139 @@ export class FxConversionService {
         rateRecord: this.getCurrentRate(),
         source: 'MANUAL_ADMIN',
         cached: true,
-        message: 'Kurs saat ini dikunci manual oleh Admin. Gunakan Force Fetch untuk memperbarui dari CMC.'
+        message: 'Kurs saat ini dikunci manual oleh Admin. Gunakan Sync Paksa atau buka kunci manual.'
       };
     }
 
     // 2. Check sync interval cooldown to conserve external REST API calls
     if (
       !force &&
+      !overrideSource &&
       this.config.syncIntervalMinutes > 0 &&
       this.config.lastCmcFetchTimestamp > 0 &&
       this.currentRate.source !== 'SYSTEM_DEFAULT' &&
       now < this.config.nextCmcFetchTimestamp
     ) {
-      const wsTick = this.binanceWsTickProvider?.();
-      if (wsTick && wsTick.isValid && wsTick.isFresh && this.isValidIdrRate(wsTick.rate)) {
-        this.ingestBinanceWsTick(wsTick.rate, wsTick.receivedAt);
-        return {
-          success: true,
-          rateRecord: this.getCurrentRate(),
-          source: 'BINANCE_WS',
-          cached: false,
-          message: 'Menggunakan stream real-time Binance WebSocket (USDTIDR).'
-        };
+      if (activeMode === 'BINANCE_WS') {
+        const wsTick = this.binanceWsTickProvider?.();
+        if (wsTick && wsTick.isValid && wsTick.isFresh && this.isValidIdrRate(wsTick.rate)) {
+          this.ingestBinanceWsTick(wsTick.rate, wsTick.receivedAt);
+          return {
+            success: true,
+            rateRecord: this.getCurrentRate(),
+            source: 'BINANCE_WS',
+            cached: false,
+            message: 'Menggunakan stream real-time Binance WebSocket (USDTIDR).'
+          };
+        }
       }
       this.config.quotaSavedCount++;
       return {
         success: true,
         rateRecord: this.getCurrentRate(),
-        source: 'CMC_CACHE_SAVER',
+        source: 'CACHE_SAVER',
         cached: true,
         message: `Menggunakan kurs ter-cache (Interval ${this.config.syncIntervalMinutes}m aktif. Panggilan REST dihemat).`
       };
     }
 
-    if (this.inFlightSyncPromise) {
+    if (this.inFlightSyncPromise && !overrideSource) {
       return this.inFlightSyncPromise;
     }
 
-    this.inFlightSyncPromise = this.executeLiveRateFetch(actorEmail, validityHours, force).finally(() => {
-      this.inFlightSyncPromise = null;
+    const p = this.executeLiveRateFetch(actorEmail, validityHours, force, activeMode).finally(() => {
+      if (this.inFlightSyncPromise === p) {
+        this.inFlightSyncPromise = null;
+      }
     });
-
-    return this.inFlightSyncPromise;
+    if (!overrideSource) {
+      this.inFlightSyncPromise = p;
+    }
+    return p;
   }
 
   private async executeLiveRateFetch(
     actorEmail: string,
     validityHours: number,
-    force: boolean
+    force: boolean,
+    activeMode: FxSourceMode
   ): Promise<{ success: boolean; rateRecord?: FxRateRecord; error?: string; source?: string; cached?: boolean; message?: string }> {
     const now = Date.now();
     this.config.lastCmcFetchTimestamp = now;
+    this.config.lastSyncAttemptAt = now;
     if (this.config.syncIntervalMinutes > 0) {
       this.config.nextCmcFetchTimestamp = now + this.config.syncIntervalMinutes * 60 * 1000;
     }
 
-    // 3. Primary real-time source: Binance WebSocket USDTIDR stream (zero REST rate limit)
-    const wsTick = this.binanceWsTickProvider?.();
-    if (wsTick && wsTick.isValid && wsTick.isFresh && this.isValidIdrRate(wsTick.rate)) {
-      this.lastBinanceWsSyncAt = wsTick.receivedAt || now;
-      const syncRes = this.syncWithLiveRate(
-        wsTick.rate,
-        'BINANCE_WS',
-        actorEmail,
-        validityHours,
-        'Disinkronkan real-time dari Binance WebSocket (USDTIDR)'
-      );
-      return { success: true, rateRecord: syncRes.rateRecord, source: 'BINANCE_WS', cached: false };
+    // Helper: fetch fresh Binance WS or REST USDTIDR snapshot
+    const tryBinanceWsOrRest = async (): Promise<{ rate: number; note: string } | null> => {
+      let wsTick = this.binanceWsTickProvider?.() || null;
+      if ((!wsTick || !wsTick.isFresh || !wsTick.isValid) && this.binanceWsSnapshotRefresher) {
+        try {
+          wsTick = await this.binanceWsSnapshotRefresher();
+        } catch {}
+      }
+      if (wsTick && wsTick.isValid && wsTick.isFresh && this.isValidIdrRate(wsTick.rate)) {
+        this.lastBinanceWsSyncAt = wsTick.receivedAt || Date.now();
+        this.markProviderHealthy('BinanceSpotRest');
+        return {
+          rate: wsTick.rate,
+          note: 'Disinkronkan real-time dari Binance WebSocket (USDTIDR)',
+        };
+      }
+      try {
+        const restRate = await this.fetchBinanceSpotUsdtIdrRest();
+        return {
+          rate: restRate,
+          note: 'Disinkronkan dari Binance Spot USDTIDR bookTicker',
+        };
+      } catch (err: any) {
+        this.markProviderFailure('BinanceSpotRest', err?.message || 'Binance USDTIDR error', 5 * 60 * 1000);
+        return null;
+      }
+    };
+
+    // If admin explicitly picked BINANCE_WS, prioritize Binance WS + Binance Spot USDTIDR snapshot first
+    if (activeMode === 'BINANCE_WS') {
+      const binRes = await tryBinanceWsOrRest();
+      if (binRes) {
+        const syncRes = this.syncWithLiveRate(binRes.rate, 'BINANCE_WS', actorEmail, validityHours, binRes.note);
+        return { success: true, rateRecord: syncRes.rateRecord, source: 'BINANCE_WS', cached: false };
+      }
     }
 
-    // 4. Fallback REST chain: Binance Spot USDTIDR -> CoinGecko -> CMC (if quota ok) -> Forex feeds
-    const providers: Array<{
-      key: string;
-      sourceName: string;
-      recordSource: 'BINANCE_WS' | 'COINMARKETCAP' | 'LIVE_API';
-      note: string;
-      fetchRate: () => Promise<number>;
-    }> = [
-      {
-        key: 'BinanceSpotRest',
-        sourceName: 'BINANCE_SPOT_REST',
-        recordSource: 'BINANCE_WS',
-        note: 'Disinkronkan dari Binance Spot USDTIDR live ticker',
-        fetchRate: async () => {
-          const res = await fetch('https://api.binance.com/api/v3/ticker/bookTicker?symbol=USDTIDR', {
-            headers: FX_FETCH_HEADERS,
-            signal: AbortSignal.timeout(6000),
-          });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const data = await res.json();
-          const bid = parseFloat(data?.bidPrice);
-          const ask = parseFloat(data?.askPrice);
-          if (bid > 0 && ask >= bid) return parseFloat(((bid + ask) / 2).toFixed(2));
-          throw new Error('Invalid Binance bookTicker payload');
-        },
+    // If admin explicitly picked COINMARKETCAP, try CMC Pro first
+    if (activeMode === 'COINMARKETCAP' && (!this.isCmcQuotaExhausted(now) || force)) {
+      const cmcRes = await this.tryCoinMarketCap(actorEmail, validityHours);
+      if (cmcRes) return cmcRes;
+    }
+
+    // Build ordered REST/WS fallback chain based on preferred mode
+    const coingeckoProvider = {
+      key: 'CoinGecko',
+      sourceName: 'COINGECKO',
+      recordSource: 'COINGECKO' as FxRateSource,
+      note: 'Disinkronkan dari CoinGecko Public Live Ticker API (tether/idr)',
+      fetchRate: () => this.fetchCoinGeckoRate(),
+    };
+
+    const binanceProvider = {
+      key: 'BinanceSpotRest',
+      sourceName: 'BINANCE_WS',
+      recordSource: 'BINANCE_WS' as FxRateSource,
+      note: 'Disinkronkan dari Binance WebSocket / Spot (USDTIDR)',
+      fetchRate: async () => {
+        const res = await tryBinanceWsOrRest();
+        if (!res) throw new Error(this.providerLastError.get('BinanceSpotRest') || 'Binance USDTIDR unavailable');
+        return res.rate;
       },
-      {
-        key: 'CoinGecko',
-        sourceName: 'COINGECKO',
-        recordSource: 'LIVE_API',
-        note: 'Disinkronkan dari CoinGecko Public Live Ticker API',
-        fetchRate: async () => {
-          const res = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=tether&vs_currencies=idr', {
-            headers: FX_FETCH_HEADERS,
-            signal: AbortSignal.timeout(8000),
-          });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const data = await res.json();
-          return parseFloat(data?.tether?.idr);
-        },
-      },
+    };
+
+    const forexProviders = [
       {
         key: 'OpenExchangeRates',
         sourceName: 'OPEN_EXCHANGE_RATES',
-        recordSource: 'LIVE_API',
+        recordSource: 'LIVE_API' as FxRateSource,
         note: 'Disinkronkan dari Open Exchange Rates live USD/IDR forex API',
         fetchRate: async () => {
           const res = await fetch('https://open.er-api.com/v6/latest/USD', {
@@ -529,7 +738,7 @@ export class FxConversionService {
       {
         key: 'CurrencyApiCDN',
         sourceName: 'CURRENCY_API_CDN',
-        recordSource: 'LIVE_API',
+        recordSource: 'LIVE_API' as FxRateSource,
         note: 'Disinkronkan dari Currency API CDN live USD/IDR feed',
         fetchRate: async () => {
           const res = await fetch('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json', {
@@ -544,7 +753,7 @@ export class FxConversionService {
       {
         key: 'FrankfurterECB',
         sourceName: 'FRANKFURTER_ECB',
-        recordSource: 'LIVE_API',
+        recordSource: 'LIVE_API' as FxRateSource,
         note: 'Disinkronkan dari Frankfurter ECB live USD/IDR forex API',
         fetchRate: async () => {
           const res = await fetch('https://api.frankfurter.app/latest?from=USD&to=IDR', {
@@ -557,6 +766,11 @@ export class FxConversionService {
         },
       },
     ];
+
+    // AUTO & COINGECKO both start with CoinGecko (stable global aggregate) then fail over cleanly to Binance WS + Forex
+    const providers = activeMode === 'BINANCE_WS'
+      ? [coingeckoProvider, ...forexProviders]
+      : [coingeckoProvider, binanceProvider, ...forexProviders];
 
     const orderedCandidates = [
       ...providers.filter(p => !this.isProviderInCooldown(p.key, now)),
@@ -578,39 +792,54 @@ export class FxConversionService {
       }
     }
 
-    // Last-resort CoinMarketCap Pro API if not quota-exhausted
-    if (!this.isCmcQuotaExhausted(now)) {
-      this.config.cmcApiCallsCount++;
-      try {
-        const cmcApiKey = process.env.CMC_API_KEY || 'e16a28cafc354543ab8369dedc2a58c0';
-        const res = await fetch('https://pro-api.coinmarketcap.com/v1/cryptocurrency/quotes/latest?symbol=USDT&convert=IDR', {
-          headers: {
-            'X-CMC_PRO_API_KEY': cmcApiKey,
-            ...FX_FETCH_HEADERS,
-          },
-          signal: AbortSignal.timeout(8000),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          const price = Number(data?.data?.USDT?.quote?.IDR?.price);
-          if (this.isValidIdrRate(price)) {
-            this.hasLoggedCmcQuota = false;
-            const syncRes = this.syncWithCoinMarketCap(price, actorEmail, validityHours);
-            return { success: true, rateRecord: syncRes.rateRecord, source: 'COINMARKETCAP', cached: false };
-          }
-        } else if (res.status === 429 || res.status === 402 || res.status === 403) {
-          this.markCmcQuotaExhausted(12 * 60 * 60 * 1000);
-        }
-      } catch {}
+    // Last-resort CoinMarketCap Pro API if not already tried and not quota-exhausted
+    if (activeMode !== 'COINMARKETCAP' && !this.isCmcQuotaExhausted(now)) {
+      const cmcRes = await this.tryCoinMarketCap(actorEmail, validityHours);
+      if (cmcRes) return cmcRes;
     }
 
-    // Short retry backoff (2m) when all external providers failed so boot recovers quickly
     if (this.config.syncIntervalMinutes > 0) {
       this.config.nextCmcFetchTimestamp = Date.now() + 2 * 60 * 1000;
     }
 
+    this.config.lastError = 'Semua sumber FX eksternal gagal merespons pada siklus terakhir.';
     console.warn('[FxConversionService] All external FX providers failed on this cycle; retaining current rate Rp', this.currentRate.rate);
     return { success: false, error: 'Gagal mengambil kurs real live USDT/IDR dari API eksternal.' };
+  }
+
+  private async tryCoinMarketCap(
+    actorEmail: string,
+    validityHours: number
+  ): Promise<{ success: boolean; rateRecord?: FxRateRecord; source?: string; cached?: boolean } | null> {
+    this.config.cmcApiCallsCount++;
+    try {
+      const cmcApiKey = process.env.CMC_API_KEY || 'e16a28cafc354543ab8369dedc2a58c0';
+      const res = await fetch('https://pro-api.coinmarketcap.com/v1/cryptocurrency/quotes/latest?symbol=USDT&convert=IDR', {
+        headers: {
+          'X-CMC_PRO_API_KEY': cmcApiKey,
+          ...FX_FETCH_HEADERS,
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const price = Number(data?.data?.USDT?.quote?.IDR?.price);
+        if (this.isValidIdrRate(price)) {
+          this.hasLoggedCmcQuota = false;
+          this.markProviderHealthy('CoinMarketCap');
+          const syncRes = this.syncWithCoinMarketCap(price, actorEmail, validityHours);
+          return { success: true, rateRecord: syncRes.rateRecord, source: 'COINMARKETCAP', cached: false };
+        }
+      } else if (res.status === 429 || res.status === 402 || res.status === 403) {
+        this.markProviderFailure('CoinMarketCap', `HTTP ${res.status} Quota/Auth`, 12 * 60 * 60 * 1000);
+        this.markCmcQuotaExhausted(12 * 60 * 60 * 1000);
+      } else {
+        this.markProviderFailure('CoinMarketCap', `HTTP ${res.status}`, 10 * 60 * 1000);
+      }
+    } catch (err: any) {
+      this.markProviderFailure('CoinMarketCap', err?.message || 'CMC fetch error', 10 * 60 * 1000);
+    }
+    return null;
   }
 
   /**

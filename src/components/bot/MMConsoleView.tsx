@@ -1129,21 +1129,26 @@ export const MMConsoleView: React.FC<Props> = ({
     } catch (e) {}
   };
 
-  // Sync FX Rate from CoinMarketCap (with force support)
-  const handleSyncCmcFx = async (force: boolean = true) => {
+  // Sync FX Rate from live provider (with force & source override support)
+  const handleSyncCmcFx = async (force: boolean = true, source?: 'AUTO' | 'COINGECKO' | 'BINANCE_WS' | 'COINMARKETCAP') => {
     try {
-      await handleAction('/api/mm/fx-rate/sync-cmc', 'POST', { validityHours: 6, force });
+      await handleAction('/api/mm/fx-rate/sync-live', 'POST', { validityHours: 6, force, source });
       const fxRes = await fetch('/api/mm/fx-rate', { headers: getAuthHeaders() });
       if (fxRes.ok) setFxData(await fxRes.json());
     } catch (e) {}
   };
 
-  // Update CoinMarketCap API sync interval & manual lock config
-  const handleUpdateFxConfig = async (syncIntervalMinutes: number, isManualLocked: boolean) => {
+  // Update FX preferred source, sync interval & manual lock config
+  const handleUpdateFxConfig = async (
+    syncIntervalMinutes: number,
+    isManualLocked: boolean,
+    preferredSource?: 'AUTO' | 'COINGECKO' | 'BINANCE_WS' | 'COINMARKETCAP'
+  ) => {
     try {
       await handleAction('/api/mm/fx-rate/config', 'POST', {
         syncIntervalMinutes,
-        isManualLocked
+        isManualLocked,
+        ...(preferredSource ? { preferredSource, syncNow: !isManualLocked } : {}),
       });
       const fxRes = await fetch('/api/mm/fx-rate', { headers: getAuthHeaders() });
       if (fxRes.ok) setFxData(await fxRes.json());
@@ -2399,19 +2404,19 @@ export const MMConsoleView: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* 2. COINMARKETCAP API INTERVAL & QUOTA SAVER */}
+          {/* 2. SUMBER FX (COINGECKO / BINANCE WS / AUTO) & INTERVAL POLLING */}
           <div className="bg-[#141C24] border border-[#202B34] rounded-[10px] p-5 shadow-lg space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-4 pb-3 border-b border-[#202B34]">
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  Manajemen Interval CoinMarketCap & Penghemat Kuota API
+                  Manajemen Sumber Kurs FX (CoinGecko / Binance WS) &amp; Interval Polling
                 </h3>
                 <p className="text-xs text-[#A1AFB8]">
-                  Batasi panggilan API eksternal dengan interval polling otomatis pintar (Default: 15 menit = ~96 calls/hari) agar kuota API gratis tidak cepat habis.
+                  Pilih sumber kurs USDT/IDR utama atau gunakan Auto Failover agar konversi spot tetap akurat meski salah satu feed bermasalah.
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => handleUpdateFxConfig(
@@ -2430,15 +2435,37 @@ export const MMConsoleView: React.FC<Props> = ({
                 <button
                   onClick={() => handleSyncCmcFx(true)}
                   disabled={isLoading}
-                  className="px-4 py-1.5 bg-[#8DA5B1] hover:bg-[#A5BAC4] text-[#090D12] text-white font-bold rounded-[7px] text-xs shadow flex items-center gap-1.5 transition-all cursor-pointer"
+                  className="px-4 py-1.5 bg-[#8DA5B1] hover:bg-[#A5BAC4] text-[#090D12] font-bold rounded-[7px] text-xs shadow flex items-center gap-1.5 transition-all cursor-pointer"
                 >
-                  Ambil Kurs CMC Sekarang (Force Fetch)
+                  Sinkronkan Kurs Live Sekarang
                 </button>
               </div>
             </div>
 
-            {/* Quota Saver Metrics & Interval Select */}
+            {/* Source Mode & Interval Select */}
             <div className="grid grid-cols-1 md:grid-cols-4 gap-4 font-mono text-xs">
+              <div className="p-3.5 bg-[#111820] rounded-[7px] border border-[#202B34] flex flex-col justify-between">
+                <span className="text-[#A1AFB8] block mb-1">Sumber Kurs Utama (FX Source)</span>
+                <select
+                  value={fxData?.config?.preferredSource ?? 'AUTO'}
+                  onChange={e => handleUpdateFxConfig(
+                    fxData?.config?.syncIntervalMinutes ?? 15,
+                    false,
+                    e.target.value as 'AUTO' | 'COINGECKO' | 'BINANCE_WS' | 'COINMARKETCAP'
+                  )}
+                  className="bg-[#17212B] text-white font-bold p-2 rounded border border-[#2B3944] text-xs cursor-pointer"
+                >
+                  <option value="AUTO">Auto Failover (CoinGecko → Binance WS)</option>
+                  <option value="COINGECKO">CoinGecko API (tether/idr)</option>
+                  <option value="BINANCE_WS">Binance WebSocket (USDTIDR)</option>
+                  <option value="COINMARKETCAP">CoinMarketCap Pro API</option>
+                </select>
+                <span className="text-[10px] text-[#71818B] mt-1 block">
+                  Binance WS: {fxData?.providerDiagnostics?.binanceWs?.wsStatus || 'DISCONNECTED'}
+                  {fxData?.providerDiagnostics?.binanceWs?.rate ? ` (Rp ${Number(fxData.providerDiagnostics.binanceWs.rate).toLocaleString('id-ID')})` : ''}
+                </span>
+              </div>
+
               <div className="p-3.5 bg-[#111820] rounded-[7px] border border-[#202B34] flex flex-col justify-between">
                 <span className="text-[#A1AFB8] block mb-1">Pengaturan Interval Sinkronisasi</span>
                 <select
@@ -2446,11 +2473,12 @@ export const MMConsoleView: React.FC<Props> = ({
                   onChange={e => handleUpdateFxConfig(parseInt(e.target.value, 10), fxData?.config?.isManualLocked ?? false)}
                   className="bg-[#17212B] text-white font-bold p-2 rounded border border-[#2B3944] text-xs cursor-pointer"
                 >
-                  <option value={5}>5 Menit (High Freshness)</option>
-                  <option value={15}>15 Menit (Rekomendasi Hemat API: ~96 calls/hari)</option>
-                  <option value={30}>30 Menit (Sangat Hemat: ~48 calls/hari)</option>
-                  <option value={60}>1 Jam (Hemat Maksimal: ~24 calls/hari)</option>
-                  <option value={360}>6 Jam (Ultra Hemat)</option>
+                  <option value={1}>1 Menit (High Freshness)</option>
+                  <option value={5}>5 Menit</option>
+                  <option value={15}>15 Menit (Rekomendasi Default)</option>
+                  <option value={30}>30 Menit</option>
+                  <option value={60}>1 Jam</option>
+                  <option value={360}>6 Jam</option>
                   <option value={0}>Manual Saja (Polling Otomatis Mati)</option>
                 </select>
                 <span className="text-[10px] text-[#71818B] mt-1 block">
@@ -2459,22 +2487,12 @@ export const MMConsoleView: React.FC<Props> = ({
               </div>
 
               <div className="p-3.5 bg-[#111820] rounded-[7px] border border-[#202B34] flex flex-col justify-between">
-                <span className="text-[#A1AFB8] block mb-1">Total Panggilan API CMC</span>
-                <span className="text-xl font-bold text-white">
-                  {fxData?.config?.cmcApiCallsCount ?? 1} <span className="text-xs font-normal text-[#71818B]">calls</span>
+                <span className="text-[#A1AFB8] block mb-1">CoinGecko vs Binance WS</span>
+                <span className="text-sm font-bold text-white">
+                  CG: {fxData?.providerDiagnostics?.coingecko?.rate ? `Rp ${Number(fxData.providerDiagnostics.coingecko.rate).toLocaleString('id-ID')}` : fxData?.providerDiagnostics?.coingecko?.status || 'READY'}
                 </span>
                 <span className="text-[10px] text-[#71818B] mt-1 block">
-                  Limit gratis: 333 calls / hari
-                </span>
-              </div>
-
-              <div className="p-3.5 bg-[#111820] rounded-[7px] border border-[#202B34] flex flex-col justify-between">
-                <span className="text-[#A1AFB8] block mb-1">Panggilan API Dihemat (Cache Saver)</span>
-                <span className="text-xl font-bold text-emerald-400">
-                  {fxData?.config?.quotaSavedCount ?? 0} <span className="text-xs font-normal text-[#71818B]">requests</span>
-                </span>
-                <span className="text-[10px] text-emerald-500 mt-1 block">
-                  Berhasil dihemat melalui cache interval
+                  CMC Calls: {fxData?.config?.cmcApiCallsCount ?? 0} · Cache saved: {fxData?.config?.quotaSavedCount ?? 0}
                 </span>
               </div>
 
@@ -2486,7 +2504,7 @@ export const MMConsoleView: React.FC<Props> = ({
                     : 'Siap / Sesuai Jadwal'}
                 </span>
                 <span className="text-[10px] text-[#71818B] mt-1 block">
-                  {fxData?.config?.isManualLocked ? 'Tertunda karena Kurs Terkunci Manual' : 'Berjalan di background'}
+                  {fxData?.config?.isManualLocked ? 'Tertunda karena Kurs Terkunci Manual' : `Aktif: ${fxData?.config?.preferredSource || 'AUTO'}`}
                 </span>
               </div>
             </div>

@@ -1504,6 +1504,7 @@ mmConsoleRouter.get('/fx-rate', requireMMOrAdmin, (req, res) => {
     const currentRate = fxConversionService.getCurrentRate();
     const history = fxConversionService.getAuditHistory();
     const config = fxConversionService.getConfig();
+    const providerDiagnostics = fxConversionService.getProviderDiagnostics();
     const btcRef = priceAggregatorService.getReferencePrice('BTC-IDR');
     const ethRef = priceAggregatorService.getReferencePrice('ETH-IDR');
     const usdtRef = priceAggregatorService.getReferencePrice('USDT-IDR');
@@ -1517,6 +1518,7 @@ mmConsoleRouter.get('/fx-rate', requireMMOrAdmin, (req, res) => {
       currentRate,
       history,
       config,
+      providerDiagnostics,
       spotFormulas: {
         'BTC-IDR': fxConversionService.convertSpotPair('BTC', btcUsdtPrice),
         'ETH-IDR': fxConversionService.convertSpotPair('ETH', ethUsdtPrice),
@@ -1538,6 +1540,7 @@ mmConsoleRouter.get('/fx-status', requireMMOrAdmin, (_req, res) => {
     const currentRate = fxConversionService.getCurrentRate();
     const config = fxConversionService.getConfig();
     const history = fxConversionService.getAuditHistory();
+    const providerDiagnostics = fxConversionService.getProviderDiagnostics();
 
     res.json({
       success: true,
@@ -1551,6 +1554,7 @@ mmConsoleRouter.get('/fx-status', requireMMOrAdmin, (_req, res) => {
       notes: currentRate.notes,
       currentRate,
       config,
+      providerDiagnostics,
       history
     });
   } catch (err: any) {
@@ -1589,22 +1593,53 @@ mmConsoleRouter.post('/fx-rate', requireAdmin, (req, res) => {
       source: result.rateRecord?.source,
       message: `Kurs USDT/IDR berhasil diperbarui menjadi Rp ${result.rateRecord?.rate.toLocaleString('id-ID')}. Kunci manual diaktifkan.`,
       rateRecord: result.rateRecord,
-      config: fxConversionService.getConfig()
+      config: fxConversionService.getConfig(),
+      providerDiagnostics: fxConversionService.getProviderDiagnostics(),
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
   }
 });
 
-mmConsoleRouter.post('/fx-rate/config', requireAdmin, (req, res) => {
+mmConsoleRouter.post('/fx-rate/config', requireAdmin, async (req, res) => {
   try {
     const user = (req as any).user;
-    const { syncIntervalMinutes, isManualLocked } = req.body;
-    const config = fxConversionService.updateConfig({ syncIntervalMinutes, isManualLocked }, user.email);
+    const { syncIntervalMinutes, isManualLocked, preferredSource, syncNow } = req.body || {};
+
+    if (
+      preferredSource !== undefined &&
+      !['AUTO', 'COINGECKO', 'BINANCE_WS', 'COINMARKETCAP'].includes(preferredSource)
+    ) {
+      return res.status(400).json({
+        error: 'preferredSource harus salah satu dari AUTO, COINGECKO, BINANCE_WS, atau COINMARKETCAP.',
+      });
+    }
+
+    const prevSource = fxConversionService.getConfig().preferredSource;
+    const config = fxConversionService.updateConfig(
+      { syncIntervalMinutes, isManualLocked, preferredSource },
+      user.email
+    );
+
+    let syncResult: Awaited<ReturnType<typeof fxConversionService.fetchAndSyncLiveRate>> | null = null;
+    const shouldSyncImmediately =
+      !config.isManualLocked &&
+      (Boolean(syncNow) || (preferredSource !== undefined && preferredSource !== prevSource));
+
+    if (shouldSyncImmediately) {
+      syncResult = await fxConversionService.fetchAndSyncLiveRate(user.email, 6, true);
+    }
+
+    const currentRate = fxConversionService.getCurrentRate();
     res.json({
       success: true,
-      message: `Pengaturan interval kurs FX berhasil diperbarui (Interval: ${config.syncIntervalMinutes}m, Kunci Manual: ${config.isManualLocked}).`,
-      config
+      message: syncResult?.success && syncResult.rateRecord
+        ? `Sumber FX diatur ke ${config.preferredSource}. Kurs diperbarui dari ${syncResult.source || config.preferredSource}: Rp ${syncResult.rateRecord.rate.toLocaleString('id-ID')}.`
+        : `Pengaturan FX diperbarui (Sumber: ${config.preferredSource}, Interval: ${config.syncIntervalMinutes}m, Kunci Manual: ${config.isManualLocked}).`,
+      config,
+      currentRate,
+      rateRecord: currentRate,
+      providerDiagnostics: fxConversionService.getProviderDiagnostics(),
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -1636,28 +1671,37 @@ mmConsoleRouter.post('/fx-rate/update', requireAdmin, (req, res) => {
       success: true,
       message: `Kurs USDT/IDR berhasil diperbarui menjadi Rp ${result.rateRecord?.rate.toLocaleString('id-ID')}. Kunci manual diaktifkan.`,
       rateRecord: result.rateRecord,
-      config: fxConversionService.getConfig()
+      config: fxConversionService.getConfig(),
+      providerDiagnostics: fxConversionService.getProviderDiagnostics(),
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
   }
 });
 
-// 20c. Sync FX Rate with CoinMarketCap (with Interval & Quota Protection)
-mmConsoleRouter.post('/fx-rate/sync-cmc', requireMMOrAdmin, async (req, res) => {
+// 20c. Sync FX Rate from Live Provider (CoinGecko / Binance WS / CMC / Auto)
+const handleSyncLiveFxRate = async (req: any, res: any) => {
   try {
-    const user = (req as any).user;
-    const { validityHours, force } = req.body;
+    const user = req.user;
+    const { validityHours, force, source } = req.body || {};
 
-    // Call live API to get real USDT/IDR price with cache saver support
+    const validOverride =
+      source && ['AUTO', 'COINGECKO', 'BINANCE_WS', 'COINMARKETCAP'].includes(source)
+        ? source
+        : undefined;
+
     const result = await fxConversionService.fetchAndSyncLiveRate(
       user.email,
       parseInt(String(validityHours || 6), 10),
-      Boolean(force)
+      force !== undefined ? Boolean(force) : true,
+      validOverride
     );
 
     if (!result.success || !result.rateRecord) {
-      return res.status(502).json({ error: result.error || 'Gagal memanggil API harga live USDT/IDR.' });
+      return res.status(502).json({
+        error: result.error || 'Gagal memanggil API harga live USDT/IDR.',
+        providerDiagnostics: fxConversionService.getProviderDiagnostics(),
+      });
     }
 
     res.json({
@@ -1665,15 +1709,19 @@ mmConsoleRouter.post('/fx-rate/sync-cmc', requireMMOrAdmin, async (req, res) => 
       cached: result.cached,
       source: result.source,
       message: result.cached
-        ? (result.message || 'Menggunakan kurs ter-cache dari interval sebelumnya (Hemat Kuota API).')
+        ? (result.message || 'Menggunakan kurs ter-cache dari interval sebelumnya.')
         : `Kurs USDT/IDR berhasil disinkronkan dari ${result.source || 'API'} menjadi Rp ${result.rateRecord.rate.toLocaleString('id-ID')}.`,
       rateRecord: result.rateRecord,
-      config: fxConversionService.getConfig()
+      config: fxConversionService.getConfig(),
+      providerDiagnostics: fxConversionService.getProviderDiagnostics(),
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
-});
+};
+
+mmConsoleRouter.post('/fx-rate/sync-cmc', requireMMOrAdmin, handleSyncLiveFxRate);
+mmConsoleRouter.post('/fx-rate/sync-live', requireMMOrAdmin, handleSyncLiveFxRate);
 
 // ============================================================================
 // 21. CREATE PRICE FOLLOWER BOT

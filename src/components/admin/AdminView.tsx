@@ -268,6 +268,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
   const [showFxModal, setShowFxModal] = useState(false);
   const [manualFxRate, setManualFxRate] = useState('16350');
   const [fxReason, setFxReason] = useState('Penyesuaian kurs tengah pasar interbank');
+  const [isUpdatingFx, setIsUpdatingFx] = useState(false);
 
   // Market Delisting Modal State
   const [showDelistModal, setShowDelistModal] = useState(false);
@@ -1097,6 +1098,80 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
       }
     } catch (e: any) {
       showToast('error', e.message);
+    }
+  };
+
+  const handleUpdateFxConfig = async (payload: {
+    preferredSource?: 'AUTO' | 'COINGECKO' | 'BINANCE_WS' | 'COINMARKETCAP';
+    syncIntervalMinutes?: number;
+    isManualLocked?: boolean;
+    syncNow?: boolean;
+  }) => {
+    setIsUpdatingFx(true);
+    try {
+      const token = localStorage.getItem('dimonex_auth_token');
+      const res = await fetch('/api/mm/fx-rate/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showToast('success', data.message || 'Konfigurasi FX berhasil diperbarui');
+        loadAllData();
+      } else {
+        showToast('error', data.error || 'Gagal memperbarui konfigurasi FX');
+      }
+    } catch (e: any) {
+      showToast('error', e.message);
+    } finally {
+      setIsUpdatingFx(false);
+    }
+  };
+
+  const handleSyncFxLive = async (overrideSource?: 'AUTO' | 'COINGECKO' | 'BINANCE_WS' | 'COINMARKETCAP') => {
+    setIsUpdatingFx(true);
+    try {
+      const token = localStorage.getItem('dimonex_auth_token');
+      const res = await fetch('/api/mm/fx-rate/sync-live', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ validityHours: 6, force: true, source: overrideSource }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showToast('success', data.message || 'Kurs USDT/IDR berhasil disinkronkan');
+        loadAllData();
+      } else {
+        showToast('error', data.error || 'Gagal sinkronisasi kurs FX');
+      }
+    } catch (e: any) {
+      showToast('error', e.message);
+    } finally {
+      setIsUpdatingFx(false);
+    }
+  };
+
+  const handleReconnectBinanceWs = async () => {
+    setIsUpdatingFx(true);
+    try {
+      const token = localStorage.getItem('dimonex_auth_token');
+      const res = await fetch('/api/mm/external-feeds/reconnect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ provider: 'binance' }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showToast('success', data.message || 'Binance WebSocket sedang dihubungkan ulang');
+        setTimeout(() => loadAllData(), 1500);
+      } else {
+        showToast('error', data.error || 'Gagal reconnect Binance WS');
+      }
+    } catch (e: any) {
+      showToast('error', e.message);
+    } finally {
+      setIsUpdatingFx(false);
     }
   };
 
@@ -2951,18 +3026,28 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
         <div className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <h3 className="text-sm font-semibold text-[#E4EBEF]">Mesin Konversi FX USDT/IDR & Sinkronisasi Feed</h3>
-              <p className="text-xs text-[#A1AFB8]">Formula konversi spot: BTC/IDR = BTC/USDT × USDT/IDR dengan kontrol manual admin dan rekam jejak audit.</p>
+              <h3 className="text-sm font-semibold text-[#E4EBEF]">Mesin Konversi FX USDT/IDR &amp; Sinkronisasi Feed</h3>
+              <p className="text-xs text-[#A1AFB8]">Formula konversi spot: BTC/IDR = BTC/USDT × USDT/IDR. Pilih sumber kurs utama (CoinGecko / Binance WebSocket / Auto) serta kontrol manual admin.</p>
             </div>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => setShowFxModal(true)}
-              icon={<Sliders className="w-4 h-4" />}
-              className="self-start"
-            >
-              Override Kurs Manual
-            </Button>
+            <div className="flex flex-wrap items-center gap-2 self-start">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={isUpdatingFx}
+                onClick={() => handleSyncFxLive()}
+                icon={<RefreshCw className={`w-3.5 h-3.5 ${isUpdatingFx ? 'animate-spin' : ''}`} />}
+              >
+                Sync Kurs Sekarang
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => setShowFxModal(true)}
+                icon={<Sliders className="w-4 h-4" />}
+              >
+                Override Kurs Manual
+              </Button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -2972,41 +3057,189 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
                 Rp {(fxStatus?.effectiveRateIdr || 16350).toLocaleString('id-ID')}
               </span>
               <span className="text-[10px] text-[#71818B] font-mono block">
-                Sumber aktif: {fxStatus?.source || 'COINMARKETCAP'}
+                Sumber aktif: <span className="text-[#E4EBEF] font-semibold">{fxStatus?.source || 'SYSTEM_DEFAULT'}</span>
+                {fxStatus?.config?.isManualLocked ? ' · TERKUNCI MANUAL' : ''}
+              </span>
+              {fxStatus?.notes && (
+                <span className="text-[10px] text-[#8DA5B1] block truncate" title={fxStatus.notes}>
+                  {fxStatus.notes}
+                </span>
+              )}
+            </div>
+
+            <div className="p-4 rounded-[10px] bg-[#141C24] border border-[#202B34] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] text-[#A1AFB8]">Status Live Provider FX (USDT/IDR)</span>
+                <button
+                  type="button"
+                  disabled={isUpdatingFx}
+                  onClick={handleReconnectBinanceWs}
+                  className="text-[10px] font-mono text-[#8DA5B1] hover:text-white underline cursor-pointer"
+                >
+                  Reconnect Binance WS
+                </button>
+              </div>
+              <div className="space-y-1.5 text-xs font-mono tabular-nums">
+                <div className="flex justify-between items-center gap-2">
+                  <span className="text-[#A1AFB8]">CoinGecko (tether/idr):</span>
+                  <span className={`font-bold ${
+                    fxStatus?.providerDiagnostics?.coingecko?.status === 'COOLDOWN'
+                      ? 'text-[#D6A85C]'
+                      : 'text-[#35B887]'
+                  }`}>
+                    {fxStatus?.providerDiagnostics?.coingecko?.rate
+                      ? `Rp ${Number(fxStatus.providerDiagnostics.coingecko.rate).toLocaleString('id-ID')}`
+                      : fxStatus?.providerDiagnostics?.coingecko?.status || 'READY'}
+                  </span>
+                </div>
+                <div className="flex justify-between items-center gap-2">
+                  <span className="text-[#A1AFB8]">Binance WS (USDTIDR):</span>
+                  <span className={`font-bold ${
+                    fxStatus?.providerDiagnostics?.binanceWs?.wsStatus === 'CONNECTED' && fxStatus?.providerDiagnostics?.binanceWs?.isValid
+                      ? 'text-[#35B887]'
+                      : 'text-[#D6A85C]'
+                  }`}>
+                    {fxStatus?.providerDiagnostics?.binanceWs?.rate
+                      ? `Rp ${Number(fxStatus.providerDiagnostics.binanceWs.rate).toLocaleString('id-ID')} (${fxStatus?.providerDiagnostics?.binanceWs?.wsStatus || 'OK'})`
+                      : fxStatus?.providerDiagnostics?.binanceWs?.wsStatus || 'CONNECTING'}
+                  </span>
+                </div>
+                {fxStatus?.providerDiagnostics?.binanceWs?.bestBid && fxStatus?.providerDiagnostics?.binanceWs?.bestAsk && (
+                  <div className="flex justify-between text-[10px] text-[#71818B]">
+                    <span>Bid / Ask USDTIDR:</span>
+                    <span>
+                      {Number(fxStatus.providerDiagnostics.binanceWs.bestBid).toLocaleString('id-ID')} / {Number(fxStatus.providerDiagnostics.binanceWs.bestAsk).toLocaleString('id-ID')}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between items-center gap-2">
+                  <span className="text-[#A1AFB8]">CoinMarketCap:</span>
+                  <span className={`font-bold ${
+                    fxStatus?.providerDiagnostics?.coinmarketcap?.status === 'QUOTA_LIMIT'
+                      ? 'text-[#D6A85C]'
+                      : 'text-[#8DA5B1]'
+                  }`}>
+                    {fxStatus?.providerDiagnostics?.coinmarketcap?.status || 'READY'} ({fxStatus?.providerDiagnostics?.coinmarketcap?.callsCount ?? 0} calls)
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 rounded-[10px] bg-[#141C24] border border-[#202B34] space-y-2.5">
+              <span className="text-[11px] text-[#A1AFB8] block">Pengaturan Polling &amp; Kunci Manual</span>
+              <div className="space-y-2 text-xs font-mono">
+                <select
+                  disabled={isUpdatingFx}
+                  value={fxStatus?.config?.syncIntervalMinutes ?? 15}
+                  onChange={e => handleUpdateFxConfig({
+                    syncIntervalMinutes: parseInt(e.target.value, 10),
+                  })}
+                  className="w-full bg-[#17212B] text-[#E4EBEF] font-semibold px-2.5 py-1.5 rounded-[7px] border border-[#2B3944] text-xs cursor-pointer"
+                >
+                  <option value={1}>Interval 1 Menit</option>
+                  <option value={5}>Interval 5 Menit</option>
+                  <option value={15}>Interval 15 Menit (Default)</option>
+                  <option value={30}>Interval 30 Menit</option>
+                  <option value={60}>Interval 1 Jam</option>
+                  <option value={0}>Manual Saja</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={isUpdatingFx}
+                  onClick={() => handleUpdateFxConfig({
+                    isManualLocked: !(fxStatus?.config?.isManualLocked ?? false),
+                    syncNow: Boolean(fxStatus?.config?.isManualLocked),
+                  })}
+                  className={`w-full px-3 py-1.5 rounded-[7px] text-xs font-semibold border transition-colors cursor-pointer ${
+                    fxStatus?.config?.isManualLocked
+                      ? 'bg-amber-600/20 text-amber-300 border-amber-500/40 hover:bg-amber-600/30'
+                      : 'bg-[#17212B] text-[#E4EBEF] border-[#2B3944] hover:border-[#8DA5B1]'
+                  }`}
+                >
+                  {fxStatus?.config?.isManualLocked
+                    ? 'Kunci Manual Aktif (Klik untuk Buka Kunci)'
+                    : 'Mode Otomatis Aktif (Klik untuk Kunci Manual)'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Sumber FX Primary Selector */}
+          <div className="p-5 rounded-[10px] bg-[#141C24] border border-[#202B34] space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h4 className="text-sm font-semibold text-[#E4EBEF]">Sumber Utama Kurs FX USDT/IDR</h4>
+                <p className="text-xs text-[#A1AFB8]">
+                  Pilih apakah konversi USDT/IDR mengambil data utama dari <strong>CoinGecko</strong>, <strong>Binance WebSocket (USDTIDR)</strong>, <strong>Auto Failover</strong>, atau <strong>CoinMarketCap</strong>.
+                </p>
+              </div>
+              <span className="text-[11px] font-mono px-2.5 py-1 rounded bg-[#17212B] border border-[#2B3944] text-[#8DA5B1]">
+                Mode Aktif: <strong className="text-[#E4EBEF]">{fxStatus?.config?.preferredSource || 'AUTO'}</strong>
               </span>
             </div>
 
-            <div className="p-4 rounded-[10px] bg-[#141C24] border border-[#202B34] space-y-2">
-              <span className="text-[11px] text-[#A1AFB8]">Penyedia Feed Eksternal</span>
-              <div className="space-y-1 text-xs font-mono tabular-nums">
-                <div className="flex justify-between">
-                  <span className="text-[#A1AFB8]">CoinMarketCap:</span>
-                  <span className="text-[#35B887] font-bold">ONLINE (16.350)</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#A1AFB8]">Binance Spot:</span>
-                  <span className="text-[#35B887] font-bold">ONLINE</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#A1AFB8]">Bybit Spot:</span>
-                  <span className="text-[#35B887] font-bold">ONLINE</span>
-                </div>
-              </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {([
+                {
+                  id: 'COINGECKO' as const,
+                  title: 'CoinGecko API',
+                  subtitle: 'tether/idr · Stabil & konsisten untuk harga tengah global',
+                },
+                {
+                  id: 'BINANCE_WS' as const,
+                  title: 'Binance WebSocket',
+                  subtitle: 'USDTIDR live WS + bookTicker snapshot keepalive',
+                },
+                {
+                  id: 'AUTO' as const,
+                  title: 'Auto Failover (Disarankan)',
+                  subtitle: 'CoinGecko utama, failover otomatis ke Binance WS & Forex',
+                },
+                {
+                  id: 'COINMARKETCAP' as const,
+                  title: 'CoinMarketCap Pro',
+                  subtitle: 'Gunakan jika API key CMC Pro kuota penuh',
+                },
+              ]).map((opt) => {
+                const active = (fxStatus?.config?.preferredSource || 'AUTO') === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isUpdatingFx}
+                    onClick={() => handleUpdateFxConfig({
+                      preferredSource: opt.id,
+                      isManualLocked: false,
+                      syncNow: true,
+                    })}
+                    className={`text-left p-3.5 rounded-[8px] border transition-all cursor-pointer ${
+                      active
+                        ? 'bg-[#1B2A36] border-[#35B887] ring-1 ring-[#35B887]/40'
+                        : 'bg-[#111820] border-[#202B34] hover:border-[#394A58]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="text-xs font-bold text-[#E4EBEF]">{opt.title}</span>
+                      {active && (
+                        <span className="text-[10px] font-mono font-bold text-[#35B887]">AKTIF</span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#8DA5B1] leading-snug">{opt.subtitle}</p>
+                  </button>
+                );
+              })}
             </div>
 
-            <div className="p-4 rounded-[10px] bg-[#141C24] border border-[#202B34] space-y-2">
-              <span className="text-[11px] text-[#A1AFB8]">Batas Deviasi & Keamanan</span>
-              <div className="space-y-1 text-xs font-mono tabular-nums">
-                <div className="flex justify-between">
-                  <span className="text-[#A1AFB8]">Max Tolerance Shift:</span>
-                  <span className="text-[#6D9FE8] font-bold">10.0% Max Jump</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#A1AFB8]">Aggregator Threshold:</span>
-                  <span className="text-[#8DA5B1] font-bold">200 BPS (2%)</span>
-                </div>
+            {(fxStatus?.providerDiagnostics?.binanceWs?.lastError || fxStatus?.providerDiagnostics?.coingecko?.lastError) && (
+              <div className="p-3 rounded-[7px] bg-amber-950/30 border border-amber-500/30 text-[11px] font-mono text-amber-200 space-y-1">
+                {fxStatus?.providerDiagnostics?.binanceWs?.lastError && (
+                  <div>Binance WS Note: {fxStatus.providerDiagnostics.binanceWs.lastError}</div>
+                )}
+                {fxStatus?.providerDiagnostics?.coingecko?.lastError && (
+                  <div>CoinGecko Note: {fxStatus.providerDiagnostics.coingecko.lastError}</div>
+                )}
               </div>
-            </div>
+            )}
           </div>
 
           {/* SECTION 2: WHITELIST PAIR WEBSOCKET BINANCE & BYBIT */}

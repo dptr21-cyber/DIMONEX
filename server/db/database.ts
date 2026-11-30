@@ -184,6 +184,19 @@ export interface PersistedExchangeState {
   deletedAssetSymbols?: string[];
   modularBots?: [string, ModularBotRecord][];
   modularBacktests?: BacktestReport[];
+  fxSettings?: {
+    preferredSource?: 'AUTO' | 'COINGECKO' | 'BINANCE_WS' | 'COINMARKETCAP';
+    syncIntervalMinutes?: number;
+    isManualLocked?: boolean;
+    currentRate?: {
+      rate: number;
+      source: string;
+      updatedBy: string;
+      updatedAt: number;
+      validUntil: number;
+      notes?: string;
+    };
+  };
 }
 
 function safeBigInt(val: string | number | bigint | undefined | null): bigint {
@@ -261,6 +274,7 @@ class DatabaseStore {
   deletedAssetSymbols: Set<string> = new Set();
   modularBots: Map<string, ModularBotRecord> = new Map();
   modularBacktests: BacktestReport[] = [];
+  fxSettings?: PersistedExchangeState['fxSettings'];
   
   private saveTimer: NodeJS.Timeout | null = null;
   private isSaving = false;
@@ -1669,7 +1683,8 @@ class DatabaseStore {
       dailyPnlSnapshots: Array.from(this.dailyPnlSnapshots.entries()),
       deletedAssetSymbols: Array.from(this.deletedAssetSymbols),
       modularBots: Array.from(this.modularBots.entries()),
-      modularBacktests: this.modularBacktests.slice(-100)
+      modularBacktests: this.modularBacktests.slice(-100),
+      fxSettings: this.fxSettings,
     };
 
     const jsonStr = this.fastJsonStringify(state);
@@ -1884,6 +1899,7 @@ class DatabaseStore {
       if (data.deletedAssetSymbols) this.deletedAssetSymbols = new Set(data.deletedAssetSymbols);
       if (data.modularBots) this.modularBots = new Map(data.modularBots);
       if (data.modularBacktests) this.modularBacktests = data.modularBacktests;
+      if (data.fxSettings) this.fxSettings = data.fxSettings;
 
       this.lastSavedAt = Number(data.savedAt || Date.now());
       console.log(`[DIMONEX Database] Berhasil memuat snapshot ${sourceLabel}: ${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi, ${this.sessions.size} sesi login aktif.`);
