@@ -600,6 +600,14 @@ export class PortfolioRebalanceService {
         console.error('[PortfolioRebalance] Error in periodic rebalance cycle:', err);
       }
     }, 10000);
+    this.checkIntervalTimer.unref?.();
+  }
+
+  public stop(): void {
+    if (this.checkIntervalTimer) {
+      clearInterval(this.checkIntervalTimer);
+      this.checkIntervalTimer = null;
+    }
   }
 }
 

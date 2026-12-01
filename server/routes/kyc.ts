@@ -84,6 +84,7 @@ kycRouter.post('/submit', requireAuth, (req, res) => {
       details: `KYC submitted for NIK ${nik.slice(0, 6)}****** with full name: ${fullName}`,
       createdAt: Date.now()
     });
+    db.scheduleSave();
 
     res.json({
       success: true,

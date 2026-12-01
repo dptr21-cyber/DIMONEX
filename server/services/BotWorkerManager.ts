@@ -40,23 +40,34 @@ interface WorkerRuntime {
 
 export class BotWorkerManager {
   private workers: Map<string, WorkerRuntime> = new Map();
+  private shuttingDown = false;
+  private rehydrateTimer: NodeJS.Timeout | null = null;
+  private pendingStartTimers: Set<NodeJS.Timeout> = new Set();
 
   constructor() {
     // Re-hydrate any RUNNING bot instances after HTTP & Vite startup complete
-    setTimeout(() => {
+    this.rehydrateTimer = setTimeout(() => {
+      this.rehydrateTimer = null;
       this.rehydrateRunningBots();
     }, 2500);
+    this.rehydrateTimer.unref?.();
   }
 
   private rehydrateRunningBots() {
+    if (this.shuttingDown) return;
     let idx = 0;
     for (const [id, bot] of db.botInstances.entries()) {
       if (bot.status === 'RUNNING') {
         const offsetMs = idx * 150;
         idx++;
-        setTimeout(() => {
-          this.startWorker(id);
+        const t = setTimeout(() => {
+          this.pendingStartTimers.delete(t);
+          if (!this.shuttingDown) {
+            this.startWorker(id);
+          }
         }, offsetMs);
+        t.unref?.();
+        this.pendingStartTimers.add(t);
       }
     }
   }
@@ -1358,6 +1369,24 @@ export class BotWorkerManager {
       }
       this.scheduleAdvancedMMTick(runtime);
     }, intervalMs);
+  }
+
+  public shutdownAll(): void {
+    this.shuttingDown = true;
+    if (this.rehydrateTimer) {
+      clearTimeout(this.rehydrateTimer);
+      this.rehydrateTimer = null;
+    }
+    for (const t of this.pendingStartTimers) {
+      clearTimeout(t);
+    }
+    this.pendingStartTimers.clear();
+    for (const runtime of this.workers.values()) {
+      runtime.isRunning = false;
+      if (runtime.timer) clearTimeout(runtime.timer);
+      if (runtime.crossTimer) clearTimeout(runtime.crossTimer);
+    }
+    this.workers.clear();
   }
 }
 

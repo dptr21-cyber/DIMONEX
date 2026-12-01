@@ -468,6 +468,13 @@ export class ModularBotOrchestrator {
     }
   }
 
+  public shutdown(): void {
+    for (const t of this.workerTimers.values()) {
+      clearInterval(t);
+    }
+    this.workerTimers.clear();
+  }
+
   private scheduleWorker(bot: ModularBotRecord): void {
     this.clearWorker(bot.id);
     const intervalMs = Math.max(1500, Math.min(60_000, bot.config.execution.tickIntervalMs || 3000));

@@ -340,6 +340,7 @@ class MarketLifecycleScheduler {
         console.error('[MarketLifecycleScheduler] Tick error:', err?.message || err);
       });
     }, 3000);
+    this.timer.unref?.();
 
     console.log('[DIMONEX] MarketLifecycleScheduler started (3s interval for scheduled listings & delistings)');
   }

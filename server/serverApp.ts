@@ -30,7 +30,7 @@ import { adminRouter } from './routes/admin.js';
 import { listingRouter } from './routes/listing.js';
 import { marketsRouter } from './routes/markets.js';
 import { riskRouter } from './routes/risk.js';
-import { botRouter, bootstrapBotsFromPostgres, flushBotsSync } from './routes/bot.js';
+import { botRouter, bootstrapBotsFromPostgres, flushBotsSync, stopAllVolumeBots } from './routes/bot.js';
 import { volumeExecutionV2Router } from './routes/volumeExecutionV2.js';
 import { volumeExecutionV2Service } from './services/bots/VolumeExecutionV2Service.js';
 import { mmConsoleRouter } from './routes/mmConsole.js';
@@ -61,9 +61,12 @@ import { copyTradingService } from './services/copy/CopyTradingService.js';
 import { pnlService } from './services/pnl/PnLService.js';
 import { modularBotRouter } from './routes/modularBot.js';
 import { modularBotOrchestrator } from './services/modularBot/ModularBotOrchestrator.js';
+import { botWorkerManager } from './services/BotWorkerManager.js';
+import { portfolioRebalanceService } from './services/rebalance/PortfolioRebalanceService.js';
 
 export async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   const server = http.createServer(app);
 
   // In AI Studio Cloud Run multi-container deployment, nginx-container binds to 8080,
@@ -298,19 +301,61 @@ export async function startServer() {
   const gracefulShutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
-    console.log(`[DIMONEX] Received ${signal}, flushing state and shutting down cleanly...`);
-    const forceExitTimer = setTimeout(() => process.exit(0), 4000);
+    console.log(`[DIMONEX] Received ${signal}, stopping workers, flushing state, and shutting down cleanly...`);
+    const forceExitTimer = setTimeout(() => process.exit(0), 8000);
     forceExitTimer.unref?.();
+
+    // 1. Stop all background schedulers, bot workers, and WS broadcast timers first
+    try {
+      botWorkerManager.shutdownAll();
+      stopAllVolumeBots();
+      volumeExecutionV2Service.shutdown();
+      modularBotOrchestrator.shutdown();
+      portfolioRebalanceService.stop();
+      futuresEngine.stop();
+      priceThresholdService.stop();
+      marketLifecycleScheduler.stop();
+      newsCmsService.stopScheduler();
+      notificationBroadcastService.stop();
+      earnService.stopScheduler();
+      copyTradingService.stop();
+      pnlService.stopScheduler();
+      fxConversionService.shutdown();
+      marketWsService.shutdown();
+    } catch {}
+
+    // 2. Disconnect external market feeds (Binance/Bybit WS & CMC poller)
+    try {
+      await Promise.race([
+        priceAggregatorService.shutdown(),
+        new Promise<void>((resolve) => setTimeout(resolve, 1500).unref?.()),
+      ]);
+    } catch {}
+
+    // 3. Flush disk snapshots synchronously and await final PostgreSQL snapshots if active
     try {
       db.flushSync();
       flushBotsSync();
+      klineService.flushSync();
     } catch {}
+
     try {
+      if (postgresStore.isReady()) {
+        await Promise.race([
+          Promise.allSettled([
+            db.saveToDiskAsync(),
+            klineService.saveToDiskAsync(),
+          ]),
+          new Promise<void>((resolve) => setTimeout(resolve, 3500).unref?.()),
+        ]);
+      }
       await Promise.allSettled([
         postgresStore.shutdown(),
         redisClient.shutdown(),
       ]);
     } catch {}
+
+    // 4. Terminate WebSocket clients and close HTTP server
     try {
       for (const client of wss.clients) {
         try { client.terminate(); } catch {}

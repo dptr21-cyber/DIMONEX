@@ -45,6 +45,7 @@ class FuturesEngineService {
     this.timer = setInterval(() => {
       this.evaluateMarkAndOrders();
     }, 1500);
+    this.timer.unref?.();
     console.log('[DIMONEX FuturesEngine] Real Perpetual Futures engine aktif (1500ms mark/order loop).');
   }
 
@@ -629,30 +630,34 @@ class FuturesEngineService {
       // 1. Evaluate resting LIMIT orders against live market prices
       for (const ord of db.futuresOrders.values()) {
         if (ord.status !== 'OPEN') continue;
-        const pair = db.tradingPairs.get(ord.pairId);
-        if (!pair || pair.isHalted || !pair.isActive) continue;
+        try {
+          const pair = db.tradingPairs.get(ord.pairId);
+          if (!pair || pair.isHalted || !pair.isActive) continue;
 
-        const { lastUnits, bestBidUnits, bestAskUnits } = this.getLiveBookPrices(pair);
-        const liveRef =
-          ord.side === 'LONG'
-            ? (bestAskUnits > 0n ? bestAskUnits : lastUnits)
-            : (bestBidUnits > 0n ? bestBidUnits : lastUnits);
-        if (liveRef <= 0n) continue;
+          const { lastUnits, bestBidUnits, bestAskUnits } = this.getLiveBookPrices(pair);
+          const liveRef =
+            ord.side === 'LONG'
+              ? (bestAskUnits > 0n ? bestAskUnits : lastUnits)
+              : (bestBidUnits > 0n ? bestBidUnits : lastUnits);
+          if (liveRef <= 0n) continue;
 
-        const limitUnits = BigInt(ord.limitPriceUnits);
-        const shouldFill =
-          (ord.side === 'LONG' && liveRef <= limitUnits) ||
-          (ord.side === 'SHORT' && liveRef >= limitUnits);
+          const limitUnits = BigInt(ord.limitPriceUnits);
+          const shouldFill =
+            (ord.side === 'LONG' && liveRef <= limitUnits) ||
+            (ord.side === 'SHORT' && liveRef >= limitUnits);
 
-        if (shouldFill) {
-          this.fillOrderIntoPosition(ord, limitUnits, pair);
-          db.futuresOrders.set(ord.id, ord);
-          db.scheduleSave();
-          marketWsService.broadcast('ticker', {
-            type: 'futures_update',
-            userId: ord.userId,
-            pairId: ord.pairId,
-          });
+          if (shouldFill) {
+            this.fillOrderIntoPosition(ord, limitUnits, pair);
+            db.futuresOrders.set(ord.id, ord);
+            db.scheduleSave();
+            marketWsService.broadcast('ticker', {
+              type: 'futures_update',
+              userId: ord.userId,
+              pairId: ord.pairId,
+            });
+          }
+        } catch (ordErr) {
+          console.error(`[FuturesEngine] Order evaluation failed for ${ord.id}:`, ordErr);
         }
       }
 
@@ -667,78 +672,86 @@ class FuturesEngineService {
 
       for (const pos of db.futuresPositions.values()) {
         if (pos.status !== 'OPEN') continue;
-        const pair = db.tradingPairs.get(pos.pairId);
-        if (!pair || !pair.lastPrice) continue;
-        const markUnits = BigInt(pair.lastPrice);
-        if (markUnits <= 0n) continue;
+        try {
+          const pair = db.tradingPairs.get(pos.pairId);
+          if (!pair || !pair.lastPrice) continue;
+          const markUnits = BigInt(pair.lastPrice);
+          if (markUnits <= 0n) continue;
 
-        pos.markPriceUnits = markUnits.toString();
-        const { unrealizedPnlUnits, roePct } = this.computeUnrealizedPnl(pos, markUnits);
-        pos.unrealizedPnlUnits = unrealizedPnlUnits.toString();
-        pos.roePct = roePct;
+          pos.markPriceUnits = markUnits.toString();
+          const { unrealizedPnlUnits, roePct } = this.computeUnrealizedPnl(pos, markUnits);
+          pos.unrealizedPnlUnits = unrealizedPnlUnits.toString();
+          pos.roePct = roePct;
 
-        if (pos.marginMode === 'CROSS') {
-          const key = `${pos.userId}:${pos.quoteCurrency}`;
-          let agg = crossEquityMap.get(key);
-          if (!agg) {
-            const acc = db.getAccount(pos.userId, pos.quoteCurrency);
-            agg = {
-              availUnits: acc ? BigInt(acc.balanceAvailable) : 0n,
-              lockedUnits: 0n,
-              unrealizedPnlUnits: 0n,
-              maintRequiredUnits: 0n,
-            };
-            crossEquityMap.set(key, agg);
+          if (pos.marginMode === 'CROSS') {
+            const key = `${pos.userId}:${pos.quoteCurrency}`;
+            let agg = crossEquityMap.get(key);
+            if (!agg) {
+              const acc = db.getAccount(pos.userId, pos.quoteCurrency);
+              agg = {
+                availUnits: acc ? BigInt(acc.balanceAvailable) : 0n,
+                lockedUnits: 0n,
+                unrealizedPnlUnits: 0n,
+                maintRequiredUnits: 0n,
+              };
+              crossEquityMap.set(key, agg);
+            }
+            const notional = this.calculateNotionalQuoteUnits(BigInt(pos.sizeUnits), pos.baseDecimals, markUnits);
+            agg.lockedUnits += BigInt(pos.marginLockedUnits);
+            agg.unrealizedPnlUnits += unrealizedPnlUnits;
+            agg.maintRequiredUnits += (notional * 50n) / 10000n;
           }
-          const notional = this.calculateNotionalQuoteUnits(BigInt(pos.sizeUnits), pos.baseDecimals, markUnits);
-          agg.lockedUnits += BigInt(pos.marginLockedUnits);
-          agg.unrealizedPnlUnits += unrealizedPnlUnits;
-          agg.maintRequiredUnits += (notional * 50n) / 10000n;
+        } catch (markErr) {
+          console.error(`[FuturesEngine] Mark valuation failed for position ${pos.id}:`, markErr);
         }
       }
 
       for (const pos of db.futuresPositions.values()) {
         if (pos.status !== 'OPEN') continue;
-        const pair = db.tradingPairs.get(pos.pairId);
-        if (!pair || !pair.lastPrice) continue;
+        try {
+          const pair = db.tradingPairs.get(pos.pairId);
+          if (!pair || !pair.lastPrice) continue;
 
-        const markUnits = BigInt(pair.lastPrice);
-        if (markUnits <= 0n) continue;
+          const markUnits = BigInt(pair.lastPrice);
+          if (markUnits <= 0n) continue;
 
-        const liqUnits = BigInt(pos.liqPriceUnits);
-        const unrealizedPnlUnits = BigInt(pos.unrealizedPnlUnits || '0');
-        const marginLocked = BigInt(pos.marginLockedUnits);
-        const notional = this.calculateNotionalQuoteUnits(BigInt(pos.sizeUnits), pos.baseDecimals, markUnits);
-        const maintMargin = (notional * 50n) / 10000n;
+          const liqUnits = BigInt(pos.liqPriceUnits);
+          const unrealizedPnlUnits = BigInt(pos.unrealizedPnlUnits || '0');
+          const marginLocked = BigInt(pos.marginLockedUnits);
+          const notional = this.calculateNotionalQuoteUnits(BigInt(pos.sizeUnits), pos.baseDecimals, markUnits);
+          const maintMargin = (notional * 50n) / 10000n;
 
-        let isLiquidated = false;
-        if (pos.marginMode === 'ISOLATED') {
-          const priceBreached =
-            (pos.side === 'LONG' && markUnits <= liqUnits) ||
-            (pos.side === 'SHORT' && markUnits >= liqUnits);
-          const equityBreached = marginLocked + unrealizedPnlUnits <= maintMargin;
-          isLiquidated = priceBreached || equityBreached;
-        } else {
-          const cross = crossEquityMap.get(`${pos.userId}:${pos.quoteCurrency}`);
-          if (cross) {
-            const totalCrossEquity = cross.availUnits + cross.lockedUnits + cross.unrealizedPnlUnits;
-            isLiquidated = totalCrossEquity <= cross.maintRequiredUnits;
-          } else {
-            isLiquidated =
+          let isLiquidated = false;
+          if (pos.marginMode === 'ISOLATED') {
+            const priceBreached =
               (pos.side === 'LONG' && markUnits <= liqUnits) ||
               (pos.side === 'SHORT' && markUnits >= liqUnits);
+            const equityBreached = marginLocked + unrealizedPnlUnits <= maintMargin;
+            isLiquidated = priceBreached || equityBreached;
+          } else {
+            const cross = crossEquityMap.get(`${pos.userId}:${pos.quoteCurrency}`);
+            if (cross) {
+              const totalCrossEquity = cross.availUnits + cross.lockedUnits + cross.unrealizedPnlUnits;
+              isLiquidated = totalCrossEquity <= cross.maintRequiredUnits;
+            } else {
+              isLiquidated =
+                (pos.side === 'LONG' && markUnits <= liqUnits) ||
+                (pos.side === 'SHORT' && markUnits >= liqUnits);
+            }
           }
-        }
 
-        if (isLiquidated) {
-          this.closePosition(pos.userId, pos.id, true);
-          marketWsService.broadcast('ticker', {
-            type: 'futures_update',
-            userId: pos.userId,
-            pairId: pos.pairId,
-          });
-        } else {
-          db.futuresPositions.set(pos.id, pos);
+          if (isLiquidated) {
+            this.closePosition(pos.userId, pos.id, true);
+            marketWsService.broadcast('ticker', {
+              type: 'futures_update',
+              userId: pos.userId,
+              pairId: pos.pairId,
+            });
+          } else {
+            db.futuresPositions.set(pos.id, pos);
+          }
+        } catch (liqErr) {
+          console.error(`[FuturesEngine] Liquidation check failed for position ${pos.id}:`, liqErr);
         }
       }
     } catch (err) {

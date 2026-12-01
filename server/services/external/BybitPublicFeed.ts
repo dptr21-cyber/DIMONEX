@@ -131,6 +131,7 @@ export class BybitPublicFeed implements ExternalMarketDataProvider {
         } catch (_) {}
       }
     }, 15000);
+    this.pingInterval.unref?.();
   }
 
   private cleanupSocket() {
@@ -139,11 +140,13 @@ export class BybitPublicFeed implements ExternalMarketDataProvider {
       this.pingInterval = null;
     }
     if (this.ws) {
-      this.ws.removeAllListeners();
-      try {
-        this.ws.terminate();
-      } catch (_) {}
+      const sock = this.ws;
       this.ws = null;
+      sock.removeAllListeners();
+      sock.on('error', () => {});
+      try {
+        sock.terminate();
+      } catch (_) {}
     }
   }
 
@@ -331,6 +334,7 @@ export class BybitPublicFeed implements ExternalMarketDataProvider {
       this.reconnectTimer = null;
       this.connect().catch(() => {});
     }, backoffMs);
+    this.reconnectTimer.unref?.();
   }
 
   public getConnectionStatus(): ProviderConnectionStatus {

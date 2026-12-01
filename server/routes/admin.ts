@@ -78,6 +78,8 @@ adminRouter.post('/kyc/review', requireAdmin, (req, res) => {
       details: `KYC marked as ${kyc.status} by admin ${adminUser.email}`,
       createdAt: Date.now()
     });
+    db.kyc.set(userId, kyc);
+    db.scheduleSave();
 
     res.json({ success: true, kyc });
   } catch (err: any) {
@@ -105,6 +107,7 @@ adminRouter.post('/pairs/toggle-halt', requireAdmin, (req, res) => {
       details: `Trading pair ${pairId} halted status changed to: ${isHalted}`,
       createdAt: Date.now()
     });
+    db.scheduleSave();
 
     res.json({
       success: true,
@@ -138,6 +141,7 @@ adminRouter.post('/pairs/update-fees', requireAdmin, (req, res) => {
       details: `Fees updated: Maker ${pair.makerFeeBps} bps (${pair.makerFeeBps / 100}%), Taker ${pair.takerFeeBps} bps (${pair.takerFeeBps / 100}%)`,
       createdAt: Date.now()
     });
+    db.scheduleSave();
 
     res.json({
       success: true,
@@ -1088,6 +1092,7 @@ adminRouter.post('/vip-tiers/update', requireAdmin, (req, res) => {
       details: `VIP Tier ${tier} fees updated: Maker ${t.makerFeeBps} bps, Taker ${t.takerFeeBps} bps by admin ${adminUser.email}`,
       createdAt: Date.now()
     });
+    db.scheduleSave();
 
     res.json({ success: true, message: `VIP Tier ${tier} berhasil diperbarui!`, tier: t });
   } catch (err: any) {

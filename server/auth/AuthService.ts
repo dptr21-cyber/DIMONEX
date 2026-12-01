@@ -54,6 +54,62 @@ export interface SessionTokenPayload {
 }
 
 export class AuthService {
+  // Bounded token revocation cache (sha256(token) -> expiresAtMs)
+  private static revokedTokens: Map<string, number> = new Map();
+
+  private static hashTokenForRevocation(token: string): string {
+    return crypto.createHash('sha256').update(token).digest('hex');
+  }
+
+  private static pruneRevokedTokens(now = Date.now()): void {
+    for (const [hash, exp] of this.revokedTokens.entries()) {
+      if (exp <= now) {
+        this.revokedTokens.delete(hash);
+      }
+    }
+    if (this.revokedTokens.size > 10_000) {
+      const overflow = this.revokedTokens.size - 10_000;
+      let removed = 0;
+      for (const key of this.revokedTokens.keys()) {
+        this.revokedTokens.delete(key);
+        removed++;
+        if (removed >= overflow) break;
+      }
+    }
+  }
+
+  static revokeToken(token: string, expiresAtMs?: number): void {
+    if (!token || typeof token !== 'string') return;
+    let exp = expiresAtMs || Date.now() + 14 * 24 * 3600 * 1000;
+    if (!expiresAtMs && token.includes('.')) {
+      const parts = token.split('.');
+      if (parts.length === 2) {
+        try {
+          const payload: SessionTokenPayload = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf-8'));
+          if (payload && typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+            exp = payload.exp;
+          }
+        } catch {}
+      }
+    }
+    if (this.revokedTokens.size > 1000) {
+      this.pruneRevokedTokens();
+    }
+    this.revokedTokens.set(this.hashTokenForRevocation(token), exp);
+  }
+
+  static isTokenRevoked(token: string): boolean {
+    if (!token || typeof token !== 'string') return false;
+    const hash = this.hashTokenForRevocation(token);
+    const exp = this.revokedTokens.get(hash);
+    if (!exp) return false;
+    if (exp <= Date.now()) {
+      this.revokedTokens.delete(hash);
+      return false;
+    }
+    return true;
+  }
+
   /**
    * Check whether an email belongs to a blocked domain or its subdomains.
    */
@@ -299,17 +355,27 @@ export class AuthService {
       crypto.timingSafeEqual(computedBuf, storedBuf);
     if (!passwordMatches) {
       targetUser.failedLoginAttempts += 1;
+      targetUser.updatedAt = now;
       if (targetUser.failedLoginAttempts >= 5) {
         targetUser.lockedUntil = now + 15 * 60 * 1000; // 15 mins lock
         targetUser.failedLoginAttempts = 0;
+        db.users.set(targetUser.id, targetUser);
+        db.scheduleSave();
         throw new Error('Terlalu banyak percobaan gagal. Akun dibekukan selama 15 menit untuk keamanan.');
       }
+      db.users.set(targetUser.id, targetUser);
+      db.scheduleSave();
       throw new Error('Email atau kata sandi tidak valid');
     }
 
     // Reset failed counter on successful password
-    targetUser.failedLoginAttempts = 0;
-    targetUser.lockedUntil = undefined;
+    if (targetUser.failedLoginAttempts !== 0 || targetUser.lockedUntil !== undefined) {
+      targetUser.failedLoginAttempts = 0;
+      targetUser.lockedUntil = undefined;
+      targetUser.updatedAt = now;
+      db.users.set(targetUser.id, targetUser);
+      db.scheduleSave();
+    }
 
     // Check 2FA TOTP
     if (targetUser.isTotpEnabled && targetUser.totpSecret) {
@@ -336,6 +402,7 @@ export class AuthService {
    */
   static authenticateToken(token: string): Omit<User, 'passwordHash' | 'passwordSalt'> | null {
     if (!token || typeof token !== 'string') return null;
+    if (this.isTokenRevoked(token)) return null;
 
     // 1. Stateless Cryptographic HMAC Token verification
     if (token.includes('.')) {

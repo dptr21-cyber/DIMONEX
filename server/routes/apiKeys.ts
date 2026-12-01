@@ -184,5 +184,6 @@ apiKeyRouter.post('/revoke', requireAuth, (req, res) => {
   }
 
   db.apiKeys.delete(id);
+  db.scheduleSave();
   res.json({ success: true, message: 'Kunci API berhasil dicabut' });
 });

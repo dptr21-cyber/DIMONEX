@@ -196,14 +196,7 @@ export class KlineService {
     }
   }
 
-  public saveToDisk(): boolean {
-    if (postgresStore.isReady()) {
-      this.scheduleSave();
-      if (!this.isSavingAsync && Date.now() - this.lastAsyncSavedAt >= 3_000) {
-        void this.saveToDiskAsync();
-      }
-      return true;
-    }
+  public writeDiskSnapshotSync(): boolean {
     try {
       this.isDirty = false;
       const jsonStr = this.fastStringify(this.buildPayloadObject());
@@ -228,6 +221,25 @@ export class KlineService {
       console.error('[KlineService] Gagal menyimpan klines ke disk:', e);
       return false;
     }
+  }
+
+  public flushSync(): boolean {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    return this.writeDiskSnapshotSync();
+  }
+
+  public saveToDisk(): boolean {
+    if (postgresStore.isReady()) {
+      this.scheduleSave();
+      if (!this.isSavingAsync && Date.now() - this.lastAsyncSavedAt >= 3_000) {
+        void this.saveToDiskAsync();
+      }
+      return true;
+    }
+    return this.writeDiskSnapshotSync();
   }
 
   public loadFromDisk(): boolean {

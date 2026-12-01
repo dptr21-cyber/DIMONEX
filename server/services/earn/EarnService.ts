@@ -2503,6 +2503,14 @@ export class EarnService {
         console.warn('[EarnService] Scheduled yield settlement error:', err?.message);
       }
     }, 60_000);
+    this.schedulerTimer.unref?.();
+  }
+
+  public stopScheduler(): void {
+    if (this.schedulerTimer) {
+      clearInterval(this.schedulerTimer);
+      this.schedulerTimer = null;
+    }
   }
 }
 

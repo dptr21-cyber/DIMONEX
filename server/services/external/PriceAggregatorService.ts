@@ -596,6 +596,14 @@ export class PriceAggregatorService {
       fxRate: fxConversionService.getCurrentRate()
     };
   }
+
+  public async shutdown(): Promise<void> {
+    await Promise.allSettled([
+      this.binance.disconnect(),
+      this.bybit.disconnect(),
+      this.cmc.disconnect(),
+    ]);
+  }
 }
 
 export const priceAggregatorService = new PriceAggregatorService();

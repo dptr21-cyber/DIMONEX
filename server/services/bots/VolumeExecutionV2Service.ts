@@ -874,6 +874,7 @@ class VolumeExecutionV2Service {
     const timer = setInterval(() => {
       this.executeTick(botId);
     }, intervalMs);
+    timer.unref?.();
     this.workers.set(botId, timer);
   }
 
@@ -883,6 +884,13 @@ class VolumeExecutionV2Service {
       clearInterval(existing);
       this.workers.delete(botId);
     }
+  }
+
+  public shutdown(): void {
+    for (const timer of this.workers.values()) {
+      clearInterval(timer);
+    }
+    this.workers.clear();
   }
 
   /**

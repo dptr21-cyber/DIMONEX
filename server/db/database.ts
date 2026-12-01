@@ -246,7 +246,7 @@ class DatabaseStore {
   priceThresholdTriggers: Map<string, PriceThresholdTrigger> = new Map();
   priceThresholdEvents: PriceThresholdEvent[] = [];
   futuresOrders: Map<string, FuturesOrder> = new Map();
-  futuresPositions: Map<string, FuturesPosition> = new Map();
+  futuresPositions: Map<string, FuturesPosition>;
   mediaAssets: Map<string, MediaAsset> = new Map();
   announcements: Map<string, Announcement> = new Map();
   announcementVersions: AnnouncementVersion[] = [];
@@ -328,6 +328,14 @@ class DatabaseStore {
       onClear: () => {
         this.ordersByUser.clear();
         this.openOrderIds.clear();
+      },
+    });
+
+    this.futuresPositions = new TrackedMap<string, FuturesPosition>({
+      onWrite: (_id, pos) => {
+        if (!this.isHydrating) {
+          postgresStore.enqueueFuturesPosition(pos);
+        }
       },
     });
 
@@ -1879,7 +1887,12 @@ class DatabaseStore {
       if (data.priceThresholdTriggers) this.priceThresholdTriggers = new Map(data.priceThresholdTriggers);
       if (data.priceThresholdEvents) this.priceThresholdEvents = data.priceThresholdEvents.slice(-500);
       if (data.futuresOrders) this.futuresOrders = new Map(data.futuresOrders);
-      if (data.futuresPositions) this.futuresPositions = new Map(data.futuresPositions);
+      if (data.futuresPositions) {
+        this.futuresPositions.clear();
+        for (const [fpId, fp] of data.futuresPositions) {
+          this.futuresPositions.set(fpId, fp);
+        }
+      }
       if (data.mediaAssets) this.mediaAssets = new Map(data.mediaAssets);
       if (data.announcements) this.announcements = new Map(data.announcements);
       if (data.announcementVersions) this.announcementVersions = data.announcementVersions;
@@ -1926,7 +1939,12 @@ class DatabaseStore {
     if (pgSnap && pgSnap.payload && pgSnap.updatedAt >= this.lastSavedAt) {
       this.hydrateFromPersistedState(pgSnap.payload, 'PostgreSQL');
       const delta = await postgresStore.fetchChangesSince(pgSnap.updatedAt);
-      if (delta.accounts.length > 0 || delta.orders.length > 0 || delta.trades.length > 0) {
+      if (
+        delta.accounts.length > 0 ||
+        delta.orders.length > 0 ||
+        delta.trades.length > 0 ||
+        delta.futuresPositions.length > 0
+      ) {
         this.isHydrating = true;
         try {
           for (const acc of delta.accounts) {
@@ -1935,6 +1953,41 @@ class DatabaseStore {
           }
           for (const ord of delta.orders) {
             this.orders.set(ord.id, ord);
+          }
+          for (const fp of delta.futuresPositions) {
+            const existing = this.futuresPositions.get(fp.id);
+            const [baseCurrency, quoteCurrency] = fp.pairId.split('-');
+            const pair = this.tradingPairs.get(fp.pairId);
+            const baseDecimals = existing?.baseDecimals ?? pair?.baseDecimals ?? 8;
+            const quoteDecimals =
+              existing?.quoteDecimals ?? pair?.quoteDecimals ?? (quoteCurrency === 'USDT' ? 6 : 2);
+            const markPriceUnits = existing?.markPriceUnits ?? pair?.lastPrice ?? fp.entryPriceUnits;
+            this.futuresPositions.set(fp.id, {
+              id: fp.id,
+              userId: fp.userId,
+              pairId: fp.pairId,
+              baseCurrency: existing?.baseCurrency ?? baseCurrency ?? 'BTC',
+              quoteCurrency: existing?.quoteCurrency ?? quoteCurrency ?? 'IDR',
+              baseDecimals,
+              quoteDecimals,
+              side: fp.side,
+              marginMode: fp.marginMode,
+              leverage: fp.leverage,
+              sizeUnits: fp.sizeUnits,
+              entryPriceUnits: fp.entryPriceUnits,
+              markPriceUnits,
+              liqPriceUnits: fp.liqPriceUnits,
+              marginLockedUnits: fp.marginLockedUnits,
+              openFeeUnits: existing?.openFeeUnits ?? '0',
+              closeFeeUnits: existing?.closeFeeUnits,
+              unrealizedPnlUnits: existing?.unrealizedPnlUnits ?? '0',
+              realizedPnlUnits: fp.realizedPnlUnits,
+              roePct: existing?.roePct ?? 0,
+              status: fp.status,
+              openedAt: fp.openedAt,
+              closedAt: fp.status !== 'OPEN' ? fp.updatedAt : existing?.closedAt,
+              updatedAt: fp.updatedAt,
+            });
           }
           if (delta.trades.length > 0) {
             const seen = new Set(this.trades.map(t => t.id));
@@ -1951,7 +2004,9 @@ class DatabaseStore {
         } finally {
           this.isHydrating = false;
         }
-        console.log(`[DIMONEX PostgreSQL] Memulihkan delta crash-recovery: ${delta.orders.length} order, ${delta.trades.length} trade, ${delta.accounts.length} akun.`);
+        console.log(
+          `[DIMONEX PostgreSQL] Memulihkan delta crash-recovery: ${delta.orders.length} order, ${delta.trades.length} trade, ${delta.accounts.length} akun, ${delta.futuresPositions.length} posisi futures.`
+        );
       }
       this.ensureTradingPairs();
       this.ensureRequiredAccounts();
@@ -1967,6 +2022,7 @@ class DatabaseStore {
         accounts: Array.from(this.ledgerAccounts.values()),
         orders: Array.from(this.orders.values()),
         trades: this.trades,
+        futuresPositions: Array.from(this.futuresPositions.values()),
       });
       console.log(`[DIMONEX PostgreSQL] Migrasi state awal selesai (${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi).`);
     }

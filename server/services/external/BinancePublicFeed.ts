@@ -156,6 +156,7 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
         }
       }
     }, 15000);
+    this.pingInterval.unref?.();
   }
 
   /**
@@ -237,11 +238,13 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
       this.maxLifetimeTimer = null;
     }
     if (this.ws) {
-      this.ws.removeAllListeners();
-      try {
-        this.ws.terminate();
-      } catch (_) {}
+      const sock = this.ws;
       this.ws = null;
+      sock.removeAllListeners();
+      sock.on('error', () => {});
+      try {
+        sock.terminate();
+      } catch (_) {}
     }
   }
 
@@ -376,7 +379,8 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
       if (c === 0) {
         sendBatch();
       } else {
-        setTimeout(sendBatch, c * 150);
+        const t = setTimeout(sendBatch, c * 150);
+        t.unref?.();
       }
     }
   }
@@ -558,6 +562,7 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
       this.reconnectTimer = null;
       this.connect().catch(() => {});
     }, backoffMs);
+    this.reconnectTimer.unref?.();
   }
 
   public getConnectionStatus(): ProviderConnectionStatus {

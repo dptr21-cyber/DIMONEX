@@ -187,6 +187,13 @@ export class FxConversionService {
     this.backgroundTimer.unref?.();
   }
 
+  public shutdown(): void {
+    if (this.backgroundTimer) {
+      clearInterval(this.backgroundTimer);
+      this.backgroundTimer = null;
+    }
+  }
+
   public isCmcQuotaExhausted(now = Date.now()): boolean {
     return now < this.cmcRateLimitedUntil;
   }
@@ -811,9 +818,13 @@ export class FxConversionService {
     actorEmail: string,
     validityHours: number
   ): Promise<{ success: boolean; rateRecord?: FxRateRecord; source?: string; cached?: boolean } | null> {
+    const cmcApiKey = (process.env.CMC_API_KEY || '').trim();
+    if (!cmcApiKey) {
+      this.markProviderFailure('CoinMarketCap', 'CMC_API_KEY not configured', 30 * 60 * 1000);
+      return null;
+    }
     this.config.cmcApiCallsCount++;
     try {
-      const cmcApiKey = process.env.CMC_API_KEY || 'e16a28cafc354543ab8369dedc2a58c0';
       const res = await fetch('https://pro-api.coinmarketcap.com/v1/cryptocurrency/quotes/latest?symbol=USDT&convert=IDR', {
         headers: {
           'X-CMC_PRO_API_KEY': cmcApiKey,

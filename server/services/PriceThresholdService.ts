@@ -46,6 +46,7 @@ class PriceThresholdService {
     this.timer = setInterval(() => {
       this.evaluateAll();
     }, 1000);
+    this.timer.unref?.();
     console.log('[DIMONEX PriceThresholdService] Monitor threshold harga MM aktif (interval 1000ms).');
   }
 

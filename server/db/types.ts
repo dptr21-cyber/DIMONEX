@@ -704,6 +704,7 @@ export interface CryptoTransaction {
   status: 'PENDING' | 'CONFIRMING' | 'APPROVED' | 'COMPLETED' | 'REJECTED';
   confirmations: number;
   requiredConfirmations: number;
+  idempotencyKey?: string;
   createdAt: number;
 }
 

@@ -98,6 +98,7 @@ export class NewsCmsService {
     this.schedulerInterval = setInterval(() => {
       this.processScheduledPublications();
     }, this.pollIntervalMs);
+    this.schedulerInterval.unref?.();
   }
 
   public stopScheduler() {

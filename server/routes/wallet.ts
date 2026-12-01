@@ -192,6 +192,7 @@ walletRouter.post('/idr/simulate-deposit-payment', requireAuth, (req, res) => {
       createdAt: Date.now()
     };
     db.fiatTransactions.set(fiatTx.id, fiatTx);
+    db.scheduleSave();
 
     res.json({
       success: true,
@@ -215,6 +216,11 @@ walletRouter.post('/idr/withdraw', requireAuth, withdrawRateLimiter, async (req,
 
     const idempHeader = String(req.headers['x-idempotency-key'] || '').trim();
     if (idempHeader) {
+      for (const existing of db.fiatTransactions.values()) {
+        if (existing.userId === user.id && existing.type === 'WITHDRAW' && existing.idempotencyKey === idempHeader) {
+          return res.status(409).json({ error: 'Permintaan penarikan duplikat terdeteksi.', transaction: existing });
+        }
+      }
       const ok = await redisClient.acquireIdempotencyLock(`wd-idr:${user.id}:${idempHeader}`, 30_000);
       if (!ok) {
         return res.status(409).json({ error: 'Permintaan penarikan duplikat terdeteksi.' });
@@ -248,7 +254,7 @@ walletRouter.post('/idr/withdraw', requireAuth, withdrawRateLimiter, async (req,
       return res.status(400).json({ error: 'Saldo IDR yang tersedia tidak mencukupi' });
     }
 
-    // Lock funds for withdrawal
+    // Lock funds for withdrawal with guaranteed unlock rollback if settlement/persistence throws
     LedgerService.lockBalance(user.id, 'IDR', amountUnits);
 
     const txId = crypto.randomUUID();
@@ -256,34 +262,42 @@ walletRouter.post('/idr/withdraw', requireAuth, withdrawRateLimiter, async (req,
 
     // Large withdrawals (> IDR 10,000,000) go to PENDING approval queue
     const isLarge = amountUnits > 1000000000n; // > Rp 10,000,000.00
-    const status = isLarge ? 'PENDING' : 'COMPLETED';
-
-    if (!isLarge) {
-      // Auto-settle small withdrawal atomically through LedgerService double-entry
-      LedgerService.settleLockedWithdrawal({
-        userId: user.id,
-        currency: 'IDR',
-        amountUnits,
-        referenceId: txId,
-        idempotencyKey: `wd-settle-${txId}`,
-        description: `Instant IDR withdrawal to ${bankName} (${accountNumber})`,
-      });
-    }
-
-    const fiatTx: FiatTransaction = {
+    let fiatTx: FiatTransaction = {
       id: txId,
       userId: user.id,
       type: 'WITHDRAW',
       method: 'BANK_TRANSFER',
       amount: amountUnits.toString(),
-      status,
+      status: isLarge ? 'PENDING' : 'PROCESSING' as any,
       accountNumber,
       accountHolderName: kyc.fullName,
       idempotencyKey,
       createdAt: Date.now()
     };
-    db.fiatTransactions.set(fiatTx.id, fiatTx);
-    db.scheduleSave();
+
+    try {
+      db.fiatTransactions.set(fiatTx.id, fiatTx);
+
+      if (!isLarge) {
+        // Auto-settle small withdrawal atomically through LedgerService double-entry
+        LedgerService.settleLockedWithdrawal({
+          userId: user.id,
+          currency: 'IDR',
+          amountUnits,
+          referenceId: txId,
+          idempotencyKey: `wd-settle-${txId}`,
+          description: `Instant IDR withdrawal to ${bankName} (${accountNumber})`,
+        });
+        fiatTx.status = 'COMPLETED';
+        db.fiatTransactions.set(fiatTx.id, fiatTx);
+      }
+
+      db.scheduleSave();
+    } catch (innerErr) {
+      db.fiatTransactions.delete(fiatTx.id);
+      LedgerService.unlockBalanceUpToLocked(user.id, 'IDR', amountUnits);
+      throw innerErr;
+    }
 
     res.json({
       success: true,
@@ -572,6 +586,7 @@ walletRouter.post('/crypto/simulate-deposit-block', requireAuth, (req, res) => {
       createdAt: Date.now()
     };
     db.cryptoTransactions.set(cryptoTx.id, cryptoTx);
+    db.scheduleSave();
 
     res.json({
       success: true,
@@ -595,6 +610,11 @@ walletRouter.post('/crypto/withdraw', requireAuth, withdrawRateLimiter, async (r
 
     const idempHeader = String(req.headers['x-idempotency-key'] || '').trim();
     if (idempHeader) {
+      for (const existing of db.cryptoTransactions.values()) {
+        if (existing.userId === user.id && existing.type === 'WITHDRAW' && existing.idempotencyKey === idempHeader) {
+          return res.status(409).json({ error: 'Permintaan penarikan duplikat terdeteksi.', transaction: existing });
+        }
+      }
       const ok = await redisClient.acquireIdempotencyLock(`wd-crypto:${user.id}:${idempHeader}`, 30_000);
       if (!ok) {
         return res.status(409).json({ error: 'Permintaan penarikan duplikat terdeteksi.' });
@@ -616,28 +636,35 @@ walletRouter.post('/crypto/withdraw', requireAuth, withdrawRateLimiter, async (r
       return res.status(400).json({ error: `Saldo ${cleanCurr} tidak mencukupi untuk penarikan ini` });
     }
 
-    // Lock funds
+    // Lock funds with rollback guard if post-lock persistence fails
     LedgerService.lockBalance(user.id, cleanCurr, amountUnits);
 
-    const txId = crypto.randomUUID();
-    const { chain } = generateDeterministicCryptoAddress(user.id, cleanCurr, network);
+    let cryptoTx: CryptoTransaction;
+    try {
+      const txId = crypto.randomUUID();
+      const { chain } = generateDeterministicCryptoAddress(user.id, cleanCurr, network);
 
-    const cryptoTx: CryptoTransaction = {
-      id: txId,
-      userId: user.id,
-      type: 'WITHDRAW',
-      currency: cleanCurr,
-      chain,
-      address,
-      amount: amountUnits.toString(),
-      txHash: '0x' + crypto.randomBytes(32).toString('hex'),
-      status: 'PENDING', // Cold wallet approval queue
-      confirmations: 0,
-      requiredConfirmations: 12,
-      createdAt: Date.now()
-    };
-    db.cryptoTransactions.set(cryptoTx.id, cryptoTx);
-    db.scheduleSave();
+      cryptoTx = {
+        id: txId,
+        userId: user.id,
+        type: 'WITHDRAW',
+        currency: cleanCurr,
+        chain,
+        address,
+        amount: amountUnits.toString(),
+        txHash: '0x' + crypto.randomBytes(32).toString('hex'),
+        status: 'PENDING', // Cold wallet approval queue
+        confirmations: 0,
+        requiredConfirmations: 12,
+        idempotencyKey: idempHeader || `wd-crypto-${txId}`,
+        createdAt: Date.now()
+      };
+      db.cryptoTransactions.set(cryptoTx.id, cryptoTx);
+      db.scheduleSave();
+    } catch (innerErr) {
+      LedgerService.unlockBalanceUpToLocked(user.id, cleanCurr, amountUnits);
+      throw innerErr;
+    }
 
     res.json({
       success: true,

@@ -78,6 +78,20 @@ function getBotDataDirectory(): string {
 
 const activeBots: Map<string, ActiveBot> = new Map();
 const botIntervals: Map<string, NodeJS.Timeout> = new Map();
+const botStartTimers: Set<NodeJS.Timeout> = new Set();
+let isBotEngineShuttingDown = false;
+
+export function stopAllVolumeBots(): void {
+  isBotEngineShuttingDown = true;
+  for (const t of botStartTimers) {
+    clearTimeout(t);
+  }
+  botStartTimers.clear();
+  for (const timer of botIntervals.values()) {
+    clearInterval(timer);
+  }
+  botIntervals.clear();
+}
 
 let saveBotsTimer: NodeJS.Timeout | null = null;
 let isBotsDirty = false;
@@ -304,6 +318,9 @@ botRouter.post('/grid/deploy', requireAuthOrHmac, (req, res) => {
 
     // Validate available unallocated balance in immutable ledger before locking
     const reqInvestmentUnits = PrecisionMath.parseToUnits(totalInvestmentIdr, pair.quoteDecimals);
+    if (reqInvestmentUnits <= 0n) {
+      return res.status(400).json({ error: 'Total investasi harus lebih besar dari 0' });
+    }
     const userQuoteAcc = db.createOrGetAccount(user.id, pair.quoteCurrency);
     const availableQuoteUnits = BigInt(userQuoteAcc.balanceAvailable);
     if (availableQuoteUnits < reqInvestmentUnits) {
@@ -316,12 +333,12 @@ botRouter.post('/grid/deploy', requireAuthOrHmac, (req, res) => {
     const upperUnits = PrecisionMath.parseToUnits(upperPrice, pair.quoteDecimals);
     const currentPriceUnits = BigInt(pair.lastPrice);
 
-    if (lowerUnits >= upperUnits) {
-      return res.status(400).json({ error: 'Batas harga bawah harus lebih kecil dari batas harga atas' });
+    if (lowerUnits <= 0n || lowerUnits >= upperUnits) {
+      return res.status(400).json({ error: 'Batas harga bawah harus positif dan lebih kecil dari batas harga atas' });
     }
 
-    const count = parseInt(gridCount, 10);
-    if (count < 3 || count > 30) {
+    const count = parseInt(String(gridCount), 10);
+    if (!Number.isInteger(count) || count < 3 || count > 30) {
       return res.status(400).json({ error: 'Jumlah grid harus di antara 3 sampai 30' });
     }
 
@@ -455,12 +472,21 @@ botRouter.post('/layers/deploy', requireAuthOrHmac, (req, res) => {
       });
     }
 
+    if (side !== 'BUY' && side !== 'SELL') {
+      return res.status(400).json({ error: 'Parameter side harus BUY atau SELL' });
+    }
+
     const baseStartPriceUnits = PrecisionMath.parseToUnits(startPrice, pair.quoteDecimals);
-    const count = parseInt(layerCount, 10);
-    const stepBps = Math.round(parseFloat(priceStepPercent) * 100); // 1% = 100 bps
+    const count = parseInt(String(layerCount), 10);
+    const stepPct = Number(priceStepPercent);
     const qtyUnits = PrecisionMath.parseToUnits(quantityPerLayer, pair.baseDecimals);
 
-    if (count < 2 || count > 20) {
+    if (baseStartPriceUnits <= 0n || qtyUnits <= 0n || !Number.isFinite(stepPct) || stepPct <= 0 || stepPct > 50) {
+      return res.status(400).json({ error: 'Harga awal, kuantitas per layer, dan step persen (> 0% s/d 50%) harus positif valid' });
+    }
+    const stepBps = Math.max(1, Math.round(stepPct * 100)); // 1% = 100 bps
+
+    if (!Number.isInteger(count) || count < 2 || count > 20) {
       return res.status(400).json({ error: 'Jumlah layer order harus antara 2 sampai 20' });
     }
 
@@ -582,10 +608,23 @@ botRouter.post('/smart-trade/deploy', requireAuthOrHmac, (req, res) => {
       });
     }
 
+    if (side !== 'BUY' && side !== 'SELL') {
+      return res.status(400).json({ error: 'Parameter side harus BUY atau SELL' });
+    }
+
     const totalVolumeUnits = PrecisionMath.parseToUnits(totalVolume, pair.baseDecimals);
     const targetPriceUnits = PrecisionMath.parseToUnits(targetPrice, pair.quoteDecimals);
-    const slices = parseInt(sliceCount, 10);
+    const slices = parseInt(String(sliceCount), 10);
+    if (totalVolumeUnits <= 0n || targetPriceUnits <= 0n) {
+      return res.status(400).json({ error: 'Target volume dan harga target harus lebih besar dari 0' });
+    }
+    if (!Number.isInteger(slices) || slices < 1 || slices > 50) {
+      return res.status(400).json({ error: 'sliceCount harus bilangan bulat antara 1 sampai 50' });
+    }
     const sliceQtyUnits = totalVolumeUnits / BigInt(slices);
+    if (sliceQtyUnits <= 0n) {
+      return res.status(400).json({ error: 'Volume per slice terlalu kecil setelah dibagi sliceCount' });
+    }
 
     // Validate available unallocated balance in ledger
     if (side === 'BUY') {
@@ -675,6 +714,7 @@ botRouter.post('/smart-trade/deploy', requireAuthOrHmac, (req, res) => {
 
 // 5b. Background Volume Bot Runner
 function startVolumeBotRunner(botId: string) {
+  if (isBotEngineShuttingDown) return;
   const bot = activeBots.get(botId);
   if (!bot || bot.status !== 'RUNNING') return;
 
@@ -833,6 +873,7 @@ function startVolumeBotRunner(botId: string) {
   // Run immediate first tick, then interval
   executeTick();
   const interval = setInterval(executeTick, delayMs);
+  interval.unref?.();
   botIntervals.set(botId, interval);
 }
 
@@ -871,9 +912,14 @@ export function loadBotsFromDisk() {
                 if (bot.status === 'RUNNING' && bot.strategy === 'VOLUME_BOT') {
                   const delay = 2500 + volIdx * 250;
                   volIdx++;
-                  setTimeout(() => {
-                    startVolumeBotRunner(bot.id);
+                  const t = setTimeout(() => {
+                    botStartTimers.delete(t);
+                    if (!isBotEngineShuttingDown) {
+                      startVolumeBotRunner(bot.id);
+                    }
                   }, delay);
+                  t.unref?.();
+                  botStartTimers.add(t);
                 }
               }
               console.log(`[DIMONEX Bot Engine] Berhasil memuat ${activeBots.size} bot dari disk (${p}).`);
@@ -925,9 +971,14 @@ export async function bootstrapBotsFromPostgres(): Promise<void> {
         if (bot.status === 'RUNNING' && bot.strategy === 'VOLUME_BOT') {
           const delay = 2500 + volIdx * 250;
           volIdx++;
-          setTimeout(() => {
-            startVolumeBotRunner(bot.id);
+          const t = setTimeout(() => {
+            botStartTimers.delete(t);
+            if (!isBotEngineShuttingDown) {
+              startVolumeBotRunner(bot.id);
+            }
           }, delay);
+          t.unref?.();
+          botStartTimers.add(t);
         }
       }
       console.log(`[DIMONEX Bot Engine] Berhasil memuat ${activeBots.size} bot dari PostgreSQL.`);
@@ -978,13 +1029,15 @@ botRouter.post('/volume/deploy', requireAuthOrHmac, (req, res) => {
       });
     }
 
+    const targetVolumeUnits = PrecisionMath.parseToUnits(targetVolumeReach, pair.baseDecimals);
     const minPriceUnits = PrecisionMath.parseToUnits(minPrice, pair.quoteDecimals);
     const maxPriceUnits = PrecisionMath.parseToUnits(maxPrice, pair.quoteDecimals);
-    if (minPriceUnits >= maxPriceUnits) {
-      return res.status(400).json({ error: 'Harga minimum harus lebih kecil dari harga maksimum' });
+    if (targetVolumeUnits <= 0n || minPriceUnits <= 0n || minPriceUnits >= maxPriceUnits) {
+      return res.status(400).json({ error: 'Target volume harus positif dan harga minimum harus positif serta lebih kecil dari harga maksimum' });
     }
 
-    const delaySec = Math.max(1, parseInt(String(delaySecondAmount || 3), 10));
+    const rawDelay = parseInt(String(delaySecondAmount || 3), 10);
+    const delaySec = Number.isFinite(rawDelay) ? Math.max(1, Math.min(3600, rawDelay)) : 3;
 
     const botId = `bot-vol-${crypto.randomUUID().slice(0, 8)}`;
     const bot: ActiveBot = {

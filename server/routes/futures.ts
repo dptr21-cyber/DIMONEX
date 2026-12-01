@@ -58,6 +58,20 @@ futuresRouter.post('/order', requireAuth, futuresOrderRateLimiter, async (req, r
     if (!pairId || !side || !orderType || !quantity) {
       return res.status(400).json({ error: 'Parameter pairId, side, orderType, dan quantity wajib diisi.' });
     }
+    if (side !== 'LONG' && side !== 'SHORT') {
+      return res.status(400).json({ error: 'Parameter side harus LONG atau SHORT.' });
+    }
+    if (orderType !== 'LIMIT' && orderType !== 'MARKET') {
+      return res.status(400).json({ error: 'Parameter orderType harus LIMIT atau MARKET.' });
+    }
+    const resolvedMarginMode = marginMode === undefined ? 'CROSS' : marginMode;
+    if (resolvedMarginMode !== 'CROSS' && resolvedMarginMode !== 'ISOLATED') {
+      return res.status(400).json({ error: 'Parameter marginMode harus CROSS atau ISOLATED.' });
+    }
+    const resolvedLeverage = leverage === undefined ? 10 : Number(leverage);
+    if (!Number.isFinite(resolvedLeverage) || resolvedLeverage < 1 || resolvedLeverage > 125) {
+      return res.status(400).json({ error: 'Parameter leverage harus bernilai angka antara 1 sampai 125.' });
+    }
 
     const idempKey = req.headers['x-idempotency-key'] as string | undefined;
     if (idempKey && idempKey.trim()) {
@@ -70,10 +84,10 @@ futuresRouter.post('/order', requireAuth, futuresOrderRateLimiter, async (req, r
     const result = futuresEngine.placeOrder({
       userId: user.id,
       pairId: String(pairId),
-      side: side === 'SHORT' ? 'SHORT' : 'LONG',
-      orderType: orderType === 'MARKET' ? 'MARKET' : 'LIMIT',
-      marginMode: marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
-      leverage: Number(leverage || 10),
+      side,
+      orderType,
+      marginMode: resolvedMarginMode,
+      leverage: Math.round(resolvedLeverage),
       quantity: String(quantity),
       limitPrice: limitPrice !== undefined ? String(limitPrice) : undefined,
     });

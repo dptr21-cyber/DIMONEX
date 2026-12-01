@@ -191,10 +191,13 @@ tradingRouter.get('/candles/:pairId', (req, res) => {
   try {
     const pairId = req.params.pairId;
     const resOrTf = (req.query.timeframe as string) || (req.query.resolution as string) || '15m';
-    const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : (req.query.countback ? parseInt(req.query.countback as string, 10) : 300);
-    const fromSec = req.query.from ? parseInt(req.query.from as string, 10) : undefined;
-    const rawTo = req.query.to || req.query.before;
-    const toSec = rawTo ? parseInt(rawTo as string, 10) : undefined;
+    const rawLimit = req.query.limit ? Number(req.query.limit) : (req.query.countback ? Number(req.query.countback) : 300);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(1000, Math.trunc(rawLimit))) : 300;
+    const rawFrom = req.query.from !== undefined ? Number(req.query.from) : undefined;
+    const fromSec = rawFrom !== undefined && Number.isFinite(rawFrom) ? Math.trunc(rawFrom) : undefined;
+    const rawToVal = req.query.to ?? req.query.before;
+    const rawTo = rawToVal !== undefined ? Number(rawToVal) : undefined;
+    const toSec = rawTo !== undefined && Number.isFinite(rawTo) ? Math.trunc(rawTo) : undefined;
 
     const candles = klineService.getBars(pairId, resOrTf, fromSec, toSec, limit);
 
@@ -338,9 +341,12 @@ tradingRouter.get('/history', (req, res) => {
     }
 
     const resolution = (req.query.resolution as string) || '15';
-    const fromSec = req.query.from ? parseInt(req.query.from as string, 10) : undefined;
-    const toSec = req.query.to ? parseInt(req.query.to as string, 10) : undefined;
-    const countback = req.query.countback ? parseInt(req.query.countback as string, 10) : 300;
+    const rawFrom = req.query.from !== undefined ? Number(req.query.from) : undefined;
+    const fromSec = rawFrom !== undefined && Number.isFinite(rawFrom) ? Math.trunc(rawFrom) : undefined;
+    const rawTo = req.query.to !== undefined ? Number(req.query.to) : undefined;
+    const toSec = rawTo !== undefined && Number.isFinite(rawTo) ? Math.trunc(rawTo) : undefined;
+    const rawCountback = req.query.countback !== undefined ? Number(req.query.countback) : 300;
+    const countback = Number.isFinite(rawCountback) ? Math.max(1, Math.min(1000, Math.trunc(rawCountback))) : 300;
 
     const candles = klineService.getBars(pair.id, resolution, fromSec, toSec, countback);
 
@@ -371,6 +377,33 @@ tradingRouter.post('/order', requireAuth, spotOrderRateLimiter, async (req, res)
     if (!pairId || !side || !orderType || !quantity) {
       return res.status(400).json({ error: 'Parameter order tidak lengkap' });
     }
+    if (side !== 'BUY' && side !== 'SELL') {
+      return res.status(400).json({ error: 'Parameter side harus BUY atau SELL' });
+    }
+    if (orderType !== 'LIMIT' && orderType !== 'MARKET') {
+      return res.status(400).json({ error: 'Parameter orderType harus LIMIT atau MARKET' });
+    }
+    const tif = timeInForce === undefined ? 'GTC' : timeInForce;
+    if (tif !== 'GTC' && tif !== 'IOC') {
+      return res.status(400).json({ error: 'Parameter timeInForce harus GTC atau IOC' });
+    }
+    const qtyStr = String(quantity).trim();
+    if (!/^\d+$/.test(qtyStr) || BigInt(qtyStr) <= 0n) {
+      return res.status(400).json({ error: 'Parameter quantity harus berupa string integer unit positif yang valid' });
+    }
+    let priceStr: string | undefined;
+    if (orderType === 'LIMIT') {
+      priceStr = price !== undefined && price !== null ? String(price).trim() : '';
+      if (!/^\d+$/.test(priceStr) || BigInt(priceStr) <= 0n) {
+        return res.status(400).json({ error: 'Order LIMIT memerlukan parameter price berupa integer unit positif yang valid' });
+      }
+    } else if (price !== undefined && price !== null && String(price).trim() !== '') {
+      const pCheck = String(price).trim();
+      if (!/^\d+$/.test(pCheck)) {
+        return res.status(400).json({ error: 'Format price tidak valid' });
+      }
+      priceStr = pCheck;
+    }
 
     const idempRaw = (req.headers['x-idempotency-key'] as string) || (typeof clientOrderId === 'string' ? clientOrderId.trim() : '');
     if (idempRaw) {
@@ -396,13 +429,13 @@ tradingRouter.post('/order', requireAuth, spotOrderRateLimiter, async (req, res)
 
     const result = matchingEngine.placeOrder({
       userId: user.id,
-      pairId,
+      pairId: String(pairId),
       side,
       orderType,
-      timeInForce: timeInForce || 'GTC',
-      price: price ? String(price) : undefined,
-      quantity: String(quantity),
-      clientOrderId
+      timeInForce: tif,
+      price: priceStr,
+      quantity: qtyStr,
+      clientOrderId: typeof clientOrderId === 'string' ? clientOrderId : undefined
     });
 
     // Invalidate cached depth (and pairs payload if trade executed)

@@ -171,18 +171,35 @@ authRouter.put('/preferences', requireAuth, (req, res) => {
 // Setup 2FA TOTP: Generate Secret & QR uri
 authRouter.post('/2fa/generate', requireAuth, (req, res) => {
   const user = (req as any).user;
+  const dbUser = db.users.get(user.id);
+  if (!dbUser) {
+    return res.status(404).json({ error: 'Pengguna tidak ditemukan' });
+  }
+  if (dbUser.isTotpEnabled && dbUser.totpSecret) {
+    const currentCode = typeof req.body?.code === 'string' ? req.body.code : '';
+    if (!currentCode || !AuthService.verifyTotpCode(dbUser.totpSecret, currentCode)) {
+      return res.status(403).json({
+        error: '2FA sudah aktif. Masukkan kode TOTP saat ini yang valid sebelum membuat kunci rahasia baru.'
+      });
+    }
+  }
   const { secret, otpauthUrl } = AuthService.generateTotpSecret();
   // Store secret temporarily until verified
-  const dbUser = db.users.get(user.id)!;
   dbUser.totpSecret = secret;
+  dbUser.updatedAt = Date.now();
+  db.users.set(dbUser.id, dbUser);
+  db.scheduleSave();
   res.json({ secret, otpauthUrl });
 });
 
 // Verify & Activate 2FA TOTP
 authRouter.post('/2fa/enable', requireAuth, (req, res) => {
   const user = (req as any).user;
-  const { code } = req.body;
-  const dbUser = db.users.get(user.id)!;
+  const code = typeof req.body?.code === 'string' ? req.body.code : '';
+  const dbUser = db.users.get(user.id);
+  if (!dbUser) {
+    return res.status(404).json({ error: 'Pengguna tidak ditemukan' });
+  }
 
   if (!dbUser.totpSecret) {
     return res.status(400).json({ error: 'Silakan generate kunci 2FA terlebih dahulu' });
@@ -195,14 +212,19 @@ authRouter.post('/2fa/enable', requireAuth, (req, res) => {
 
   dbUser.isTotpEnabled = true;
   dbUser.updatedAt = Date.now();
+  db.users.set(dbUser.id, dbUser);
+  db.scheduleSave();
   res.json({ success: true, message: '2FA TOTP berhasil diaktifkan' });
 });
 
 // Disable 2FA TOTP
 authRouter.post('/2fa/disable', requireAuth, (req, res) => {
   const user = (req as any).user;
-  const { code } = req.body;
-  const dbUser = db.users.get(user.id)!;
+  const code = typeof req.body?.code === 'string' ? req.body.code : '';
+  const dbUser = db.users.get(user.id);
+  if (!dbUser) {
+    return res.status(404).json({ error: 'Pengguna tidak ditemukan' });
+  }
 
   if (dbUser.isTotpEnabled && dbUser.totpSecret) {
     const isValid = AuthService.verifyTotpCode(dbUser.totpSecret, code);
@@ -213,6 +235,9 @@ authRouter.post('/2fa/disable', requireAuth, (req, res) => {
 
   dbUser.isTotpEnabled = false;
   dbUser.totpSecret = undefined;
+  dbUser.updatedAt = Date.now();
+  db.users.set(dbUser.id, dbUser);
+  db.scheduleSave();
   res.json({ success: true, message: '2FA TOTP berhasil dinonaktifkan' });
 });
 
@@ -236,6 +261,8 @@ authRouter.get('/sessions', requireAuth, (req, res) => {
 // Logout
 authRouter.post('/logout', requireAuth, (req, res) => {
   const token = (req as any).token;
+  AuthService.revokeToken(token);
   db.sessions.delete(token);
+  db.scheduleSave();
   res.json({ success: true, message: 'Berhasil keluar' });
 });

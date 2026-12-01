@@ -75,6 +75,7 @@ export class NotificationBroadcastService {
     this.workerInterval = setInterval(() => {
       void this.tick();
     }, this.pollIntervalMs);
+    this.workerInterval.unref?.();
   }
 
   public stop() {

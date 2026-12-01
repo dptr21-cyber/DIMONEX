@@ -10,6 +10,7 @@ import { Router } from 'express';
 import crypto from 'crypto';
 import { requireAdmin } from './auth.js';
 import { db } from '../db/database.js';
+import { LedgerService } from '../ledger/LedgerService.js';
 
 export const riskRouter = Router();
 
@@ -59,6 +60,7 @@ riskRouter.post('/account-freeze', requireAdmin, (req, res) => {
 
     targetUser.status = freeze ? 'frozen' : 'active';
     targetUser.updatedAt = Date.now();
+    db.users.set(userId, targetUser);
 
     db.auditLogs.push({
       id: crypto.randomUUID(),
@@ -68,6 +70,7 @@ riskRouter.post('/account-freeze', requireAdmin, (req, res) => {
       details: `User status changed to ${targetUser.status}. Reason: ${reason || 'AML/Compliance investigation'}`,
       createdAt: Date.now()
     });
+    db.scheduleSave();
 
     res.json({
       success: true,
@@ -92,7 +95,7 @@ riskRouter.get('/export-report', requireAdmin, (req, res) => {
     totalTrades: db.trades.length,
     totalFiatTransactions: db.fiatTransactions.size,
     totalCryptoTransactions: db.cryptoTransactions.size,
-    systemInvariantsValid: true
+    systemInvariantsValid: LedgerService.verifyGlobalInvariants().isConsistent
   };
   res.json(report);
 });

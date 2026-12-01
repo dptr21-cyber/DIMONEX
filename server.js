@@ -131,6 +131,864 @@ var init_PrecisionMath = __esm({
   }
 });
 
+// server/db/postgresStore.ts
+import { Pool } from "pg";
+var PostgresStoreManager, postgresStore;
+var init_postgresStore = __esm({
+  "server/db/postgresStore.ts"() {
+    PostgresStoreManager = class {
+      constructor() {
+        this.pool = null;
+        this.enabled = false;
+        this.ready = false;
+        this.schemaInitPromise = null;
+        this.flushTimer = null;
+        this.isFlushingBatch = false;
+        this.flushPromise = null;
+        this.snapshotLocks = /* @__PURE__ */ new Map();
+        this.pendingSnapshots = /* @__PURE__ */ new Map();
+        this.activeSnapshotWrites = /* @__PURE__ */ new Set();
+        this.isShuttingDown = false;
+        this.pendingOrders = /* @__PURE__ */ new Map();
+        this.pendingTrades = /* @__PURE__ */ new Map();
+        this.pendingAccounts = /* @__PURE__ */ new Map();
+        this.pendingLedgerEntries = /* @__PURE__ */ new Map();
+        this.pendingJournals = /* @__PURE__ */ new Map();
+        this.pendingAuditLogs = /* @__PURE__ */ new Map();
+        this.pendingFuturesPositions = /* @__PURE__ */ new Map();
+        this.totalBatchesCommitted = 0;
+        this.totalRowsPersisted = 0;
+        this.lastError = null;
+        this.initPool();
+      }
+      initPool() {
+        const host = (process.env.POSTGRES_HOST || "").trim();
+        const databaseUrl = (process.env.DATABASE_URL || "").trim();
+        if (!host && !databaseUrl) {
+          this.enabled = false;
+          return;
+        }
+        this.enabled = true;
+        const maxPool = Math.max(5, parseInt(process.env.POSTGRES_POOL_MAX || "25", 10) || 25);
+        const connectTimeoutMs = Math.max(
+          1e4,
+          parseInt(process.env.POSTGRES_CONNECT_TIMEOUT_MS || "20000", 10) || 2e4
+        );
+        const basePoolConfig = {
+          max: maxPool,
+          idleTimeoutMillis: 6e4,
+          connectionTimeoutMillis: connectTimeoutMs,
+          statement_timeout: 3e4,
+          query_timeout: 3e4,
+          keepAlive: true,
+          keepAliveInitialDelayMillis: 1e4,
+          allowExitOnIdle: true,
+          ssl: process.env.POSTGRES_SSL === "true" ? { rejectUnauthorized: false } : false
+        };
+        try {
+          if (host) {
+            this.pool = new Pool({
+              host,
+              port: parseInt(process.env.POSTGRES_PORT || "5432", 10) || 5432,
+              database: process.env.POSTGRES_DB || "dimonex",
+              user: process.env.POSTGRES_USER || "dimonex",
+              password: process.env.POSTGRES_PASSWORD || "",
+              ...basePoolConfig
+            });
+          } else {
+            this.pool = new Pool({
+              connectionString: databaseUrl,
+              ...basePoolConfig
+            });
+          }
+          this.pool.on("error", (err) => {
+            this.lastError = err.message;
+            console.error("[DIMONEX PostgreSQL] Pool idle client error:", err.message);
+          });
+          this.flushTimer = setInterval(() => {
+            void this.flushBatchQueue();
+          }, 250);
+          this.flushTimer.unref?.();
+        } catch (err) {
+          this.lastError = err?.message || "Pool init error";
+          this.pool = null;
+          this.enabled = false;
+        }
+      }
+      isEnabled() {
+        return this.enabled && Boolean(this.pool);
+      }
+      isReady() {
+        return this.ready && this.isEnabled();
+      }
+      getHealthSummary() {
+        return {
+          mode: this.ready ? "postgresql" : this.enabled ? "postgresql-connecting" : "json-snapshot-fallback",
+          configured: this.enabled,
+          ready: this.ready,
+          pendingBatchQueue: {
+            orders: this.pendingOrders.size,
+            trades: this.pendingTrades.size,
+            accounts: this.pendingAccounts.size,
+            ledgerEntries: this.pendingLedgerEntries.size,
+            journals: this.pendingJournals.size,
+            auditLogs: this.pendingAuditLogs.size,
+            futuresPositions: this.pendingFuturesPositions.size
+          },
+          totalBatchesCommitted: this.totalBatchesCommitted,
+          totalRowsPersisted: this.totalRowsPersisted
+        };
+      }
+      getPool() {
+        return this.pool;
+      }
+      async ensureSchema() {
+        if (!this.pool || !this.enabled) return false;
+        if (this.ready) return true;
+        if (this.schemaInitPromise) return this.schemaInitPromise;
+        this.schemaInitPromise = (async () => {
+          try {
+            await this.pool.query(`
+          CREATE TABLE IF NOT EXISTS dimonex_snapshots (
+            key TEXT PRIMARY KEY,
+            payload JSONB NOT NULL,
+            updated_at BIGINT NOT NULL
+          );
+
+          CREATE TABLE IF NOT EXISTS orders (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            pair_id TEXT NOT NULL,
+            side TEXT NOT NULL,
+            order_type TEXT NOT NULL,
+            time_in_force TEXT NOT NULL,
+            price TEXT NOT NULL,
+            quantity TEXT NOT NULL,
+            filled_quantity TEXT NOT NULL,
+            status TEXT NOT NULL,
+            locked_amount TEXT NOT NULL,
+            locked_currency TEXT NOT NULL,
+            client_order_id TEXT,
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_orders_user_status ON orders (user_id, status, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_orders_pair_status ON orders (pair_id, status);
+          CREATE INDEX IF NOT EXISTS idx_orders_updated_at ON orders (updated_at DESC);
+
+          CREATE TABLE IF NOT EXISTS trades (
+            id TEXT PRIMARY KEY,
+            pair_id TEXT NOT NULL,
+            maker_order_id TEXT NOT NULL,
+            taker_order_id TEXT NOT NULL,
+            maker_user_id TEXT NOT NULL,
+            taker_user_id TEXT NOT NULL,
+            price TEXT NOT NULL,
+            quantity TEXT NOT NULL,
+            quote_volume TEXT NOT NULL,
+            maker_fee TEXT NOT NULL,
+            taker_fee TEXT NOT NULL,
+            taker_side TEXT NOT NULL,
+            created_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_trades_pair_created ON trades (pair_id, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_trades_maker_created ON trades (maker_user_id, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_trades_taker_created ON trades (taker_user_id, created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS ledger_accounts (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            balance_available TEXT NOT NULL,
+            balance_locked TEXT NOT NULL,
+            version BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_accounts_user_curr ON ledger_accounts (user_id, currency);
+          CREATE INDEX IF NOT EXISTS idx_ledger_accounts_updated ON ledger_accounts (updated_at DESC);
+
+          CREATE TABLE IF NOT EXISTS ledger_entries (
+            id TEXT PRIMARY KEY,
+            journal_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            entry_type TEXT NOT NULL,
+            amount TEXT NOT NULL,
+            balance_after TEXT NOT NULL,
+            created_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_ledger_entries_account_created ON ledger_entries (account_id, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_ledger_entries_journal ON ledger_entries (journal_id);
+
+          CREATE TABLE IF NOT EXISTS journal_transactions (
+            id TEXT PRIMARY KEY,
+            idempotency_key TEXT UNIQUE NOT NULL,
+            tx_type TEXT NOT NULL,
+            reference_id TEXT NOT NULL,
+            description TEXT NOT NULL,
+            created_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_journals_ref ON journal_transactions (reference_id);
+
+          CREATE TABLE IF NOT EXISTS fiat_transactions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            tx_type TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            amount TEXT NOT NULL,
+            status TEXT NOT NULL,
+            reference TEXT,
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_fiat_tx_user_status ON fiat_transactions (user_id, status, created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS crypto_transactions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            tx_type TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            amount TEXT NOT NULL,
+            address TEXT,
+            tx_hash TEXT,
+            status TEXT NOT NULL,
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_crypto_tx_user_status ON crypto_transactions (user_id, status, created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS audit_logs (
+            id TEXT PRIMARY KEY,
+            user_id TEXT,
+            action TEXT NOT NULL,
+            ip_address TEXT,
+            metadata JSONB,
+            created_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS futures_positions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            pair_id TEXT NOT NULL,
+            side TEXT NOT NULL,
+            margin_mode TEXT NOT NULL,
+            leverage INT NOT NULL,
+            size_units TEXT NOT NULL,
+            entry_price_units TEXT NOT NULL,
+            liq_price_units TEXT NOT NULL,
+            margin_locked_units TEXT NOT NULL,
+            realized_pnl_units TEXT NOT NULL,
+            status TEXT NOT NULL,
+            opened_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_futures_pos_user_status ON futures_positions (user_id, status);
+        `);
+            this.ready = true;
+            this.lastError = null;
+            console.log("[DIMONEX PostgreSQL] Schema & indexes terverifikasi siap (High-Throughput Pool aktif).");
+            return true;
+          } catch (err) {
+            this.lastError = err?.message || "PostgreSQL schema init error";
+            console.warn("[DIMONEX PostgreSQL] Gagal terhubung/inisialisasi schema:", this.lastError);
+            this.ready = false;
+            return false;
+          } finally {
+            this.schemaInitPromise = null;
+          }
+        })();
+        return this.schemaInitPromise;
+      }
+      enqueueOrder(order) {
+        if (!this.ready) return;
+        this.pendingOrders.set(order.id, { ...order });
+        this.triggerFlushIfHighWatermark();
+      }
+      enqueueTrade(trade) {
+        if (!this.ready) return;
+        this.pendingTrades.set(trade.id, { ...trade });
+        this.triggerFlushIfHighWatermark();
+      }
+      enqueueAccount(account) {
+        if (!this.ready) return;
+        this.pendingAccounts.set(account.id, { ...account });
+        this.triggerFlushIfHighWatermark();
+      }
+      enqueueLedgerEntry(entry) {
+        if (!this.ready) return;
+        this.pendingLedgerEntries.set(entry.id, { ...entry });
+        this.triggerFlushIfHighWatermark();
+      }
+      enqueueJournalTransaction(journal) {
+        if (!this.ready) return;
+        this.pendingJournals.set(journal.id, { ...journal });
+        this.triggerFlushIfHighWatermark();
+      }
+      enqueueAuditLog(log) {
+        if (!this.ready) return;
+        this.pendingAuditLogs.set(log.id, { ...log });
+        this.triggerFlushIfHighWatermark();
+      }
+      enqueueFuturesPosition(position) {
+        if (!this.ready) return;
+        this.pendingFuturesPositions.set(position.id, { ...position });
+        this.triggerFlushIfHighWatermark();
+      }
+      hasPendingBatchItems() {
+        return this.pendingOrders.size > 0 || this.pendingTrades.size > 0 || this.pendingAccounts.size > 0 || this.pendingLedgerEntries.size > 0 || this.pendingJournals.size > 0 || this.pendingAuditLogs.size > 0 || this.pendingFuturesPositions.size > 0;
+      }
+      requeueFailedBatch(params) {
+        for (const o of params.ordersBatch) {
+          const existing = this.pendingOrders.get(o.id);
+          if (!existing || Number(existing.updatedAt || 0) < Number(o.updatedAt || 0)) {
+            if (!existing) this.pendingOrders.set(o.id, o);
+          }
+        }
+        for (const t of params.tradesBatch) {
+          if (!this.pendingTrades.has(t.id)) this.pendingTrades.set(t.id, t);
+        }
+        for (const a of params.accountsBatch) {
+          const existing = this.pendingAccounts.get(a.id);
+          if (!existing || Number(existing.version || 0) < Number(a.version || 0) || Number(existing.version || 0) === Number(a.version || 0) && Number(existing.updatedAt || 0) < Number(a.updatedAt || 0)) {
+            if (!existing) this.pendingAccounts.set(a.id, a);
+          }
+        }
+        for (const e of params.entriesBatch) {
+          if (!this.pendingLedgerEntries.has(e.id)) this.pendingLedgerEntries.set(e.id, e);
+        }
+        for (const j of params.journalsBatch) {
+          if (!this.pendingJournals.has(j.id)) this.pendingJournals.set(j.id, j);
+        }
+        for (const l of params.auditLogsBatch) {
+          if (!this.pendingAuditLogs.has(l.id)) this.pendingAuditLogs.set(l.id, l);
+        }
+        for (const fp of params.futuresPositionsBatch) {
+          const existing = this.pendingFuturesPositions.get(fp.id);
+          if (!existing) this.pendingFuturesPositions.set(fp.id, fp);
+        }
+      }
+      triggerFlushIfHighWatermark() {
+        const totalPending = this.pendingOrders.size + this.pendingTrades.size + this.pendingAccounts.size + this.pendingLedgerEntries.size + this.pendingJournals.size + this.pendingAuditLogs.size + this.pendingFuturesPositions.size;
+        if (totalPending >= 200 && !this.isFlushingBatch && !this.flushPromise) {
+          void this.flushBatchQueue();
+        }
+      }
+      async flushBatchQueue() {
+        if (!this.pool || !this.ready) return;
+        if (this.flushPromise) {
+          await this.flushPromise;
+          if (!this.hasPendingBatchItems()) return;
+        }
+        if (this.flushPromise) return this.flushPromise;
+        if (!this.hasPendingBatchItems()) return;
+        this.flushPromise = this.runFlushDrainLoop().finally(() => {
+          this.flushPromise = null;
+          this.isFlushingBatch = false;
+        });
+        return this.flushPromise;
+      }
+      async runFlushDrainLoop() {
+        if (!this.pool || !this.ready) return;
+        this.isFlushingBatch = true;
+        while (this.pool && this.ready && this.hasPendingBatchItems()) {
+          const ordersBatch = Array.from(this.pendingOrders.values());
+          const tradesBatch = Array.from(this.pendingTrades.values());
+          const accountsBatch = Array.from(this.pendingAccounts.values());
+          const entriesBatch = Array.from(this.pendingLedgerEntries.values());
+          const journalsBatch = Array.from(this.pendingJournals.values());
+          const auditLogsBatch = Array.from(this.pendingAuditLogs.values());
+          const futuresPositionsBatch = Array.from(this.pendingFuturesPositions.values());
+          this.pendingOrders.clear();
+          this.pendingTrades.clear();
+          this.pendingAccounts.clear();
+          this.pendingLedgerEntries.clear();
+          this.pendingJournals.clear();
+          this.pendingAuditLogs.clear();
+          this.pendingFuturesPositions.clear();
+          const client = await this.pool.connect().catch(() => null);
+          if (!client) {
+            this.requeueFailedBatch({
+              ordersBatch,
+              tradesBatch,
+              accountsBatch,
+              entriesBatch,
+              journalsBatch,
+              auditLogsBatch,
+              futuresPositionsBatch
+            });
+            break;
+          }
+          try {
+            await client.query("BEGIN");
+            if (accountsBatch.length > 0) {
+              await client.query(
+                `INSERT INTO ledger_accounts (id, user_id, currency, balance_available, balance_locked, version, updated_at)
+             SELECT * FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::bigint[]
+             )
+             ON CONFLICT (id) DO UPDATE SET
+               balance_available = EXCLUDED.balance_available,
+               balance_locked = EXCLUDED.balance_locked,
+               version = EXCLUDED.version,
+               updated_at = EXCLUDED.updated_at
+             WHERE ledger_accounts.version < EXCLUDED.version
+                OR (ledger_accounts.version = EXCLUDED.version AND ledger_accounts.updated_at <= EXCLUDED.updated_at)`,
+                [
+                  accountsBatch.map((a) => a.id),
+                  accountsBatch.map((a) => a.userId),
+                  accountsBatch.map((a) => a.currency),
+                  accountsBatch.map((a) => String(a.balanceAvailable)),
+                  accountsBatch.map((a) => String(a.balanceLocked)),
+                  accountsBatch.map((a) => Number(a.version || 1)),
+                  accountsBatch.map((a) => Number(a.updatedAt || Date.now()))
+                ]
+              );
+            }
+            if (ordersBatch.length > 0) {
+              await client.query(
+                `INSERT INTO orders (
+               id, user_id, pair_id, side, order_type, time_in_force, price, quantity,
+               filled_quantity, status, locked_amount, locked_currency, client_order_id, created_at, updated_at
+             )
+             SELECT * FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[],
+               $9::text[], $10::text[], $11::text[], $12::text[], $13::text[], $14::bigint[], $15::bigint[]
+             )
+             ON CONFLICT (id) DO UPDATE SET
+               filled_quantity = EXCLUDED.filled_quantity,
+               status = EXCLUDED.status,
+               locked_amount = EXCLUDED.locked_amount,
+               updated_at = EXCLUDED.updated_at
+             WHERE orders.updated_at <= EXCLUDED.updated_at`,
+                [
+                  ordersBatch.map((o) => o.id),
+                  ordersBatch.map((o) => o.userId),
+                  ordersBatch.map((o) => o.pairId),
+                  ordersBatch.map((o) => o.side),
+                  ordersBatch.map((o) => o.orderType),
+                  ordersBatch.map((o) => o.timeInForce || "GTC"),
+                  ordersBatch.map((o) => String(o.price || "0")),
+                  ordersBatch.map((o) => String(o.quantity || "0")),
+                  ordersBatch.map((o) => String(o.filledQuantity || "0")),
+                  ordersBatch.map((o) => o.status),
+                  ordersBatch.map((o) => String(o.lockedAmount || "0")),
+                  ordersBatch.map((o) => o.lockedCurrency || ""),
+                  ordersBatch.map((o) => o.clientOrderId ?? null),
+                  ordersBatch.map((o) => Number(o.createdAt || Date.now())),
+                  ordersBatch.map((o) => Number(o.updatedAt || Date.now()))
+                ]
+              );
+            }
+            if (futuresPositionsBatch.length > 0) {
+              await client.query(
+                `INSERT INTO futures_positions (
+               id, user_id, pair_id, side, margin_mode, leverage, size_units, entry_price_units,
+               liq_price_units, margin_locked_units, realized_pnl_units, status, opened_at, updated_at
+             )
+             SELECT * FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::int[], $7::text[], $8::text[],
+               $9::text[], $10::text[], $11::text[], $12::text[], $13::bigint[], $14::bigint[]
+             )
+             ON CONFLICT (id) DO UPDATE SET
+               leverage = EXCLUDED.leverage,
+               size_units = EXCLUDED.size_units,
+               entry_price_units = EXCLUDED.entry_price_units,
+               liq_price_units = EXCLUDED.liq_price_units,
+               margin_locked_units = EXCLUDED.margin_locked_units,
+               realized_pnl_units = EXCLUDED.realized_pnl_units,
+               status = EXCLUDED.status,
+               updated_at = EXCLUDED.updated_at
+             WHERE futures_positions.updated_at <= EXCLUDED.updated_at`,
+                [
+                  futuresPositionsBatch.map((x) => x.id),
+                  futuresPositionsBatch.map((x) => x.userId),
+                  futuresPositionsBatch.map((x) => x.pairId),
+                  futuresPositionsBatch.map((x) => x.side),
+                  futuresPositionsBatch.map((x) => x.marginMode),
+                  futuresPositionsBatch.map((x) => Number(x.leverage)),
+                  futuresPositionsBatch.map((x) => String(x.sizeUnits)),
+                  futuresPositionsBatch.map((x) => String(x.entryPriceUnits)),
+                  futuresPositionsBatch.map((x) => String(x.liqPriceUnits)),
+                  futuresPositionsBatch.map((x) => String(x.marginLockedUnits)),
+                  futuresPositionsBatch.map((x) => String(x.realizedPnlUnits || "0")),
+                  futuresPositionsBatch.map((x) => x.status),
+                  futuresPositionsBatch.map((x) => Number(x.openedAt || Date.now())),
+                  futuresPositionsBatch.map((x) => Number(x.updatedAt || Date.now()))
+                ]
+              );
+            }
+            if (tradesBatch.length > 0) {
+              await client.query(
+                `INSERT INTO trades (
+               id, pair_id, maker_order_id, taker_order_id, maker_user_id, taker_user_id,
+               price, quantity, quote_volume, maker_fee, taker_fee, taker_side, created_at
+             )
+             SELECT * FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+               $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::bigint[]
+             )
+             ON CONFLICT (id) DO NOTHING`,
+                [
+                  tradesBatch.map((t) => t.id),
+                  tradesBatch.map((t) => t.pairId),
+                  tradesBatch.map((t) => t.makerOrderId),
+                  tradesBatch.map((t) => t.takerOrderId),
+                  tradesBatch.map((t) => t.makerUserId),
+                  tradesBatch.map((t) => t.takerUserId),
+                  tradesBatch.map((t) => String(t.price)),
+                  tradesBatch.map((t) => String(t.quantity)),
+                  tradesBatch.map((t) => String(t.quoteVolume || "0")),
+                  tradesBatch.map((t) => String(t.makerFee || "0")),
+                  tradesBatch.map((t) => String(t.takerFee || "0")),
+                  tradesBatch.map((t) => t.takerSide),
+                  tradesBatch.map((t) => Number(t.createdAt || Date.now()))
+                ]
+              );
+            }
+            if (journalsBatch.length > 0) {
+              await client.query(
+                `INSERT INTO journal_transactions (id, idempotency_key, tx_type, reference_id, description, created_at)
+             SELECT * FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[]
+             )
+             ON CONFLICT DO NOTHING`,
+                [
+                  journalsBatch.map((j) => j.id),
+                  journalsBatch.map((j) => j.idempotencyKey),
+                  journalsBatch.map((j) => j.txType),
+                  journalsBatch.map((j) => j.referenceId),
+                  journalsBatch.map((j) => j.description),
+                  journalsBatch.map((j) => Number(j.createdAt || Date.now()))
+                ]
+              );
+            }
+            if (entriesBatch.length > 0) {
+              await client.query(
+                `INSERT INTO ledger_entries (id, journal_id, account_id, entry_type, amount, balance_after, created_at)
+             SELECT * FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::bigint[]
+             )
+             ON CONFLICT (id) DO NOTHING`,
+                [
+                  entriesBatch.map((e) => e.id),
+                  entriesBatch.map((e) => e.journalId),
+                  entriesBatch.map((e) => e.accountId),
+                  entriesBatch.map((e) => e.entryType),
+                  entriesBatch.map((e) => String(e.amount)),
+                  entriesBatch.map((e) => String(e.balanceAfter)),
+                  entriesBatch.map((e) => Number(e.createdAt || Date.now()))
+                ]
+              );
+            }
+            if (auditLogsBatch.length > 0) {
+              await client.query(
+                `INSERT INTO audit_logs (id, user_id, action, ip_address, metadata, created_at)
+             SELECT * FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::bigint[]
+             )
+             ON CONFLICT (id) DO NOTHING`,
+                [
+                  auditLogsBatch.map((l) => l.id),
+                  auditLogsBatch.map((l) => l.actorId || null),
+                  auditLogsBatch.map((l) => l.action),
+                  auditLogsBatch.map((l) => l.ipAddress || null),
+                  auditLogsBatch.map((l) => JSON.stringify({ resource: l.resource, details: l.details })),
+                  auditLogsBatch.map((l) => Number(l.createdAt || Date.now()))
+                ]
+              );
+            }
+            await client.query("COMMIT");
+            this.totalBatchesCommitted += 1;
+            this.totalRowsPersisted += accountsBatch.length + ordersBatch.length + futuresPositionsBatch.length + tradesBatch.length + entriesBatch.length + journalsBatch.length + auditLogsBatch.length;
+          } catch (err) {
+            try {
+              await client.query("ROLLBACK");
+            } catch {
+            }
+            this.lastError = err?.message || "Batch commit error";
+            const isTransient = this.isTransientPgError(err);
+            if (isTransient) {
+              this.requeueFailedBatch({
+                ordersBatch,
+                tradesBatch,
+                accountsBatch,
+                entriesBatch,
+                journalsBatch,
+                auditLogsBatch,
+                futuresPositionsBatch
+              });
+            }
+            console.error("[DIMONEX PostgreSQL] Batch commit gagal:", this.lastError);
+            break;
+          } finally {
+            client.release();
+          }
+        }
+      }
+      isTransientPgError(err) {
+        const msg = String(err?.message || "").toLowerCase();
+        const code = String(err?.code || "");
+        return msg.includes("timeout") || msg.includes("terminated") || msg.includes("econnreset") || msg.includes("econnrefused") || msg.includes("epipe") || code === "57P01" || code === "08006" || code === "08003" || code === "ETIMEDOUT" || code === "ECONNRESET";
+      }
+      async saveSnapshot(key, jsonPayload, updatedAt = Date.now()) {
+        if (!this.pool || !this.ready || this.isShuttingDown) return false;
+        this.pendingSnapshots.set(key, { jsonPayload, updatedAt });
+        if (this.activeSnapshotWrites.has(key)) {
+          return this.snapshotLocks.get(key) || Promise.resolve(true);
+        }
+        this.activeSnapshotWrites.add(key);
+        const runLoop = (async () => {
+          let lastOk = true;
+          try {
+            while (this.pendingSnapshots.has(key)) {
+              if (!this.pool || !this.ready || this.isShuttingDown) {
+                this.pendingSnapshots.delete(key);
+                return false;
+              }
+              const latest = this.pendingSnapshots.get(key);
+              this.pendingSnapshots.delete(key);
+              let attempt = 0;
+              let saved = false;
+              let lastErrMsg = "Snapshot save failed";
+              while (attempt < 3 && !saved) {
+                attempt++;
+                try {
+                  await this.pool.query(
+                    `INSERT INTO dimonex_snapshots (key, payload, updated_at)
+                 VALUES ($1, $2::jsonb, $3)
+                 ON CONFLICT (key) DO UPDATE SET
+                   payload = EXCLUDED.payload,
+                   updated_at = EXCLUDED.updated_at`,
+                    [key, latest.jsonPayload, latest.updatedAt]
+                  );
+                  saved = true;
+                } catch (err) {
+                  lastErrMsg = err?.message || "Snapshot save failed";
+                  if (attempt < 3 && !this.isShuttingDown && this.isTransientPgError(err)) {
+                    await new Promise((r) => setTimeout(r, attempt * 400));
+                    continue;
+                  }
+                  break;
+                }
+              }
+              if (!saved) {
+                this.lastError = lastErrMsg;
+                console.error(`[DIMONEX PostgreSQL] Gagal menyimpan snapshot ${key}:`, this.lastError);
+                lastOk = false;
+              } else {
+                lastOk = true;
+              }
+            }
+            return lastOk;
+          } finally {
+            this.activeSnapshotWrites.delete(key);
+          }
+        })();
+        this.snapshotLocks.set(key, runLoop);
+        return runLoop;
+      }
+      async loadSnapshot(key) {
+        if (!this.pool || !this.ready) return null;
+        try {
+          const res = await this.pool.query(
+            "SELECT key, payload, updated_at FROM dimonex_snapshots WHERE key = $1 LIMIT 1",
+            [key]
+          );
+          if (!res.rows || res.rows.length === 0) return null;
+          const row = res.rows[0];
+          return {
+            key: row.key,
+            payload: row.payload,
+            updatedAt: Number(row.updated_at || 0)
+          };
+        } catch (err) {
+          this.lastError = err?.message || "Snapshot load failed";
+          return null;
+        }
+      }
+      /**
+       * Recover any transactional rows committed to Postgres after the latest snapshot checkpoint.
+       */
+      async fetchChangesSince(sinceMs) {
+        if (!this.pool || !this.ready) {
+          return { orders: [], trades: [], accounts: [], futuresPositions: [] };
+        }
+        try {
+          const [ordRes, trdRes, accRes, fpRes] = await Promise.all([
+            this.pool.query("SELECT * FROM orders WHERE updated_at > $1 ORDER BY updated_at ASC", [sinceMs]),
+            this.pool.query("SELECT * FROM trades WHERE created_at > $1 ORDER BY created_at ASC", [sinceMs]),
+            this.pool.query("SELECT * FROM ledger_accounts WHERE updated_at > $1 ORDER BY updated_at ASC", [sinceMs]),
+            this.pool.query("SELECT * FROM futures_positions WHERE updated_at > $1 ORDER BY updated_at ASC", [sinceMs])
+          ]);
+          const orders = (ordRes.rows || []).map((r) => ({
+            id: r.id,
+            userId: r.user_id,
+            pairId: r.pair_id,
+            side: r.side,
+            orderType: r.order_type,
+            timeInForce: r.time_in_force,
+            price: r.price,
+            quantity: r.quantity,
+            filledQuantity: r.filled_quantity,
+            status: r.status,
+            lockedAmount: r.locked_amount,
+            lockedCurrency: r.locked_currency,
+            clientOrderId: r.client_order_id || void 0,
+            createdAt: Number(r.created_at),
+            updatedAt: Number(r.updated_at)
+          }));
+          const trades = (trdRes.rows || []).map((r) => ({
+            id: r.id,
+            pairId: r.pair_id,
+            makerOrderId: r.maker_order_id,
+            takerOrderId: r.taker_order_id,
+            makerUserId: r.maker_user_id,
+            takerUserId: r.taker_user_id,
+            price: r.price,
+            quantity: r.quantity,
+            quoteVolume: r.quote_volume,
+            makerFee: r.maker_fee,
+            takerFee: r.taker_fee,
+            takerSide: r.taker_side,
+            createdAt: Number(r.created_at)
+          }));
+          const accounts = (accRes.rows || []).map((r) => ({
+            id: r.id,
+            userId: r.user_id,
+            currency: r.currency,
+            balanceAvailable: r.balance_available,
+            balanceLocked: r.balance_locked,
+            version: Number(r.version),
+            updatedAt: Number(r.updated_at)
+          }));
+          const futuresPositions = (fpRes.rows || []).map((r) => ({
+            id: r.id,
+            userId: r.user_id,
+            pairId: r.pair_id,
+            side: r.side,
+            marginMode: r.margin_mode,
+            leverage: Number(r.leverage),
+            sizeUnits: r.size_units,
+            entryPriceUnits: r.entry_price_units,
+            liqPriceUnits: r.liq_price_units,
+            marginLockedUnits: r.margin_locked_units,
+            realizedPnlUnits: r.realized_pnl_units,
+            status: r.status,
+            openedAt: Number(r.opened_at),
+            updatedAt: Number(r.updated_at)
+          }));
+          return { orders, trades, accounts, futuresPositions };
+        } catch {
+          return { orders: [], trades: [], accounts: [], futuresPositions: [] };
+        }
+      }
+      async seedInitialRows(params) {
+        if (!this.pool || !this.ready) return;
+        for (const a of params.accounts) this.pendingAccounts.set(a.id, { ...a });
+        for (const o of params.orders) this.pendingOrders.set(o.id, { ...o });
+        for (const t of params.trades) this.pendingTrades.set(t.id, { ...t });
+        for (const e of params.ledgerEntries || []) this.pendingLedgerEntries.set(e.id, { ...e });
+        for (const j of params.journals || []) this.pendingJournals.set(j.id, { ...j });
+        for (const l of params.auditLogs || []) this.pendingAuditLogs.set(l.id, { ...l });
+        await this.flushBatchQueue();
+        if (params.fiatTransactions && params.fiatTransactions.length > 0) {
+          const f = params.fiatTransactions;
+          await this.pool.query(
+            `INSERT INTO fiat_transactions (id, user_id, tx_type, currency, amount, status, reference, created_at, updated_at)
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::bigint[], $9::bigint[])
+         ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+            [
+              f.map((x) => x.id),
+              f.map((x) => x.userId),
+              f.map((x) => x.type),
+              f.map(() => "IDR"),
+              f.map((x) => String(x.amount)),
+              f.map((x) => x.status),
+              f.map((x) => x.method || x.accountNumber || null),
+              f.map((x) => Number(x.createdAt || Date.now())),
+              f.map((x) => Number(x.createdAt || Date.now()))
+            ]
+          ).catch(() => {
+          });
+        }
+        if (params.cryptoTransactions && params.cryptoTransactions.length > 0) {
+          const c = params.cryptoTransactions;
+          await this.pool.query(
+            `INSERT INTO crypto_transactions (id, user_id, tx_type, currency, amount, address, tx_hash, status, created_at, updated_at)
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[])
+         ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, tx_hash = EXCLUDED.tx_hash, updated_at = EXCLUDED.updated_at`,
+            [
+              c.map((x) => x.id),
+              c.map((x) => x.userId),
+              c.map((x) => x.type),
+              c.map((x) => x.currency),
+              c.map((x) => String(x.amount)),
+              c.map((x) => x.address || null),
+              c.map((x) => x.txHash || null),
+              c.map((x) => x.status),
+              c.map((x) => Number(x.createdAt || Date.now())),
+              c.map((x) => Number(x.createdAt || Date.now()))
+            ]
+          ).catch(() => {
+          });
+        }
+        if (params.futuresPositions && params.futuresPositions.length > 0) {
+          const fp = params.futuresPositions;
+          await this.pool.query(
+            `INSERT INTO futures_positions (id, user_id, pair_id, side, margin_mode, leverage, size_units, entry_price_units, liq_price_units, margin_locked_units, realized_pnl_units, status, opened_at, updated_at)
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::int[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::bigint[], $14::bigint[])
+         ON CONFLICT (id) DO UPDATE SET
+           leverage = EXCLUDED.leverage,
+           size_units = EXCLUDED.size_units,
+           entry_price_units = EXCLUDED.entry_price_units,
+           liq_price_units = EXCLUDED.liq_price_units,
+           margin_locked_units = EXCLUDED.margin_locked_units,
+           realized_pnl_units = EXCLUDED.realized_pnl_units,
+           status = EXCLUDED.status,
+           updated_at = EXCLUDED.updated_at
+         WHERE futures_positions.updated_at <= EXCLUDED.updated_at`,
+            [
+              fp.map((x) => x.id),
+              fp.map((x) => x.userId),
+              fp.map((x) => x.pairId),
+              fp.map((x) => x.side),
+              fp.map((x) => x.marginMode),
+              fp.map((x) => Number(x.leverage)),
+              fp.map((x) => String(x.sizeUnits)),
+              fp.map((x) => String(x.entryPriceUnits)),
+              fp.map((x) => String(x.liqPriceUnits)),
+              fp.map((x) => String(x.marginLockedUnits)),
+              fp.map((x) => String(x.realizedPnlUnits || "0")),
+              fp.map((x) => x.status),
+              fp.map((x) => Number(x.openedAt || Date.now())),
+              fp.map((x) => Number(x.updatedAt || Date.now()))
+            ]
+          ).catch(() => {
+          });
+        }
+      }
+      async shutdown() {
+        this.isShuttingDown = true;
+        if (this.flushTimer) {
+          clearInterval(this.flushTimer);
+          this.flushTimer = null;
+        }
+        await this.flushBatchQueue();
+        await Promise.allSettled(Array.from(this.snapshotLocks.values()));
+        if (this.pool) {
+          try {
+            await this.pool.end();
+          } catch {
+          }
+          this.pool = null;
+          this.ready = false;
+        }
+      }
+    };
+    postgresStore = new PostgresStoreManager();
+  }
+});
+
 // server/db/database.ts
 import crypto from "crypto";
 import fs from "fs";
@@ -169,14 +1027,56 @@ function getExchangeDataDirectory() {
     return tmpDir;
   }
 }
-var SYSTEM_TREASURY_ID, SYSTEM_FEE_ID, SYSTEM_HOT_WALLET_ID, SYSTEM_EARN_CUSTODY_ID, DEFAULT_RISK_CONTROLS, DATA_DIR, STATE_FILE, DatabaseStore, db;
+function safeBigInt(val) {
+  if (typeof val === "bigint") return val;
+  if (typeof val === "number") return Number.isFinite(val) ? BigInt(Math.trunc(val)) : 0n;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return 0n;
+    try {
+      return BigInt(trimmed);
+    } catch {
+      return 0n;
+    }
+  }
+  return 0n;
+}
+var TrackedMap, SYSTEM_TREASURY_ID, SYSTEM_FEE_ID, SYSTEM_HOT_WALLET_ID, SYSTEM_EARN_CUSTODY_ID, SYSTEM_COPY_CUSTODY_ID, DEFAULT_RISK_CONTROLS, DATA_DIR, STATE_FILE, DatabaseStore, db;
 var init_database = __esm({
   "server/db/database.ts"() {
     init_PrecisionMath();
+    init_postgresStore();
+    TrackedMap = class extends Map {
+      constructor(hooks) {
+        super();
+        this.onWrite = hooks?.onWrite;
+        this.onRemove = hooks?.onRemove;
+        this.onClearHook = hooks?.onClear;
+      }
+      set(key, value) {
+        const prev = this.get(key);
+        super.set(key, value);
+        this.onWrite?.(key, value, prev);
+        return this;
+      }
+      delete(key) {
+        const prev = this.get(key);
+        const deleted = super.delete(key);
+        if (deleted && prev !== void 0) {
+          this.onRemove?.(key, prev);
+        }
+        return deleted;
+      }
+      clear() {
+        super.clear();
+        this.onClearHook?.();
+      }
+    };
     SYSTEM_TREASURY_ID = "sys-treasury-0000-0000-000000000000";
     SYSTEM_FEE_ID = "sys-fees-0000-0000-000000000000";
     SYSTEM_HOT_WALLET_ID = "sys-hotwallet-0000-0000-000000000000";
     SYSTEM_EARN_CUSTODY_ID = "sys-earn-custody-0000-0000-000000000000";
+    SYSTEM_COPY_CUSTODY_ID = "sys-copy-custody-0000-0000-000000000000";
     DEFAULT_RISK_CONTROLS = {
       maxActiveBots: 50,
       maxOpenOrdersPerBot: 100,
@@ -204,9 +1104,6 @@ var init_database = __esm({
       constructor() {
         this.users = /* @__PURE__ */ new Map();
         this.kyc = /* @__PURE__ */ new Map();
-        // key: userId
-        this.ledgerAccounts = /* @__PURE__ */ new Map();
-        // key: accountId
         this.accountIndex = /* @__PURE__ */ new Map();
         // key: `${userId}:${currency}` -> accountId
         this.journalTransactions = /* @__PURE__ */ new Map();
@@ -214,7 +1111,8 @@ var init_database = __esm({
         // key: idempotencyKey -> journalId
         this.ledgerEntries = [];
         this.tradingPairs = /* @__PURE__ */ new Map();
-        this.orders = /* @__PURE__ */ new Map();
+        this.ordersByUser = /* @__PURE__ */ new Map();
+        this.openOrderIds = /* @__PURE__ */ new Set();
         this.trades = [];
         this.fiatTransactions = /* @__PURE__ */ new Map();
         this.cryptoTransactions = /* @__PURE__ */ new Map();
@@ -235,7 +1133,6 @@ var init_database = __esm({
         this.priceThresholdTriggers = /* @__PURE__ */ new Map();
         this.priceThresholdEvents = [];
         this.futuresOrders = /* @__PURE__ */ new Map();
-        this.futuresPositions = /* @__PURE__ */ new Map();
         this.mediaAssets = /* @__PURE__ */ new Map();
         this.announcements = /* @__PURE__ */ new Map();
         this.announcementVersions = [];
@@ -266,16 +1163,73 @@ var init_database = __esm({
         this.earnPositions = /* @__PURE__ */ new Map();
         // key: positionId
         this.earnPayouts = [];
+        this.copyMasters = /* @__PURE__ */ new Map();
+        // key: masterId
+        this.copyRelationships = /* @__PURE__ */ new Map();
+        // key: relationshipId
+        this.copyMirroredOrders = [];
+        this.dailyPnlSnapshots = /* @__PURE__ */ new Map();
+        // key: `${userId}:${date}`
+        this.deletedAssetSymbols = /* @__PURE__ */ new Set();
+        this.modularBots = /* @__PURE__ */ new Map();
+        this.modularBacktests = [];
         this.saveTimer = null;
         this.isSaving = false;
+        this.isDirty = false;
+        this.isHydrating = false;
+        this.lastSavedAt = 0;
+        this.lastFlushedAt = 0;
+        // O(1) Rolling 24h Trade Window Cache per Pair
+        this.trades24hWindow = /* @__PURE__ */ new Map();
+        this.priorCloseByPair = /* @__PURE__ */ new Map();
+        this.stats24hAggByPair = /* @__PURE__ */ new Map();
         this.lastLoadedMtime = 0;
+        this.ledgerAccounts = new TrackedMap({
+          onWrite: (_id, acc) => {
+            if (!this.isHydrating) {
+              postgresStore.enqueueAccount(acc);
+            }
+          }
+        });
+        this.orders = new TrackedMap({
+          onWrite: (id, order) => {
+            let userSet = this.ordersByUser.get(order.userId);
+            if (!userSet) {
+              userSet = /* @__PURE__ */ new Set();
+              this.ordersByUser.set(order.userId, userSet);
+            }
+            userSet.add(id);
+            if (order.status === "NEW" || order.status === "PARTIALLY_FILLED") {
+              this.openOrderIds.add(id);
+            } else {
+              this.openOrderIds.delete(id);
+            }
+            if (!this.isHydrating) {
+              postgresStore.enqueueOrder(order);
+            }
+          },
+          onRemove: (id, prev) => {
+            this.ordersByUser.get(prev.userId)?.delete(id);
+            this.openOrderIds.delete(id);
+          },
+          onClear: () => {
+            this.ordersByUser.clear();
+            this.openOrderIds.clear();
+          }
+        });
+        this.futuresPositions = new TrackedMap({
+          onWrite: (_id, pos) => {
+            if (!this.isHydrating) {
+              postgresStore.enqueueFuturesPosition(pos);
+            }
+          }
+        });
         const loaded = this.loadFromDisk();
         if (!loaded) {
           console.log("[DIMONEX Database] Menginisialisasi data awal (seed bootstrap)...");
           this.seedInitialData();
           this.ensureInitialListingData();
           this.ensureExternalWsWhitelist();
-          this.ensureHistoricalTrades();
           this.recalculatePair24hStats();
           this.saveToDisk();
         } else {
@@ -284,15 +1238,17 @@ var init_database = __esm({
           this.ensureInitialListingData();
           this.ensureExternalWsWhitelist();
           this.cleanExpiredSessions();
-          this.ensureHistoricalTrades();
           this.recalculatePair24hStats();
           this.scheduleSave();
         }
-        const onExit = () => {
+        const onExit = (signal) => {
           this.flushSync();
+          if (process.listenerCount(signal) <= 1) {
+            process.exit(0);
+          }
         };
-        process.on("SIGINT", onExit);
-        process.on("SIGTERM", onExit);
+        process.on("SIGINT", () => onExit("SIGINT"));
+        process.on("SIGTERM", () => onExit("SIGTERM"));
       }
       // Hash password using PBKDF2
       hashPassword(password, salt) {
@@ -399,7 +1355,9 @@ var init_database = __esm({
         const systemUsers = [
           { id: SYSTEM_TREASURY_ID, name: "System Treasury" },
           { id: SYSTEM_FEE_ID, name: "System Fee Collector" },
-          { id: SYSTEM_HOT_WALLET_ID, name: "System Hot Wallet" }
+          { id: SYSTEM_HOT_WALLET_ID, name: "System Hot Wallet" },
+          { id: SYSTEM_EARN_CUSTODY_ID, name: "System Earn Custody" },
+          { id: SYSTEM_COPY_CUSTODY_ID, name: "System Copy Custody" }
         ];
         for (const sysUser of systemUsers) {
           for (const curr of systemCurrencies) {
@@ -670,11 +1628,11 @@ var init_database = __esm({
           });
         });
         const trader1IdrAcc = this.createOrGetAccount(trader1Id, "IDR");
-        const t1Avail = BigInt(trader1IdrAcc.balanceAvailable);
+        const t1Avail = safeBigInt(trader1IdrAcc.balanceAvailable);
         trader1IdrAcc.balanceAvailable = (t1Avail - totalBidsLockedIdr).toString();
         trader1IdrAcc.balanceLocked = totalBidsLockedIdr.toString();
         const trader2BtcAcc = this.createOrGetAccount(trader2Id, "BTC");
-        const t2Avail = BigInt(trader2BtcAcc.balanceAvailable);
+        const t2Avail = safeBigInt(trader2BtcAcc.balanceAvailable);
         trader2BtcAcc.balanceAvailable = (t2Avail - totalAsksLockedBtc).toString();
         trader2BtcAcc.balanceLocked = totalAsksLockedBtc.toString();
         const usdtMidQuoteUnits = 1645000n;
@@ -747,11 +1705,11 @@ var init_database = __esm({
             updatedAt: Date.now() - (10 - idx) * 6e4
           });
         });
-        const t1IdrAvail = BigInt(trader1IdrAcc.balanceAvailable);
+        const t1IdrAvail = safeBigInt(trader1IdrAcc.balanceAvailable);
         trader1IdrAcc.balanceAvailable = (t1IdrAvail - totalUsdtBidsLockedIdr).toString();
-        trader1IdrAcc.balanceLocked = (BigInt(trader1IdrAcc.balanceLocked) + totalUsdtBidsLockedIdr).toString();
+        trader1IdrAcc.balanceLocked = (safeBigInt(trader1IdrAcc.balanceLocked) + totalUsdtBidsLockedIdr).toString();
         const trader2UsdtAcc = this.createOrGetAccount(trader2Id, "USDT");
-        const t2UsdtAvail = BigInt(trader2UsdtAcc.balanceAvailable);
+        const t2UsdtAvail = safeBigInt(trader2UsdtAcc.balanceAvailable);
         trader2UsdtAcc.balanceAvailable = (t2UsdtAvail - totalUsdtAsksLockedUsdt).toString();
         trader2UsdtAcc.balanceLocked = totalUsdtAsksLockedUsdt.toString();
         const trade1 = {
@@ -802,13 +1760,25 @@ var init_database = __esm({
         return this.ledgerAccounts.get(accountId);
       }
       getAllCurrencies() {
-        const set = /* @__PURE__ */ new Set(["IDR", "BTC", "ETH", "USDT", "SOL", "TON", "DOGE"]);
+        const set = /* @__PURE__ */ new Set(["IDR", "BTC", "ETH", "USDT", "SOL"]);
+        if (this.assets.size === 0) {
+          if (!this.deletedAssetSymbols.has("TON")) set.add("TON");
+          if (!this.deletedAssetSymbols.has("DOGE")) set.add("DOGE");
+        }
         for (const pair of this.tradingPairs.values()) {
           if (pair.baseCurrency) set.add(pair.baseCurrency.toUpperCase());
           if (pair.quoteCurrency) set.add(pair.quoteCurrency.toUpperCase());
         }
         for (const asset of this.assets.values()) {
           if (asset.symbol) set.add(asset.symbol.toUpperCase());
+        }
+        for (const sym of this.deletedAssetSymbols) {
+          const hasPair = Array.from(this.tradingPairs.values()).some(
+            (p) => p.baseCurrency.toUpperCase() === sym || p.quoteCurrency.toUpperCase() === sym
+          );
+          if (!hasPair && sym !== "IDR") {
+            set.delete(sym);
+          }
         }
         return Array.from(set);
       }
@@ -828,38 +1798,176 @@ var init_database = __esm({
         }
         return result;
       }
+      getUserOrders(userId) {
+        const ids = this.ordersByUser.get(userId);
+        if (!ids || ids.size === 0) return [];
+        const list = [];
+        for (const id of ids) {
+          const o = this.orders.get(id);
+          if (o) list.push(o);
+        }
+        return list;
+      }
+      getUserOpenOrders(userId, includeMMBotOrders = false) {
+        const list = [];
+        if (!includeMMBotOrders) {
+          const ids = this.ordersByUser.get(userId);
+          if (!ids || ids.size === 0) return [];
+          for (const id of ids) {
+            if (!this.openOrderIds.has(id)) continue;
+            const o = this.orders.get(id);
+            if (o && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")) {
+              list.push(o);
+            }
+          }
+          return list;
+        }
+        for (const id of this.openOrderIds) {
+          const o = this.orders.get(id);
+          if (!o || o.status !== "NEW" && o.status !== "PARTIALLY_FILLED") continue;
+          const isOwner = o.userId === userId;
+          const isMMBotOrder = Boolean(
+            o.clientOrderId && (o.clientOrderId.startsWith("bot-") || o.clientOrderId.includes("-ord-") || o.clientOrderId.includes("-vol-"))
+          );
+          if (isOwner || isMMBotOrder) {
+            list.push(o);
+          }
+        }
+        return list;
+      }
       scheduleSave() {
+        this.isDirty = true;
         if (process.env.VERCEL === "1") {
           this.saveToDisk();
           return;
         }
-        if (this.saveTimer) {
-          clearTimeout(this.saveTimer);
-        }
+        if (this.saveTimer) return;
         this.saveTimer = setTimeout(() => {
-          this.saveToDisk();
           this.saveTimer = null;
-        }, 5e3);
+          void this.saveToDiskAsync();
+        }, postgresStore.isReady() ? 15e3 : 25e3);
+        if (typeof this.saveTimer.unref === "function") {
+          this.saveTimer.unref();
+        }
       }
       flushSync() {
         if (this.saveTimer) {
           clearTimeout(this.saveTimer);
           this.saveTimer = null;
         }
-        this.saveToDisk();
+        const now = Date.now();
+        if (now - this.lastFlushedAt < 1500) {
+          return;
+        }
+        this.lastFlushedAt = now;
+        this.writeDiskSnapshotSync();
+      }
+      /**
+       * Incremental O(1) amortized rolling 24h market stats update invoked on each executed trade.
+       * Keeps lastPrice, high24h, low24h, volume24h, quoteVolume24h, and priceChange24h exact
+       * without scanning db.trades in the matching critical path.
+       */
+      recordTradeFor24hStats(trade) {
+        const pair = this.tradingPairs.get(trade.pairId);
+        if (!pair) return void 0;
+        if (!this.trades24hWindow.has(trade.pairId)) {
+          return this.recalculatePair24hStats(trade.pairId);
+        }
+        const window24hStart = trade.createdAt - 24 * 60 * 60 * 1e3;
+        const windowArr = this.trades24hWindow.get(trade.pairId);
+        let agg = this.stats24hAggByPair.get(trade.pairId);
+        if (!agg) {
+          agg = { high24h: 0n, low24h: 0n, volBase: 0n, volQuote: 0n };
+          this.stats24hAggByPair.set(trade.pairId, agg);
+        }
+        const lastIdx = windowArr.length - 1;
+        if (lastIdx < 0 || windowArr[lastIdx].id !== trade.id) {
+          windowArr.push(trade);
+        }
+        const tradePrice = safeBigInt(trade.price);
+        const tradeQty = safeBigInt(trade.quantity);
+        const tradeQuote = safeBigInt(trade.quoteVolume || "0");
+        let needExtremumRecompute = false;
+        while (windowArr.length > 0 && windowArr[0].createdAt < window24hStart) {
+          const expired = windowArr.shift();
+          const expPrice = safeBigInt(expired.price);
+          if (expPrice > 0n) {
+            this.priorCloseByPair.set(trade.pairId, expPrice);
+          }
+          agg.volBase -= safeBigInt(expired.quantity);
+          if (agg.volBase < 0n) agg.volBase = 0n;
+          agg.volQuote -= safeBigInt(expired.quoteVolume || "0");
+          if (agg.volQuote < 0n) agg.volQuote = 0n;
+          if (expPrice === agg.high24h || expPrice === agg.low24h) {
+            needExtremumRecompute = true;
+          }
+        }
+        if (needExtremumRecompute) {
+          let hi = 0n;
+          let lo = 0n;
+          for (let i = 0; i < windowArr.length; i++) {
+            const p = safeBigInt(windowArr[i].price);
+            if (p <= 0n) continue;
+            if (hi === 0n || p > hi) hi = p;
+            if (lo === 0n || p < lo) lo = p;
+          }
+          agg.high24h = hi;
+          agg.low24h = lo;
+        } else if (tradePrice > 0n) {
+          if (agg.high24h === 0n || tradePrice > agg.high24h) agg.high24h = tradePrice;
+          if (agg.low24h === 0n || tradePrice < agg.low24h) agg.low24h = tradePrice;
+        }
+        agg.volBase += tradeQty;
+        agg.volQuote += tradeQuote;
+        if (tradePrice > 0n) {
+          pair.lastPrice = trade.price;
+        }
+        pair.high24h = (agg.high24h > 0n ? agg.high24h : tradePrice).toString();
+        pair.low24h = (agg.low24h > 0n ? agg.low24h : tradePrice).toString();
+        pair.volume24h = agg.volBase.toString();
+        pair.quoteVolume24h = agg.volQuote.toString();
+        const priorPrice = this.priorCloseByPair.get(trade.pairId) || 0n;
+        const openPrice = priorPrice > 0n ? priorPrice : windowArr.length > 0 ? safeBigInt(windowArr[0].price) : tradePrice;
+        if (openPrice > 0n && tradePrice > 0n) {
+          const diff = tradePrice - openPrice;
+          const basisPoints = diff * 10000n / openPrice;
+          const pctNum = Number(basisPoints) / 100;
+          pair.priceChange24h = `${pctNum >= 0 ? "+" : ""}${pctNum.toFixed(2)}`;
+          pair.priceChangePercent24h = pctNum.toFixed(2);
+        } else {
+          pair.priceChange24h = "+0.00";
+          pair.priceChangePercent24h = "0.00";
+        }
+        this.tradingPairs.set(pair.id, pair);
+        return pair;
       }
       /**
        * Authoritative calculation of rolling 24h market statistics derived strictly from executed trades in db.trades.
-       * Calculates true lastPrice, high24h, low24h, volume24h, quoteVolume24h, and priceChange24h.
+       * Calculates true lastPrice, high24h, low24h, volume24h, quoteVolume24h, and priceChange24h, and populates O(1) caches.
        */
       recalculatePair24hStats(pairId) {
         const pairsToUpdate = pairId ? [this.tradingPairs.get(pairId)].filter(Boolean) : Array.from(this.tradingPairs.values());
         const now = Date.now();
         const window24hStart = now - 24 * 60 * 60 * 1e3;
         const updatedPairs = [];
+        const tradesByPair = /* @__PURE__ */ new Map();
+        if (!pairId) {
+          for (let i = 0; i < this.trades.length; i++) {
+            const t = this.trades[i];
+            if (!t) continue;
+            let arr = tradesByPair.get(t.pairId);
+            if (!arr) {
+              arr = [];
+              tradesByPair.set(t.pairId, arr);
+            }
+            arr.push(t);
+          }
+        }
         for (const pair of pairsToUpdate) {
-          const pairTrades = this.trades.filter((t) => t.pairId === pair.id);
+          const pairTrades = pairId ? this.trades.filter((t) => t && t.pairId === pair.id) : tradesByPair.get(pair.id) || [];
           if (pairTrades.length === 0) {
+            this.trades24hWindow.set(pair.id, []);
+            this.stats24hAggByPair.set(pair.id, { high24h: 0n, low24h: 0n, volBase: 0n, volQuote: 0n });
             const lastP = pair.lastPrice && pair.lastPrice !== "0" ? pair.lastPrice : "0";
             pair.lastPrice = lastP;
             pair.high24h = pair.high24h && pair.high24h !== "0" ? pair.high24h : lastP;
@@ -872,35 +1980,58 @@ var init_database = __esm({
             updatedPairs.push(pair);
             continue;
           }
-          const trades24h = pairTrades.filter((t) => t.createdAt >= window24hStart);
+          const trades24h = pairTrades.filter((t) => t && t.createdAt >= window24hStart);
+          this.trades24hWindow.set(pair.id, trades24h);
           const latestTrade = pairTrades[pairTrades.length - 1];
-          pair.lastPrice = latestTrade.price;
-          const lastPriceBig = BigInt(latestTrade.price);
+          if (latestTrade && latestTrade.price) {
+            pair.lastPrice = latestTrade.price;
+          }
+          const lastPriceBig = safeBigInt(latestTrade?.price);
           if (trades24h.length === 0) {
-            pair.high24h = latestTrade.price;
-            pair.low24h = latestTrade.price;
+            if (latestTrade?.price) {
+              this.priorCloseByPair.set(pair.id, safeBigInt(latestTrade.price));
+              pair.high24h = latestTrade.price;
+              pair.low24h = latestTrade.price;
+            }
+            this.stats24hAggByPair.set(pair.id, { high24h: 0n, low24h: 0n, volBase: 0n, volQuote: 0n });
             pair.volume24h = "0";
             pair.quoteVolume24h = "0";
             pair.priceChange24h = "+0.00";
             pair.priceChangePercent24h = "0.00";
           } else {
-            let highBig = BigInt(trades24h[0].price);
-            let lowBig = BigInt(trades24h[0].price);
+            let highBig = safeBigInt(trades24h[0]?.price);
+            let lowBig = safeBigInt(trades24h[0]?.price);
             let volBaseBig = 0n;
             let volQuoteBig = 0n;
             for (const t of trades24h) {
-              const p = BigInt(t.price);
+              if (!t) continue;
+              const p = safeBigInt(t.price);
               if (p > highBig) highBig = p;
               if (p < lowBig) lowBig = p;
-              volBaseBig += BigInt(t.quantity);
-              volQuoteBig += BigInt(t.quoteVolume || "0");
+              volBaseBig += safeBigInt(t.quantity);
+              volQuoteBig += safeBigInt(t.quoteVolume || "0");
             }
+            this.stats24hAggByPair.set(pair.id, {
+              high24h: highBig,
+              low24h: lowBig,
+              volBase: volBaseBig,
+              volQuote: volQuoteBig
+            });
             pair.high24h = highBig.toString();
             pair.low24h = lowBig.toString();
             pair.volume24h = volBaseBig.toString();
             pair.quoteVolume24h = volQuoteBig.toString();
-            const priorTrades = pairTrades.filter((t) => t.createdAt < window24hStart);
-            const openPriceBig = priorTrades.length > 0 ? BigInt(priorTrades[priorTrades.length - 1].price) : BigInt(trades24h[0].price);
+            let priorPriceBig = 0n;
+            for (let i = pairTrades.length - 1; i >= 0; i--) {
+              if (pairTrades[i] && pairTrades[i].createdAt < window24hStart) {
+                priorPriceBig = safeBigInt(pairTrades[i].price);
+                break;
+              }
+            }
+            if (priorPriceBig > 0n) {
+              this.priorCloseByPair.set(pair.id, priorPriceBig);
+            }
+            const openPriceBig = priorPriceBig > 0n ? priorPriceBig : safeBigInt(trades24h[0]?.price);
             if (openPriceBig > 0n) {
               const diff = lastPriceBig - openPriceBig;
               const basisPoints = diff * 10000n / openPriceBig;
@@ -944,6 +2075,9 @@ var init_database = __esm({
           // 1 DOGE min, 10,000,000 DOGE max
         ];
         for (const dp of defaultPairs) {
+          if (this.deletedAssetSymbols.has(dp.base) || this.deletedAssetSymbols.has(dp.quote)) {
+            continue;
+          }
           const existing = this.tradingPairs.get(dp.id);
           if (!existing) {
             this.tradingPairs.set(dp.id, {
@@ -980,9 +2114,9 @@ var init_database = __esm({
             pair.quoteDecimals = 6;
           }
           const dec = pair.baseDecimals || 8;
-          const oneToken = 10n ** BigInt(dec);
+          const oneToken = 10n ** safeBigInt(dec);
           if (pair.baseCurrency !== "BTC" && pair.baseCurrency !== "ETH") {
-            const currentCapTokens = BigInt(pair.maxOrderSize) / (oneToken > 0n ? oneToken : 1n);
+            const currentCapTokens = safeBigInt(pair.maxOrderSize) / (oneToken > 0n ? oneToken : 1n);
             if (currentCapTokens < 1000n) {
               pair.maxOrderSize = (10000000n * oneToken).toString();
             }
@@ -990,6 +2124,18 @@ var init_database = __esm({
         }
       }
       ensureRequiredAccounts() {
+        for (const curr of this.getAllCurrencies()) {
+          this.createOrGetAccount(SYSTEM_TREASURY_ID, curr);
+          this.createOrGetAccount(SYSTEM_FEE_ID, curr);
+          this.createOrGetAccount(SYSTEM_HOT_WALLET_ID, curr);
+          this.createOrGetAccount(SYSTEM_EARN_CUSTODY_ID, curr);
+          this.createOrGetAccount(SYSTEM_COPY_CUSTODY_ID, curr);
+        }
+        const isProdWithUsers = process.env.NODE_ENV === "production" && this.users.size > 0;
+        const allowSeed = process.env.DISABLE_DEV_SEED !== "true" && (process.env.ENABLE_DEV_SEED === "true" || !isProdWithUsers);
+        if (!allowSeed) {
+          return;
+        }
         const requiredTestAccounts = [
           {
             id: "usr-admin-0000-0000-000000000001",
@@ -1072,16 +2218,17 @@ var init_database = __esm({
             balances: { IDR: "10000000000", BTC: "100000000", ETH: "200000000", USDT: "5000000000" }
           }
         ];
+        const forceDevReset = process.env.ENABLE_DEV_SEED === "true";
         for (const acc of requiredTestAccounts) {
           let user = Array.from(this.users.values()).find((u) => u.email.toLowerCase() === acc.email.toLowerCase());
-          const salt = user?.passwordSalt || this.generateSalt();
-          const hash = this.hashPassword(acc.password, salt);
+          const isNewUser = !user;
           if (!user) {
+            const salt = this.generateSalt();
             user = {
               id: acc.id,
               email: acc.email,
               passwordSalt: salt,
-              passwordHash: hash,
+              passwordHash: this.hashPassword(acc.password, salt),
               role: acc.role,
               status: "active",
               isTotpEnabled: false,
@@ -1090,11 +2237,12 @@ var init_database = __esm({
               updatedAt: Date.now()
             };
             this.users.set(user.id, user);
-          } else {
+          } else if (forceDevReset && process.env.NODE_ENV !== "production") {
+            const salt = user.passwordSalt || this.generateSalt();
             user.role = acc.role;
             user.status = "active";
             user.passwordSalt = salt;
-            user.passwordHash = hash;
+            user.passwordHash = this.hashPassword(acc.password, salt);
             user.failedLoginAttempts = 0;
             user.lockedUntil = void 0;
             user.updatedAt = Date.now();
@@ -1112,10 +2260,14 @@ var init_database = __esm({
               reviewedAt: Date.now()
             });
           }
-          for (const [curr, minBal] of Object.entries(acc.balances)) {
-            const ledgerAcc = this.createOrGetAccount(user.id, curr);
-            if (BigInt(ledgerAcc.balanceAvailable) < BigInt(minBal)) {
-              ledgerAcc.balanceAvailable = minBal;
+          if (isNewUser || forceDevReset && process.env.NODE_ENV !== "production") {
+            for (const [curr, minBal] of Object.entries(acc.balances)) {
+              if (this.deletedAssetSymbols.has(curr)) continue;
+              const ledgerAcc = this.createOrGetAccount(user.id, curr);
+              if (safeBigInt(ledgerAcc.balanceAvailable) < safeBigInt(minBal)) {
+                ledgerAcc.balanceAvailable = minBal;
+                this.ledgerAccounts.set(ledgerAcc.id, ledgerAcc);
+              }
             }
           }
         }
@@ -1181,141 +2333,213 @@ var init_database = __esm({
         this.trades.push(...newTrades);
         this.scheduleSave();
       }
-      saveToDisk() {
+      fastJsonStringify(obj) {
+        try {
+          return JSON.stringify(obj);
+        } catch {
+          return JSON.stringify(
+            obj,
+            (_key, value) => typeof value === "bigint" ? value.toString() : value
+          );
+        }
+      }
+      prepareSnapshotPayload() {
+        const dir = getExchangeDataDirectory();
+        if (!fs.existsSync(dir)) {
+          fs.mkdirSync(dir, { recursive: true });
+        }
+        if (this.orders.size > 1500) {
+          const closedOrders = [];
+          for (const [id, order] of this.orders.entries()) {
+            if (order.status !== "NEW" && order.status !== "PARTIALLY_FILLED") {
+              closedOrders.push([id, order]);
+            }
+          }
+          if (closedOrders.length > 1e3) {
+            closedOrders.sort((a, b) => a[1].createdAt - b[1].createdAt);
+            const pruneCount = closedOrders.length - 1e3;
+            for (let i = 0; i < pruneCount; i++) {
+              this.orders.delete(closedOrders[i][0]);
+            }
+          }
+        }
+        if (this.trades.length > 2500) {
+          this.trades = this.trades.slice(-2e3);
+        }
+        if (this.auditLogs.length > 1500) {
+          this.auditLogs = this.auditLogs.slice(-1e3);
+        }
+        if (this.journalTransactions.size > 2500) {
+          const jEntries = Array.from(this.journalTransactions.entries());
+          jEntries.sort((a, b) => a[1].createdAt - b[1].createdAt);
+          const pruneJ = jEntries.length - 2e3;
+          for (let i = 0; i < pruneJ; i++) {
+            this.journalTransactions.delete(jEntries[i][0]);
+          }
+        }
+        if (this.journalIdempotencyIndex.size > 1e4) {
+          let toDelete = this.journalIdempotencyIndex.size - 8e3;
+          for (const k of this.journalIdempotencyIndex.keys()) {
+            if (toDelete-- <= 0) break;
+            this.journalIdempotencyIndex.delete(k);
+          }
+        }
+        if (this.ledgerEntries.length > 2500) {
+          this.ledgerEntries = this.ledgerEntries.slice(-2e3);
+        }
+        const nowMs = Date.now();
+        for (const [tokenKey, sess] of this.sessions.entries()) {
+          if (sess.expiresAt <= nowMs) {
+            this.sessions.delete(tokenKey);
+          }
+        }
+        for (const bot of this.botInstances.values()) {
+          if (bot.deployedOrderIds && bot.deployedOrderIds.length > 100) {
+            bot.deployedOrderIds = bot.deployedOrderIds.slice(-80);
+          }
+          if (bot.logs && bot.logs.length > 100) {
+            bot.logs = bot.logs.slice(0, 80);
+          }
+        }
+        if (this.outboxEvents.size > 1500) {
+          let del = this.outboxEvents.size - 1e3;
+          for (const k of this.outboxEvents.keys()) {
+            if (del-- <= 0) break;
+            this.outboxEvents.delete(k);
+          }
+        }
+        if (this.idempotencyRecords.size > 1500) {
+          let del = this.idempotencyRecords.size - 1e3;
+          for (const k of this.idempotencyRecords.keys()) {
+            if (del-- <= 0) break;
+            this.idempotencyRecords.delete(k);
+          }
+        }
+        const state = {
+          version: 1,
+          savedAt: Date.now(),
+          users: Array.from(this.users.entries()),
+          kyc: Array.from(this.kyc.entries()),
+          ledgerAccounts: Array.from(this.ledgerAccounts.entries()),
+          accountIndex: Array.from(this.accountIndex.entries()),
+          journalTransactions: Array.from(this.journalTransactions.entries()),
+          journalIdempotencyIndex: Array.from(this.journalIdempotencyIndex.entries()),
+          ledgerEntries: this.ledgerEntries,
+          tradingPairs: Array.from(this.tradingPairs.entries()),
+          orders: Array.from(this.orders.entries()),
+          trades: this.trades,
+          fiatTransactions: Array.from(this.fiatTransactions.entries()),
+          cryptoTransactions: Array.from(this.cryptoTransactions.entries()),
+          apiKeys: Array.from(this.apiKeys.entries()),
+          auditLogs: this.auditLogs,
+          sessions: Array.from(this.sessions.entries()),
+          botInstances: Array.from(this.botInstances.entries()),
+          riskControls: this.riskControls,
+          assets: Array.from(this.assets.entries()),
+          listingRequests: Array.from(this.listingRequests.entries()),
+          listingApprovals: Array.from(this.listingApprovals.entries()),
+          markets: Array.from(this.markets.entries()),
+          listingAuditEvents: this.listingAuditEvents,
+          outboxEvents: Array.from(this.outboxEvents.entries()),
+          idempotencyRecords: Array.from(this.idempotencyRecords.entries()),
+          portfolioRebalanceConfigs: Array.from(this.portfolioRebalanceConfigs.entries()),
+          externalWsWhitelist: Array.from(this.externalWsWhitelist.entries()),
+          priceThresholdTriggers: Array.from(this.priceThresholdTriggers.entries()),
+          priceThresholdEvents: this.priceThresholdEvents.slice(-500),
+          futuresOrders: Array.from(this.futuresOrders.entries()),
+          futuresPositions: Array.from(this.futuresPositions.entries()),
+          mediaAssets: Array.from(this.mediaAssets.entries()),
+          announcements: Array.from(this.announcements.entries()),
+          announcementVersions: this.announcementVersions,
+          cmsAuditLogs: this.cmsAuditLogs,
+          notificationCampaigns: Array.from(this.notificationCampaigns.entries()),
+          notificationOutboxJobs: Array.from(this.notificationOutboxJobs.entries()),
+          notificationDeliveries: Array.from(this.notificationDeliveries.entries()),
+          userNotifications: Array.from(this.userNotifications.entries()),
+          userNotificationPreferences: Array.from(this.userNotificationPreferences.entries()),
+          rewardTasks: Array.from(this.rewardTasks.entries()),
+          rewardVouchers: Array.from(this.rewardVouchers.entries()),
+          voucherRedemptions: Array.from(this.voucherRedemptions.entries()),
+          rewardClaims: Array.from(this.rewardClaims.entries()),
+          referralRelations: Array.from(this.referralRelations.entries()),
+          referralPayouts: Array.from(this.referralPayouts.entries()),
+          volumeExecutionV2Bots: Array.from(this.volumeExecutionV2Bots.entries()),
+          chartDrawings: Array.from(this.chartDrawings.entries()),
+          earnVaults: Array.from(this.earnVaults.entries()),
+          earnPositions: Array.from(this.earnPositions.entries()),
+          earnPayouts: this.earnPayouts.slice(-2e3),
+          copyMasters: Array.from(this.copyMasters.entries()),
+          copyRelationships: Array.from(this.copyRelationships.entries()),
+          copyMirroredOrders: this.copyMirroredOrders.slice(-5e3),
+          dailyPnlSnapshots: Array.from(this.dailyPnlSnapshots.entries()),
+          deletedAssetSymbols: Array.from(this.deletedAssetSymbols),
+          modularBots: Array.from(this.modularBots.entries()),
+          modularBacktests: this.modularBacktests.slice(-100),
+          fxSettings: this.fxSettings
+        };
+        const jsonStr = this.fastJsonStringify(state);
+        const primaryFile = path.join(dir, "exchange_state.json");
+        const targetFiles = [primaryFile];
+        const bundledDir = path.resolve(process.cwd(), "server", "data");
+        if (path.resolve(dir) !== path.resolve(bundledDir) && fs.existsSync(bundledDir)) {
+          const mirrorFile = path.join(bundledDir, "exchange_state.json");
+          if (mirrorFile !== primaryFile) {
+            targetFiles.push(mirrorFile);
+          }
+        }
+        return { jsonStr, targetFiles };
+      }
+      async saveToDiskAsync() {
         if (this.isSaving) return false;
         this.isSaving = true;
+        this.isDirty = false;
         try {
-          const dir = getExchangeDataDirectory();
-          if (!fs.existsSync(dir)) {
-            fs.mkdirSync(dir, { recursive: true });
-          }
-          if (this.orders.size > 1500) {
-            const openOrders = [];
-            const closedOrders = [];
-            for (const [id, order] of this.orders.entries()) {
-              if (order.status === "NEW" || order.status === "PARTIALLY_FILLED") {
-                openOrders.push([id, order]);
-              } else {
-                closedOrders.push([id, order]);
-              }
-            }
-            if (closedOrders.length > 1e3) {
-              closedOrders.sort((a, b) => b[1].createdAt - a[1].createdAt);
-              const keepClosed = closedOrders.slice(0, 1e3);
-              this.orders = new Map([...openOrders, ...keepClosed]);
+          const { jsonStr, targetFiles } = this.prepareSnapshotPayload();
+          const savedAt = Date.now();
+          this.lastSavedAt = savedAt;
+          if (postgresStore.isReady()) {
+            await Promise.all([
+              postgresStore.flushBatchQueue(),
+              postgresStore.saveSnapshot("exchange_state", jsonStr, savedAt)
+            ]);
+            if (process.env.ENABLE_DISK_MIRROR !== "true") {
+              return true;
             }
           }
-          if (this.trades.length > 2500) {
-            this.trades = this.trades.slice(-2e3);
-          }
-          if (this.auditLogs.length > 1500) {
-            this.auditLogs = this.auditLogs.slice(-1e3);
-          }
-          if (this.journalTransactions.size > 1500) {
-            const jEntries = Array.from(this.journalTransactions.entries());
-            jEntries.sort((a, b) => b[1].createdAt - a[1].createdAt);
-            const keepJ = jEntries.slice(0, 1e3);
-            this.journalTransactions = new Map(keepJ);
-            const keepIds = new Set(keepJ.map((e) => e[0]));
-            for (const [k, v] of this.journalIdempotencyIndex.entries()) {
-              if (!keepIds.has(v)) {
-                this.journalIdempotencyIndex.delete(k);
-              }
-            }
-          }
-          if (this.ledgerEntries.length > 2500) {
-            this.ledgerEntries = this.ledgerEntries.slice(-2e3);
-          }
-          const nowMs = Date.now();
-          for (const [tokenKey, sess] of this.sessions.entries()) {
-            if (sess.expiresAt <= nowMs) {
-              this.sessions.delete(tokenKey);
-            }
-          }
-          for (const bot of this.botInstances.values()) {
-            if (bot.deployedOrderIds && bot.deployedOrderIds.length > 100) {
-              bot.deployedOrderIds = bot.deployedOrderIds.slice(-80);
-            }
-            if (bot.logs && bot.logs.length > 100) {
-              bot.logs = bot.logs.slice(0, 80);
-            }
-          }
-          if (this.outboxEvents.size > 1500) {
-            const entries = Array.from(this.outboxEvents.entries()).slice(-1e3);
-            this.outboxEvents = new Map(entries);
-          }
-          if (this.idempotencyRecords.size > 1500) {
-            const entries = Array.from(this.idempotencyRecords.entries()).slice(-1e3);
-            this.idempotencyRecords = new Map(entries);
-          }
-          const state = {
-            version: 1,
-            savedAt: Date.now(),
-            users: Array.from(this.users.entries()),
-            kyc: Array.from(this.kyc.entries()),
-            ledgerAccounts: Array.from(this.ledgerAccounts.entries()),
-            accountIndex: Array.from(this.accountIndex.entries()),
-            journalTransactions: Array.from(this.journalTransactions.entries()),
-            journalIdempotencyIndex: Array.from(this.journalIdempotencyIndex.entries()),
-            ledgerEntries: this.ledgerEntries,
-            tradingPairs: Array.from(this.tradingPairs.entries()),
-            orders: Array.from(this.orders.entries()),
-            trades: this.trades,
-            fiatTransactions: Array.from(this.fiatTransactions.entries()),
-            cryptoTransactions: Array.from(this.cryptoTransactions.entries()),
-            apiKeys: Array.from(this.apiKeys.entries()),
-            auditLogs: this.auditLogs,
-            sessions: Array.from(this.sessions.entries()),
-            botInstances: Array.from(this.botInstances.entries()),
-            riskControls: this.riskControls,
-            assets: Array.from(this.assets.entries()),
-            listingRequests: Array.from(this.listingRequests.entries()),
-            listingApprovals: Array.from(this.listingApprovals.entries()),
-            markets: Array.from(this.markets.entries()),
-            listingAuditEvents: this.listingAuditEvents,
-            outboxEvents: Array.from(this.outboxEvents.entries()),
-            idempotencyRecords: Array.from(this.idempotencyRecords.entries()),
-            portfolioRebalanceConfigs: Array.from(this.portfolioRebalanceConfigs.entries()),
-            externalWsWhitelist: Array.from(this.externalWsWhitelist.entries()),
-            priceThresholdTriggers: Array.from(this.priceThresholdTriggers.entries()),
-            priceThresholdEvents: this.priceThresholdEvents.slice(-500),
-            futuresOrders: Array.from(this.futuresOrders.entries()),
-            futuresPositions: Array.from(this.futuresPositions.entries()),
-            mediaAssets: Array.from(this.mediaAssets.entries()),
-            announcements: Array.from(this.announcements.entries()),
-            announcementVersions: this.announcementVersions,
-            cmsAuditLogs: this.cmsAuditLogs,
-            notificationCampaigns: Array.from(this.notificationCampaigns.entries()),
-            notificationOutboxJobs: Array.from(this.notificationOutboxJobs.entries()),
-            notificationDeliveries: Array.from(this.notificationDeliveries.entries()),
-            userNotifications: Array.from(this.userNotifications.entries()),
-            userNotificationPreferences: Array.from(this.userNotificationPreferences.entries()),
-            rewardTasks: Array.from(this.rewardTasks.entries()),
-            rewardVouchers: Array.from(this.rewardVouchers.entries()),
-            voucherRedemptions: Array.from(this.voucherRedemptions.entries()),
-            rewardClaims: Array.from(this.rewardClaims.entries()),
-            referralRelations: Array.from(this.referralRelations.entries()),
-            referralPayouts: Array.from(this.referralPayouts.entries()),
-            volumeExecutionV2Bots: Array.from(this.volumeExecutionV2Bots.entries()),
-            chartDrawings: Array.from(this.chartDrawings.entries()),
-            earnVaults: Array.from(this.earnVaults.entries()),
-            earnPositions: Array.from(this.earnPositions.entries()),
-            earnPayouts: this.earnPayouts.slice(-2e3)
-          };
-          const jsonStr = JSON.stringify(
-            state,
-            (key, value) => typeof value === "bigint" ? value.toString() : value
-          );
-          const targetFiles = [
-            path.join(dir, "exchange_state.json")
-          ];
-          const bundledDir = path.resolve(process.cwd(), "server", "data");
-          if (dir !== bundledDir && fs.existsSync(bundledDir)) {
+          for (const filePath of targetFiles) {
             try {
-              targetFiles.push(path.join(bundledDir, "exchange_state.json"));
+              const tempFile = `${filePath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+              await fs.promises.writeFile(tempFile, jsonStr, "utf-8");
+              try {
+                await fs.promises.rename(tempFile, filePath);
+              } catch {
+                await fs.promises.copyFile(tempFile, filePath);
+                try {
+                  await fs.promises.unlink(tempFile);
+                } catch {
+                }
+              }
             } catch {
             }
           }
+          return true;
+        } catch (err) {
+          console.error("[DIMONEX Database] Gagal menyimpan snapshot asinkron:", err);
+          return false;
+        } finally {
+          this.isSaving = false;
+          if (this.isDirty && !this.saveTimer) {
+            this.scheduleSave();
+          }
+        }
+      }
+      writeDiskSnapshotSync() {
+        if (this.isSaving) return false;
+        this.isSaving = true;
+        this.isDirty = false;
+        try {
+          const { jsonStr, targetFiles } = this.prepareSnapshotPayload();
+          this.lastSavedAt = Date.now();
           for (const filePath of targetFiles) {
             try {
               const tempFile = `${filePath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
@@ -1329,7 +2553,7 @@ var init_database = __esm({
                 } catch {
                 }
               }
-            } catch (fErr) {
+            } catch {
             }
           }
           return true;
@@ -1338,6 +2562,226 @@ var init_database = __esm({
           return false;
         } finally {
           this.isSaving = false;
+        }
+      }
+      saveToDisk() {
+        if (postgresStore.isReady()) {
+          this.scheduleSave();
+          if (!this.isSaving && Date.now() - this.lastSavedAt >= 3e3) {
+            void this.saveToDiskAsync();
+          }
+          return true;
+        }
+        return this.writeDiskSnapshotSync();
+      }
+      hydrateFromPersistedState(data, sourceLabel = "disk") {
+        if (!data || !Array.isArray(data.users) || !Array.isArray(data.ledgerAccounts)) {
+          return false;
+        }
+        this.isHydrating = true;
+        try {
+          this.users = new Map(data.users);
+          this.kyc = new Map(data.kyc || []);
+          this.ledgerAccounts.clear();
+          for (const [id, acc] of data.ledgerAccounts) {
+            this.ledgerAccounts.set(id, acc);
+          }
+          this.accountIndex = new Map(data.accountIndex || []);
+          const rawJournals = data.journalTransactions || [];
+          if (rawJournals.length > 1e3) {
+            rawJournals.sort((a, b) => b[1].createdAt - a[1].createdAt);
+            rawJournals.length = 1e3;
+          }
+          this.journalTransactions = new Map(rawJournals);
+          const keepJournalIds = new Set(rawJournals.map((e) => e[0]));
+          const rawIdemp = (data.journalIdempotencyIndex || []).filter((e) => keepJournalIds.has(e[1]));
+          this.journalIdempotencyIndex = new Map(rawIdemp);
+          this.ledgerEntries = data.ledgerEntries || [];
+          this.tradingPairs = new Map(data.tradingPairs || []);
+          const rawOrders = data.orders || [];
+          const openOrders = [];
+          const closedOrders = [];
+          for (const [id, order] of rawOrders) {
+            if (order.status === "NEW" || order.status === "PARTIALLY_FILLED") {
+              if (order.status === "PARTIALLY_FILLED" && (order.timeInForce === "IOC" || order.orderType === "MARKET")) {
+                order.status = "CANCELLED";
+                order.lockedAmount = "0";
+                closedOrders.push([id, order]);
+              } else {
+                openOrders.push([id, order]);
+              }
+            } else {
+              closedOrders.push([id, order]);
+            }
+          }
+          if (closedOrders.length > 1e3) {
+            closedOrders.sort((a, b) => b[1].createdAt - a[1].createdAt);
+            closedOrders.length = 1e3;
+          }
+          this.orders.clear();
+          for (const [id, order] of openOrders) {
+            this.orders.set(id, order);
+          }
+          for (const [id, order] of closedOrders) {
+            this.orders.set(id, order);
+          }
+          this.trades = (data.trades || []).slice(-2e3);
+          this.fiatTransactions = new Map(data.fiatTransactions || []);
+          this.cryptoTransactions = new Map(data.cryptoTransactions || []);
+          this.apiKeys = new Map(data.apiKeys || []);
+          this.auditLogs = (data.auditLogs || []).slice(-1e3);
+          this.sessions = new Map(data.sessions || []);
+          this.botInstances = new Map(data.botInstances || []);
+          if (data.riskControls) {
+            this.riskControls = { ...DEFAULT_RISK_CONTROLS, ...data.riskControls };
+            if (!data.riskControls.riskControlsPolicyVersion || data.riskControls.riskControlsPolicyVersion < 2) {
+              if (this.riskControls.selfTradePreventionPolicy === "CANCEL_MAKER") {
+                this.riskControls.selfTradePreventionPolicy = "ALLOW_WASH";
+              }
+              this.riskControls.riskControlsPolicyVersion = 2;
+            }
+          }
+          if (data.assets) this.assets = new Map(data.assets);
+          if (data.listingRequests) this.listingRequests = new Map(data.listingRequests);
+          if (data.listingApprovals) this.listingApprovals = new Map(data.listingApprovals);
+          if (data.markets) this.markets = new Map(data.markets);
+          if (data.listingAuditEvents) this.listingAuditEvents = data.listingAuditEvents;
+          if (data.outboxEvents) this.outboxEvents = new Map(data.outboxEvents);
+          if (data.idempotencyRecords) this.idempotencyRecords = new Map(data.idempotencyRecords);
+          if (data.portfolioRebalanceConfigs) this.portfolioRebalanceConfigs = new Map(data.portfolioRebalanceConfigs);
+          if (data.externalWsWhitelist) this.externalWsWhitelist = new Map(data.externalWsWhitelist);
+          if (data.priceThresholdTriggers) this.priceThresholdTriggers = new Map(data.priceThresholdTriggers);
+          if (data.priceThresholdEvents) this.priceThresholdEvents = data.priceThresholdEvents.slice(-500);
+          if (data.futuresOrders) this.futuresOrders = new Map(data.futuresOrders);
+          if (data.futuresPositions) {
+            this.futuresPositions.clear();
+            for (const [fpId, fp] of data.futuresPositions) {
+              this.futuresPositions.set(fpId, fp);
+            }
+          }
+          if (data.mediaAssets) this.mediaAssets = new Map(data.mediaAssets);
+          if (data.announcements) this.announcements = new Map(data.announcements);
+          if (data.announcementVersions) this.announcementVersions = data.announcementVersions;
+          if (data.cmsAuditLogs) this.cmsAuditLogs = data.cmsAuditLogs;
+          if (data.notificationCampaigns) this.notificationCampaigns = new Map(data.notificationCampaigns);
+          if (data.notificationOutboxJobs) this.notificationOutboxJobs = new Map(data.notificationOutboxJobs);
+          if (data.notificationDeliveries) this.notificationDeliveries = new Map(data.notificationDeliveries);
+          if (data.userNotifications) this.userNotifications = new Map(data.userNotifications);
+          if (data.userNotificationPreferences) this.userNotificationPreferences = new Map(data.userNotificationPreferences);
+          if (data.rewardTasks) this.rewardTasks = new Map(data.rewardTasks);
+          if (data.rewardVouchers) this.rewardVouchers = new Map(data.rewardVouchers);
+          if (data.voucherRedemptions) this.voucherRedemptions = new Map(data.voucherRedemptions);
+          if (data.rewardClaims) this.rewardClaims = new Map(data.rewardClaims);
+          if (data.referralRelations) this.referralRelations = new Map(data.referralRelations);
+          if (data.referralPayouts) this.referralPayouts = new Map(data.referralPayouts);
+          if (data.volumeExecutionV2Bots) this.volumeExecutionV2Bots = new Map(data.volumeExecutionV2Bots);
+          if (data.chartDrawings) this.chartDrawings = new Map(data.chartDrawings);
+          if (data.earnVaults) this.earnVaults = new Map(data.earnVaults);
+          if (data.earnPositions) this.earnPositions = new Map(data.earnPositions);
+          if (data.earnPayouts) this.earnPayouts = data.earnPayouts;
+          if (data.copyMasters) this.copyMasters = new Map(data.copyMasters);
+          if (data.copyRelationships) this.copyRelationships = new Map(data.copyRelationships);
+          if (data.copyMirroredOrders) this.copyMirroredOrders = data.copyMirroredOrders;
+          if (data.dailyPnlSnapshots) this.dailyPnlSnapshots = new Map(data.dailyPnlSnapshots);
+          if (data.deletedAssetSymbols) this.deletedAssetSymbols = new Set(data.deletedAssetSymbols);
+          if (data.modularBots) this.modularBots = new Map(data.modularBots);
+          if (data.modularBacktests) this.modularBacktests = data.modularBacktests;
+          if (data.fxSettings) this.fxSettings = data.fxSettings;
+          this.lastSavedAt = Number(data.savedAt || Date.now());
+          console.log(`[DIMONEX Database] Berhasil memuat snapshot ${sourceLabel}: ${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi, ${this.sessions.size} sesi login aktif.`);
+          return true;
+        } finally {
+          this.isHydrating = false;
+        }
+      }
+      async bootstrapPostgresPersistence() {
+        if (!postgresStore.isEnabled()) return;
+        const ok = await postgresStore.ensureSchema();
+        if (!ok) return;
+        const pgSnap = await postgresStore.loadSnapshot("exchange_state");
+        if (pgSnap && pgSnap.payload && pgSnap.updatedAt >= this.lastSavedAt) {
+          this.hydrateFromPersistedState(pgSnap.payload, "PostgreSQL");
+          const delta = await postgresStore.fetchChangesSince(pgSnap.updatedAt);
+          if (delta.accounts.length > 0 || delta.orders.length > 0 || delta.trades.length > 0 || delta.futuresPositions.length > 0) {
+            this.isHydrating = true;
+            try {
+              for (const acc of delta.accounts) {
+                this.ledgerAccounts.set(acc.id, acc);
+                this.accountIndex.set(`${acc.userId}:${acc.currency}`, acc.id);
+              }
+              for (const ord of delta.orders) {
+                this.orders.set(ord.id, ord);
+              }
+              for (const fp of delta.futuresPositions) {
+                const existing = this.futuresPositions.get(fp.id);
+                const [baseCurrency, quoteCurrency] = fp.pairId.split("-");
+                const pair = this.tradingPairs.get(fp.pairId);
+                const baseDecimals = existing?.baseDecimals ?? pair?.baseDecimals ?? 8;
+                const quoteDecimals = existing?.quoteDecimals ?? pair?.quoteDecimals ?? (quoteCurrency === "USDT" ? 6 : 2);
+                const markPriceUnits = existing?.markPriceUnits ?? pair?.lastPrice ?? fp.entryPriceUnits;
+                this.futuresPositions.set(fp.id, {
+                  id: fp.id,
+                  userId: fp.userId,
+                  pairId: fp.pairId,
+                  baseCurrency: existing?.baseCurrency ?? baseCurrency ?? "BTC",
+                  quoteCurrency: existing?.quoteCurrency ?? quoteCurrency ?? "IDR",
+                  baseDecimals,
+                  quoteDecimals,
+                  side: fp.side,
+                  marginMode: fp.marginMode,
+                  leverage: fp.leverage,
+                  sizeUnits: fp.sizeUnits,
+                  entryPriceUnits: fp.entryPriceUnits,
+                  markPriceUnits,
+                  liqPriceUnits: fp.liqPriceUnits,
+                  marginLockedUnits: fp.marginLockedUnits,
+                  openFeeUnits: existing?.openFeeUnits ?? "0",
+                  closeFeeUnits: existing?.closeFeeUnits,
+                  unrealizedPnlUnits: existing?.unrealizedPnlUnits ?? "0",
+                  realizedPnlUnits: fp.realizedPnlUnits,
+                  roePct: existing?.roePct ?? 0,
+                  status: fp.status,
+                  openedAt: fp.openedAt,
+                  closedAt: fp.status !== "OPEN" ? fp.updatedAt : existing?.closedAt,
+                  updatedAt: fp.updatedAt
+                });
+              }
+              if (delta.trades.length > 0) {
+                const seen = new Set(this.trades.map((t) => t.id));
+                for (const tr of delta.trades) {
+                  if (!seen.has(tr.id)) {
+                    this.trades.push(tr);
+                    seen.add(tr.id);
+                  }
+                }
+                if (this.trades.length > 2e3) {
+                  this.trades = this.trades.slice(-2e3);
+                }
+              }
+            } finally {
+              this.isHydrating = false;
+            }
+            console.log(
+              `[DIMONEX PostgreSQL] Memulihkan delta crash-recovery: ${delta.orders.length} order, ${delta.trades.length} trade, ${delta.accounts.length} akun, ${delta.futuresPositions.length} posisi futures.`
+            );
+          }
+          this.ensureTradingPairs();
+          this.ensureRequiredAccounts();
+          this.ensureInitialListingData();
+          this.ensureExternalWsWhitelist();
+          this.cleanExpiredSessions();
+          this.recalculatePair24hStats();
+        } else {
+          const { jsonStr } = this.prepareSnapshotPayload();
+          const ts = this.lastSavedAt || Date.now();
+          await postgresStore.saveSnapshot("exchange_state", jsonStr, ts);
+          await postgresStore.seedInitialRows({
+            accounts: Array.from(this.ledgerAccounts.values()),
+            orders: Array.from(this.orders.values()),
+            trades: this.trades,
+            futuresPositions: Array.from(this.futuresPositions.values())
+          });
+          console.log(`[DIMONEX PostgreSQL] Migrasi state awal selesai (${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi).`);
         }
       }
       loadFromDisk() {
@@ -1354,97 +2798,10 @@ var init_database = __esm({
                 const raw = fs.readFileSync(p, "utf-8");
                 if (!raw || raw.trim().length === 0) continue;
                 const data = JSON.parse(raw);
-                if (!data || !Array.isArray(data.users) || !Array.isArray(data.ledgerAccounts)) {
-                  continue;
+                if (this.hydrateFromPersistedState(data, `disk (${p})`)) {
+                  this.lastLoadedMtime = fs.statSync(p).mtimeMs;
+                  return true;
                 }
-                this.users = new Map(data.users);
-                this.kyc = new Map(data.kyc || []);
-                this.ledgerAccounts = new Map(data.ledgerAccounts);
-                this.accountIndex = new Map(data.accountIndex || []);
-                const rawJournals = data.journalTransactions || [];
-                if (rawJournals.length > 1e3) {
-                  rawJournals.sort((a, b) => b[1].createdAt - a[1].createdAt);
-                  rawJournals.length = 1e3;
-                }
-                this.journalTransactions = new Map(rawJournals);
-                const keepJournalIds = new Set(rawJournals.map((e) => e[0]));
-                const rawIdemp = (data.journalIdempotencyIndex || []).filter((e) => keepJournalIds.has(e[1]));
-                this.journalIdempotencyIndex = new Map(rawIdemp);
-                this.ledgerEntries = data.ledgerEntries || [];
-                this.tradingPairs = new Map(data.tradingPairs || []);
-                const rawOrders = data.orders || [];
-                const openOrders = [];
-                const closedOrders = [];
-                for (const [id, order] of rawOrders) {
-                  if (order.status === "NEW" || order.status === "PARTIALLY_FILLED") {
-                    if (order.status === "PARTIALLY_FILLED" && (order.timeInForce === "IOC" || order.orderType === "MARKET")) {
-                      order.status = "CANCELLED";
-                      order.lockedAmount = "0";
-                      closedOrders.push([id, order]);
-                    } else {
-                      openOrders.push([id, order]);
-                    }
-                  } else {
-                    closedOrders.push([id, order]);
-                  }
-                }
-                if (closedOrders.length > 1e3) {
-                  closedOrders.sort((a, b) => b[1].createdAt - a[1].createdAt);
-                  closedOrders.length = 1e3;
-                }
-                this.orders = new Map([...openOrders, ...closedOrders]);
-                this.trades = (data.trades || []).slice(-2e3);
-                this.fiatTransactions = new Map(data.fiatTransactions || []);
-                this.cryptoTransactions = new Map(data.cryptoTransactions || []);
-                this.apiKeys = new Map(data.apiKeys || []);
-                this.auditLogs = (data.auditLogs || []).slice(-1e3);
-                this.sessions = new Map(data.sessions || []);
-                this.botInstances = new Map(data.botInstances || []);
-                if (data.riskControls) {
-                  this.riskControls = { ...DEFAULT_RISK_CONTROLS, ...data.riskControls };
-                  if (!data.riskControls.riskControlsPolicyVersion || data.riskControls.riskControlsPolicyVersion < 2) {
-                    if (this.riskControls.selfTradePreventionPolicy === "CANCEL_MAKER") {
-                      this.riskControls.selfTradePreventionPolicy = "ALLOW_WASH";
-                    }
-                    this.riskControls.riskControlsPolicyVersion = 2;
-                  }
-                }
-                if (data.assets) this.assets = new Map(data.assets);
-                if (data.listingRequests) this.listingRequests = new Map(data.listingRequests);
-                if (data.listingApprovals) this.listingApprovals = new Map(data.listingApprovals);
-                if (data.markets) this.markets = new Map(data.markets);
-                if (data.listingAuditEvents) this.listingAuditEvents = data.listingAuditEvents;
-                if (data.outboxEvents) this.outboxEvents = new Map(data.outboxEvents);
-                if (data.idempotencyRecords) this.idempotencyRecords = new Map(data.idempotencyRecords);
-                if (data.portfolioRebalanceConfigs) this.portfolioRebalanceConfigs = new Map(data.portfolioRebalanceConfigs);
-                if (data.externalWsWhitelist) this.externalWsWhitelist = new Map(data.externalWsWhitelist);
-                if (data.priceThresholdTriggers) this.priceThresholdTriggers = new Map(data.priceThresholdTriggers);
-                if (data.priceThresholdEvents) this.priceThresholdEvents = data.priceThresholdEvents.slice(-500);
-                if (data.futuresOrders) this.futuresOrders = new Map(data.futuresOrders);
-                if (data.futuresPositions) this.futuresPositions = new Map(data.futuresPositions);
-                if (data.mediaAssets) this.mediaAssets = new Map(data.mediaAssets);
-                if (data.announcements) this.announcements = new Map(data.announcements);
-                if (data.announcementVersions) this.announcementVersions = data.announcementVersions;
-                if (data.cmsAuditLogs) this.cmsAuditLogs = data.cmsAuditLogs;
-                if (data.notificationCampaigns) this.notificationCampaigns = new Map(data.notificationCampaigns);
-                if (data.notificationOutboxJobs) this.notificationOutboxJobs = new Map(data.notificationOutboxJobs);
-                if (data.notificationDeliveries) this.notificationDeliveries = new Map(data.notificationDeliveries);
-                if (data.userNotifications) this.userNotifications = new Map(data.userNotifications);
-                if (data.userNotificationPreferences) this.userNotificationPreferences = new Map(data.userNotificationPreferences);
-                if (data.rewardTasks) this.rewardTasks = new Map(data.rewardTasks);
-                if (data.rewardVouchers) this.rewardVouchers = new Map(data.rewardVouchers);
-                if (data.voucherRedemptions) this.voucherRedemptions = new Map(data.voucherRedemptions);
-                if (data.rewardClaims) this.rewardClaims = new Map(data.rewardClaims);
-                if (data.referralRelations) this.referralRelations = new Map(data.referralRelations);
-                if (data.referralPayouts) this.referralPayouts = new Map(data.referralPayouts);
-                if (data.volumeExecutionV2Bots) this.volumeExecutionV2Bots = new Map(data.volumeExecutionV2Bots);
-                if (data.chartDrawings) this.chartDrawings = new Map(data.chartDrawings);
-                if (data.earnVaults) this.earnVaults = new Map(data.earnVaults);
-                if (data.earnPositions) this.earnPositions = new Map(data.earnPositions);
-                if (data.earnPayouts) this.earnPayouts = data.earnPayouts;
-                this.lastLoadedMtime = fs.statSync(p).mtimeMs;
-                console.log(`[DIMONEX Database] Berhasil memuat snapshot disk (${p}): ${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi, ${this.sessions.size} sesi login aktif.`);
-                return true;
               } catch (readErr) {
                 console.warn(`[DIMONEX Database] Gagal membaca ${p}:`, readErr);
               }
@@ -1609,6 +2966,7 @@ var init_database = __esm({
           }
         ];
         for (const a of defaultAssets) {
+          if (this.deletedAssetSymbols.has(a.symbol.toUpperCase())) continue;
           const existing = this.assets.get(a.id);
           if (!existing) {
             this.assets.set(a.id, a);
@@ -1843,15 +3201,37 @@ var init_database = __esm({
 
 // server/services/external/FxConversionService.ts
 import crypto7 from "crypto";
-var FxConversionService, fxConversionService;
+import dns from "node:dns";
+var FX_FETCH_HEADERS, FxConversionService, fxConversionService;
 var init_FxConversionService = __esm({
   "server/services/external/FxConversionService.ts"() {
     init_database();
+    try {
+      dns.setDefaultResultOrder("ipv4first");
+    } catch {
+    }
+    FX_FETCH_HEADERS = {
+      Accept: "application/json",
+      "User-Agent": "DIMONEX-FX-Engine/1.0"
+    };
     FxConversionService = class {
       constructor() {
         this.auditHistory = [];
         this.maxChangeWithoutConfirmPct = 10;
         this.backgroundTimer = null;
+        this.cmcRateLimitedUntil = 0;
+        this.hasLoggedCmcQuota = false;
+        this.providerCooldownUntil = /* @__PURE__ */ new Map();
+        this.providerCooldownLogged = /* @__PURE__ */ new Set();
+        this.providerLastError = /* @__PURE__ */ new Map();
+        this.lastCoinGeckoRate = null;
+        this.lastCoinGeckoFetchedAt = 0;
+        this.lastBinanceRestRate = null;
+        this.lastBinanceRestFetchedAt = 0;
+        this.binanceWsTickProvider = null;
+        this.binanceWsSnapshotRefresher = null;
+        this.lastBinanceWsSyncAt = 0;
+        this.inFlightSyncPromise = null;
         const now = Date.now();
         this.currentRate = {
           rate: 16350,
@@ -1863,12 +3243,12 @@ var init_FxConversionService = __esm({
           notes: "Initial production baseline USDT/IDR rate."
         };
         this.config = {
+          preferredSource: "AUTO",
           syncIntervalMinutes: 15,
-          // 15 mins (saves API calls: ~96 calls/day instead of 86,400)
           isManualLocked: false,
-          lastCmcFetchTimestamp: now,
-          nextCmcFetchTimestamp: now + 15 * 60 * 1e3,
-          cmcApiCallsCount: 1,
+          lastCmcFetchTimestamp: 0,
+          nextCmcFetchTimestamp: 0,
+          cmcApiCallsCount: 0,
           quotaSavedCount: 0
         };
         const initialAudit = {
@@ -1883,7 +3263,48 @@ var init_FxConversionService = __esm({
           hash: this.computeAuditHash("system@dimonex.id", 16350, 16350, now, "SYSTEM_DEFAULT")
         };
         this.auditHistory.push(initialAudit);
+        this.hydrateFromDatabase();
         this.startBackgroundSync();
+      }
+      hydrateFromDatabase() {
+        const saved = db.fxSettings;
+        if (!saved) return;
+        if (saved.preferredSource === "AUTO" || saved.preferredSource === "COINGECKO" || saved.preferredSource === "BINANCE_WS" || saved.preferredSource === "COINMARKETCAP") {
+          this.config.preferredSource = saved.preferredSource;
+        }
+        if (typeof saved.syncIntervalMinutes === "number" && Number.isFinite(saved.syncIntervalMinutes)) {
+          this.config.syncIntervalMinutes = Math.max(0, Math.trunc(saved.syncIntervalMinutes));
+        }
+        if (typeof saved.isManualLocked === "boolean") {
+          this.config.isManualLocked = saved.isManualLocked;
+        }
+        if (saved.currentRate && this.isValidIdrRate(saved.currentRate.rate)) {
+          this.currentRate = {
+            rate: saved.currentRate.rate,
+            source: saved.currentRate.source || "SYSTEM_DEFAULT",
+            updatedBy: saved.currentRate.updatedBy || "system@dimonex.id",
+            updatedAt: saved.currentRate.updatedAt || Date.now(),
+            validUntil: saved.currentRate.validUntil || Date.now() + 24 * 60 * 60 * 1e3,
+            isStale: Date.now() > (saved.currentRate.validUntil || 0),
+            notes: saved.currentRate.notes
+          };
+        }
+      }
+      persistFxSettings() {
+        db.fxSettings = {
+          preferredSource: this.config.preferredSource,
+          syncIntervalMinutes: this.config.syncIntervalMinutes,
+          isManualLocked: this.config.isManualLocked,
+          currentRate: {
+            rate: this.currentRate.rate,
+            source: this.currentRate.source,
+            updatedBy: this.currentRate.updatedBy,
+            updatedAt: this.currentRate.updatedAt,
+            validUntil: this.currentRate.validUntil,
+            notes: this.currentRate.notes
+          }
+        };
+        db.scheduleSave();
       }
       /**
        * Cryptographic hash verification for immutable audit log integrity
@@ -1907,7 +3328,31 @@ var init_FxConversionService = __esm({
               }
             }
           }
-        }, 3e4);
+        }, 6e4);
+        this.backgroundTimer.unref?.();
+      }
+      shutdown() {
+        if (this.backgroundTimer) {
+          clearInterval(this.backgroundTimer);
+          this.backgroundTimer = null;
+        }
+      }
+      isCmcQuotaExhausted(now = Date.now()) {
+        return now < this.cmcRateLimitedUntil;
+      }
+      /**
+       * Mark CoinMarketCap API key as quota-exhausted (defaults to 12 hours backoff).
+       * Returns true only on the first transition into exhausted state so callers log once cleanly.
+       */
+      markCmcQuotaExhausted(cooldownMs = 12 * 60 * 60 * 1e3) {
+        const now = Date.now();
+        const wasActive = now < this.cmcRateLimitedUntil;
+        this.cmcRateLimitedUntil = Math.max(this.cmcRateLimitedUntil, now + cooldownMs);
+        if (!wasActive && !this.hasLoggedCmcQuota) {
+          this.hasLoggedCmcQuota = true;
+          return true;
+        }
+        return false;
       }
       /**
        * Get current active FX rate record with freshness validation
@@ -1927,14 +3372,18 @@ var init_FxConversionService = __esm({
         return { ...this.config };
       }
       /**
-       * Update configuration (Sync interval, Manual lock)
+       * Update configuration (Preferred FX source, Sync interval, Manual lock)
        */
       updateConfig(newConfig, actorEmail) {
+        if (newConfig.preferredSource === "AUTO" || newConfig.preferredSource === "COINGECKO" || newConfig.preferredSource === "BINANCE_WS" || newConfig.preferredSource === "COINMARKETCAP") {
+          this.config.preferredSource = newConfig.preferredSource;
+          this.config.lastError = void 0;
+        }
         if (newConfig.syncIntervalMinutes !== void 0) {
           const minutes = Math.max(0, parseInt(String(newConfig.syncIntervalMinutes), 10));
-          this.config.syncIntervalMinutes = minutes;
+          this.config.syncIntervalMinutes = Number.isFinite(minutes) ? minutes : 15;
           const now = Date.now();
-          this.config.nextCmcFetchTimestamp = minutes > 0 ? now + minutes * 60 * 1e3 : 0;
+          this.config.nextCmcFetchTimestamp = this.config.syncIntervalMinutes > 0 ? now + this.config.syncIntervalMinutes * 60 * 1e3 : 0;
         }
         if (newConfig.isManualLocked !== void 0) {
           this.config.isManualLocked = Boolean(newConfig.isManualLocked);
@@ -1944,10 +3393,10 @@ var init_FxConversionService = __esm({
           actorId: actorEmail,
           action: "FX_CONFIG_UPDATE",
           resource: "USDT-IDR",
-          details: `Konfigurasi FX diubah: Interval CMC = ${this.config.syncIntervalMinutes} menit, Kunci Manual = ${this.config.isManualLocked}`,
+          details: `Konfigurasi FX diubah: Sumber = ${this.config.preferredSource}, Interval = ${this.config.syncIntervalMinutes} menit, Kunci Manual = ${this.config.isManualLocked}`,
           createdAt: Date.now()
         });
-        db.scheduleSave();
+        this.persistFxSettings();
         return this.getConfig();
       }
       /**
@@ -1998,8 +3447,43 @@ var init_FxConversionService = __esm({
           details: `Kurs USDT/IDR diubah dari Rp ${prevRate.toLocaleString()} ke Rp ${this.currentRate.rate.toLocaleString()} (\u0394 ${pctChange.toFixed(2)}%). Berlaku sampai ${new Date(validUntil).toISOString()}`,
           createdAt: now
         });
-        db.scheduleSave();
+        this.persistFxSettings();
         return { success: true, rateRecord: this.getCurrentRate() };
+      }
+      /**
+       * Register reader & snapshot refresher for live Binance WebSocket USDTIDR ticks (injected by PriceAggregatorService)
+       */
+      registerBinanceWsFxProvider(provider, refresher) {
+        this.binanceWsTickProvider = provider;
+        if (refresher) {
+          this.binanceWsSnapshotRefresher = refresher;
+        }
+      }
+      /**
+       * Ingest incoming Binance WebSocket USDTIDR tick directly into FX rate engine.
+       * Only applies automatically when preferredSource === 'BINANCE_WS' (or when AUTO is failing over from CoinGecko).
+       */
+      ingestBinanceWsTick(rate, receivedAt = Date.now()) {
+        if (this.config.isManualLocked || !this.isValidIdrRate(rate)) return;
+        const allowLiveWsOverwrite = this.config.preferredSource === "BINANCE_WS" || this.config.preferredSource === "AUTO" && (this.currentRate.source === "BINANCE_WS" || this.currentRate.source === "SYSTEM_DEFAULT" || this.isProviderInCooldown("CoinGecko", receivedAt));
+        if (!allowLiveWsOverwrite) {
+          return;
+        }
+        const prevRate = this.currentRate.rate;
+        const pctChange = prevRate > 0 ? Math.abs((rate - prevRate) / prevRate) * 100 : 100;
+        const isInitialOrSwitch = this.currentRate.source === "SYSTEM_DEFAULT" || this.currentRate.source !== "BINANCE_WS";
+        const intervalElapsed = receivedAt - this.lastBinanceWsSyncAt >= 3e4;
+        if (!isInitialOrSwitch && pctChange < 0.05 && !intervalElapsed) {
+          return;
+        }
+        this.lastBinanceWsSyncAt = receivedAt;
+        this.syncWithLiveRate(
+          rate,
+          "BINANCE_WS",
+          "binance-ws@dimonex.id",
+          6,
+          "Disinkronkan real-time dari Binance WebSocket (USDTIDR)"
+        );
       }
       /**
        * Sync USDT/IDR FX rate with CoinMarketCap live market price
@@ -2012,10 +3496,11 @@ var init_FxConversionService = __esm({
        */
       syncWithLiveRate(liveRate, source = "COINMARKETCAP", actorEmail = "system@dimonex.id", validityHours = 6, customNotes) {
         const prevRate = this.currentRate.rate;
-        const pctChange = Math.abs((liveRate - prevRate) / prevRate) * 100;
+        const pctChange = prevRate > 0 ? Math.abs((liveRate - prevRate) / prevRate) * 100 : 0;
         const now = Date.now();
         const validUntil = now + Math.max(1, validityHours) * 60 * 60 * 1e3;
-        const sourceLabel = source === "INDODAX" ? "Indodax Ticker" : source === "LIVE_API" ? "Live Forex API" : "CoinMarketCap";
+        const sourceLabel = source === "BINANCE_WS" ? "Binance WebSocket (USDTIDR)" : source === "COINGECKO" ? "CoinGecko (tether/idr)" : source === "INDODAX" ? "Indodax Ticker" : source === "LIVE_API" ? "Live Forex API" : "CoinMarketCap";
+        const changedMeaningfully = pctChange >= 0.1 || source !== this.currentRate.source;
         this.currentRate = {
           rate: parseFloat(liveRate.toFixed(2)),
           source,
@@ -2023,112 +3508,365 @@ var init_FxConversionService = __esm({
           updatedAt: now,
           validUntil,
           isStale: false,
-          notes: customNotes || `Disinkronkan secara otomatis dari ${sourceLabel} live market API`
+          notes: customNotes || `Disinkronkan secara otomatis dari ${sourceLabel} live market stream`
         };
-        const auditEntry = {
-          id: `fx-audit-${crypto7.randomUUID().slice(0, 8)}`,
-          timestamp: now,
-          actor: actorEmail,
-          previousRate: prevRate,
-          newRate: this.currentRate.rate,
-          percentChange: parseFloat(pctChange.toFixed(2)),
-          source,
-          notes: customNotes || `Sinkronisasi kurs USDT/IDR dari ${sourceLabel} live API`,
-          hash: this.computeAuditHash(actorEmail, prevRate, this.currentRate.rate, now, source)
-        };
-        this.auditHistory.unshift(auditEntry);
-        if (this.auditHistory.length > 200) this.auditHistory.pop();
-        db.auditLogs.unshift({
-          id: `audit-${crypto7.randomUUID().slice(0, 8)}`,
-          actorId: actorEmail,
-          action: "FX_RATE_LIVE_SYNC",
-          resource: "USDT-IDR",
-          details: `Kurs USDT/IDR disinkronkan dari ${sourceLabel} API: Rp ${this.currentRate.rate.toLocaleString()} (\u0394 ${pctChange.toFixed(2)}%)`,
-          createdAt: now
-        });
-        db.scheduleSave();
+        this.config.lastError = void 0;
+        if (changedMeaningfully) {
+          const auditEntry = {
+            id: `fx-audit-${crypto7.randomUUID().slice(0, 8)}`,
+            timestamp: now,
+            actor: actorEmail,
+            previousRate: prevRate,
+            newRate: this.currentRate.rate,
+            percentChange: parseFloat(pctChange.toFixed(2)),
+            source,
+            notes: customNotes || `Sinkronisasi kurs USDT/IDR dari ${sourceLabel}`,
+            hash: this.computeAuditHash(actorEmail, prevRate, this.currentRate.rate, now, source)
+          };
+          this.auditHistory.unshift(auditEntry);
+          if (this.auditHistory.length > 200) this.auditHistory.pop();
+          db.auditLogs.unshift({
+            id: `audit-${crypto7.randomUUID().slice(0, 8)}`,
+            actorId: actorEmail,
+            action: "FX_RATE_LIVE_SYNC",
+            resource: "USDT-IDR",
+            details: `Kurs USDT/IDR disinkronkan dari ${sourceLabel}: Rp ${this.currentRate.rate.toLocaleString()} (\u0394 ${pctChange.toFixed(2)}%)`,
+            createdAt: now
+          });
+          this.persistFxSettings();
+        }
         return { success: true, rateRecord: this.getCurrentRate() };
       }
-      /**
-       * Fetch live USDT/IDR FX rate directly from external APIs with intelligent cache & interval control.
-       * If called within the configured sync interval and force is false: returns cached rate, saving API credits.
-       */
-      async fetchAndSyncLiveRate(actorEmail = "system@dimonex.id", validityHours = 6, force = false) {
+      isValidIdrRate(rate) {
+        return Number.isFinite(rate) && rate >= 1e3 && rate <= 1e5;
+      }
+      isProviderInCooldown(providerKey, now = Date.now()) {
+        return now < (this.providerCooldownUntil.get(providerKey) || 0);
+      }
+      markProviderFailure(providerKey, errMsg, cooldownMs = 10 * 60 * 1e3) {
         const now = Date.now();
+        this.providerCooldownUntil.set(providerKey, now + cooldownMs);
+        this.providerLastError.set(providerKey, errMsg);
+        if (!this.providerCooldownLogged.has(providerKey)) {
+          this.providerCooldownLogged.add(providerKey);
+          console.log(`[FxConversionService] ${providerKey} unavailable (${errMsg}); backing off for ${Math.round(cooldownMs / 6e4)}m and using alternate FX feeds.`);
+        }
+      }
+      markProviderHealthy(providerKey) {
+        this.providerCooldownUntil.delete(providerKey);
+        this.providerCooldownLogged.delete(providerKey);
+        this.providerLastError.delete(providerKey);
+      }
+      getProviderDiagnostics() {
+        const now = Date.now();
+        const wsTick = this.binanceWsTickProvider?.() || null;
+        const cgCooldownUntil = this.providerCooldownUntil.get("CoinGecko") || 0;
+        const binanceRestCooldownUntil = this.providerCooldownUntil.get("BinanceSpotRest") || 0;
+        return {
+          preferredSource: this.config.preferredSource,
+          binanceWs: {
+            symbol: "USDTIDR",
+            wsStatus: wsTick?.wsStatus || "DISCONNECTED",
+            rate: wsTick?.isValid ? wsTick.rate : this.lastBinanceRestRate,
+            bestBid: wsTick?.bestBid ?? null,
+            bestAsk: wsTick?.bestAsk ?? null,
+            receivedAt: wsTick?.receivedAt || this.lastBinanceRestFetchedAt || null,
+            ageMs: wsTick?.receivedAt ? Math.max(0, now - wsTick.receivedAt) : null,
+            isFresh: Boolean(wsTick?.isFresh),
+            isValid: Boolean(wsTick?.isValid),
+            cooldownUntil: binanceRestCooldownUntil > now ? binanceRestCooldownUntil : null,
+            lastError: wsTick?.lastError || this.providerLastError.get("BinanceSpotRest") || null
+          },
+          coingecko: {
+            status: cgCooldownUntil > now ? "COOLDOWN" : this.lastCoinGeckoRate ? "ONLINE" : "READY",
+            rate: this.lastCoinGeckoRate,
+            fetchedAt: this.lastCoinGeckoFetchedAt || null,
+            ageMs: this.lastCoinGeckoFetchedAt ? Math.max(0, now - this.lastCoinGeckoFetchedAt) : null,
+            cooldownUntil: cgCooldownUntil > now ? cgCooldownUntil : null,
+            lastError: this.providerLastError.get("CoinGecko") || null
+          },
+          coinmarketcap: {
+            status: this.isCmcQuotaExhausted(now) ? "QUOTA_LIMIT" : "READY",
+            callsCount: this.config.cmcApiCallsCount,
+            quotaExhaustedUntil: this.isCmcQuotaExhausted(now) ? this.cmcRateLimitedUntil : null,
+            lastError: this.providerLastError.get("CoinMarketCap") || null
+          }
+        };
+      }
+      async fetchCoinGeckoRate() {
+        const res = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=tether&vs_currencies=idr", {
+          headers: FX_FETCH_HEADERS,
+          signal: AbortSignal.timeout(8e3)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const rate = parseFloat(data?.tether?.idr);
+        if (!this.isValidIdrRate(rate)) throw new Error("Invalid CoinGecko payload");
+        this.lastCoinGeckoRate = rate;
+        this.lastCoinGeckoFetchedAt = Date.now();
+        this.markProviderHealthy("CoinGecko");
+        return rate;
+      }
+      async fetchBinanceSpotUsdtIdrRest() {
+        const endpoints = [
+          "https://api.binance.com/api/v3/ticker/bookTicker?symbol=USDTIDR",
+          "https://data-api.binance.vision/api/v3/ticker/bookTicker?symbol=USDTIDR"
+        ];
+        let lastErr = "Binance USDTIDR unreachable";
+        for (const url of endpoints) {
+          try {
+            const res = await fetch(url, {
+              headers: FX_FETCH_HEADERS,
+              signal: AbortSignal.timeout(6e3)
+            });
+            if (!res.ok) {
+              lastErr = `HTTP ${res.status}`;
+              continue;
+            }
+            const data = await res.json();
+            const bid = parseFloat(data?.bidPrice);
+            const ask = parseFloat(data?.askPrice);
+            if (bid > 0 && ask >= bid && (ask - bid) / bid <= 0.1) {
+              const mid = parseFloat(((bid + ask) / 2).toFixed(2));
+              if (this.isValidIdrRate(mid)) {
+                this.lastBinanceRestRate = mid;
+                this.lastBinanceRestFetchedAt = Date.now();
+                this.markProviderHealthy("BinanceSpotRest");
+                return mid;
+              }
+            }
+            lastErr = "Invalid or wide-spread Binance USDTIDR bookTicker";
+          } catch (err) {
+            lastErr = err?.message || "Network error";
+          }
+        }
+        throw new Error(lastErr);
+      }
+      /**
+       * Fetch live USDT/IDR FX rate directly from external APIs with intelligent cache, single-flight lock & source routing.
+       */
+      async fetchAndSyncLiveRate(actorEmail = "system@dimonex.id", validityHours = 6, force = false, overrideSource) {
+        const now = Date.now();
+        const activeMode = overrideSource || this.config.preferredSource || "AUTO";
         if (this.config.isManualLocked && !force) {
           return {
             success: true,
             rateRecord: this.getCurrentRate(),
             source: "MANUAL_ADMIN",
             cached: true,
-            message: "Kurs saat ini dikunci manual oleh Admin. Gunakan Force Fetch untuk memperbarui dari CMC."
+            message: "Kurs saat ini dikunci manual oleh Admin. Gunakan Sync Paksa atau buka kunci manual."
           };
         }
-        if (!force && this.config.syncIntervalMinutes > 0 && now < this.config.nextCmcFetchTimestamp) {
+        if (!force && !overrideSource && this.config.syncIntervalMinutes > 0 && this.config.lastCmcFetchTimestamp > 0 && this.currentRate.source !== "SYSTEM_DEFAULT" && now < this.config.nextCmcFetchTimestamp) {
+          if (activeMode === "BINANCE_WS") {
+            const wsTick = this.binanceWsTickProvider?.();
+            if (wsTick && wsTick.isValid && wsTick.isFresh && this.isValidIdrRate(wsTick.rate)) {
+              this.ingestBinanceWsTick(wsTick.rate, wsTick.receivedAt);
+              return {
+                success: true,
+                rateRecord: this.getCurrentRate(),
+                source: "BINANCE_WS",
+                cached: false,
+                message: "Menggunakan stream real-time Binance WebSocket (USDTIDR)."
+              };
+            }
+          }
           this.config.quotaSavedCount++;
           return {
             success: true,
             rateRecord: this.getCurrentRate(),
-            source: "CMC_CACHE_SAVER",
+            source: "CACHE_SAVER",
             cached: true,
-            message: `Menggunakan kurs ter-cache (Interval ${this.config.syncIntervalMinutes}m aktif. Panggilan CMC dihemat).`
+            message: `Menggunakan kurs ter-cache (Interval ${this.config.syncIntervalMinutes}m aktif. Panggilan REST dihemat).`
           };
         }
-        this.config.cmcApiCallsCount++;
+        if (this.inFlightSyncPromise && !overrideSource) {
+          return this.inFlightSyncPromise;
+        }
+        const p = this.executeLiveRateFetch(actorEmail, validityHours, force, activeMode).finally(() => {
+          if (this.inFlightSyncPromise === p) {
+            this.inFlightSyncPromise = null;
+          }
+        });
+        if (!overrideSource) {
+          this.inFlightSyncPromise = p;
+        }
+        return p;
+      }
+      async executeLiveRateFetch(actorEmail, validityHours, force, activeMode) {
+        const now = Date.now();
         this.config.lastCmcFetchTimestamp = now;
+        this.config.lastSyncAttemptAt = now;
         if (this.config.syncIntervalMinutes > 0) {
           this.config.nextCmcFetchTimestamp = now + this.config.syncIntervalMinutes * 60 * 1e3;
         }
+        const tryBinanceWsOrRest = async () => {
+          let wsTick = this.binanceWsTickProvider?.() || null;
+          if ((!wsTick || !wsTick.isFresh || !wsTick.isValid) && this.binanceWsSnapshotRefresher) {
+            try {
+              wsTick = await this.binanceWsSnapshotRefresher();
+            } catch {
+            }
+          }
+          if (wsTick && wsTick.isValid && wsTick.isFresh && this.isValidIdrRate(wsTick.rate)) {
+            this.lastBinanceWsSyncAt = wsTick.receivedAt || Date.now();
+            this.markProviderHealthy("BinanceSpotRest");
+            return {
+              rate: wsTick.rate,
+              note: "Disinkronkan real-time dari Binance WebSocket (USDTIDR)"
+            };
+          }
+          try {
+            const restRate = await this.fetchBinanceSpotUsdtIdrRest();
+            return {
+              rate: restRate,
+              note: "Disinkronkan dari Binance Spot USDTIDR bookTicker"
+            };
+          } catch (err) {
+            this.markProviderFailure("BinanceSpotRest", err?.message || "Binance USDTIDR error", 5 * 60 * 1e3);
+            return null;
+          }
+        };
+        if (activeMode === "BINANCE_WS") {
+          const binRes = await tryBinanceWsOrRest();
+          if (binRes) {
+            const syncRes = this.syncWithLiveRate(binRes.rate, "BINANCE_WS", actorEmail, validityHours, binRes.note);
+            return { success: true, rateRecord: syncRes.rateRecord, source: "BINANCE_WS", cached: false };
+          }
+        }
+        if (activeMode === "COINMARKETCAP" && (!this.isCmcQuotaExhausted(now) || force)) {
+          const cmcRes = await this.tryCoinMarketCap(actorEmail, validityHours);
+          if (cmcRes) return cmcRes;
+        }
+        const coingeckoProvider = {
+          key: "CoinGecko",
+          sourceName: "COINGECKO",
+          recordSource: "COINGECKO",
+          note: "Disinkronkan dari CoinGecko Public Live Ticker API (tether/idr)",
+          fetchRate: () => this.fetchCoinGeckoRate()
+        };
+        const binanceProvider = {
+          key: "BinanceSpotRest",
+          sourceName: "BINANCE_WS",
+          recordSource: "BINANCE_WS",
+          note: "Disinkronkan dari Binance WebSocket / Spot (USDTIDR)",
+          fetchRate: async () => {
+            const res = await tryBinanceWsOrRest();
+            if (!res) throw new Error(this.providerLastError.get("BinanceSpotRest") || "Binance USDTIDR unavailable");
+            return res.rate;
+          }
+        };
+        const forexProviders = [
+          {
+            key: "OpenExchangeRates",
+            sourceName: "OPEN_EXCHANGE_RATES",
+            recordSource: "LIVE_API",
+            note: "Disinkronkan dari Open Exchange Rates live USD/IDR forex API",
+            fetchRate: async () => {
+              const res = await fetch("https://open.er-api.com/v6/latest/USD", {
+                headers: FX_FETCH_HEADERS,
+                signal: AbortSignal.timeout(8e3)
+              });
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              const data = await res.json();
+              return Number(data?.rates?.IDR);
+            }
+          },
+          {
+            key: "CurrencyApiCDN",
+            sourceName: "CURRENCY_API_CDN",
+            recordSource: "LIVE_API",
+            note: "Disinkronkan dari Currency API CDN live USD/IDR feed",
+            fetchRate: async () => {
+              const res = await fetch("https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json", {
+                headers: FX_FETCH_HEADERS,
+                signal: AbortSignal.timeout(8e3)
+              });
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              const data = await res.json();
+              return Number(data?.usd?.idr);
+            }
+          },
+          {
+            key: "FrankfurterECB",
+            sourceName: "FRANKFURTER_ECB",
+            recordSource: "LIVE_API",
+            note: "Disinkronkan dari Frankfurter ECB live USD/IDR forex API",
+            fetchRate: async () => {
+              const res = await fetch("https://api.frankfurter.app/latest?from=USD&to=IDR", {
+                headers: FX_FETCH_HEADERS,
+                signal: AbortSignal.timeout(8e3)
+              });
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              const data = await res.json();
+              return Number(data?.rates?.IDR);
+            }
+          }
+        ];
+        const providers = activeMode === "BINANCE_WS" ? [coingeckoProvider, ...forexProviders] : [coingeckoProvider, binanceProvider, ...forexProviders];
+        const orderedCandidates = [
+          ...providers.filter((p) => !this.isProviderInCooldown(p.key, now)),
+          ...force ? providers.filter((p) => this.isProviderInCooldown(p.key, now)) : []
+        ];
+        const candidates = orderedCandidates.length > 0 ? orderedCandidates : providers;
+        for (const provider of candidates) {
+          try {
+            const price = await provider.fetchRate();
+            if (this.isValidIdrRate(price)) {
+              this.markProviderHealthy(provider.key);
+              const syncRes = this.syncWithLiveRate(price, provider.recordSource, actorEmail, validityHours, provider.note);
+              return { success: true, rateRecord: syncRes.rateRecord, source: provider.sourceName, cached: false };
+            }
+            this.markProviderFailure(provider.key, "Invalid IDR rate payload");
+          } catch (e) {
+            this.markProviderFailure(provider.key, e?.message || "Fetch error");
+          }
+        }
+        if (activeMode !== "COINMARKETCAP" && !this.isCmcQuotaExhausted(now)) {
+          const cmcRes = await this.tryCoinMarketCap(actorEmail, validityHours);
+          if (cmcRes) return cmcRes;
+        }
+        if (this.config.syncIntervalMinutes > 0) {
+          this.config.nextCmcFetchTimestamp = Date.now() + 2 * 60 * 1e3;
+        }
+        this.config.lastError = "Semua sumber FX eksternal gagal merespons pada siklus terakhir.";
+        console.warn("[FxConversionService] All external FX providers failed on this cycle; retaining current rate Rp", this.currentRate.rate);
+        return { success: false, error: "Gagal mengambil kurs real live USDT/IDR dari API eksternal." };
+      }
+      async tryCoinMarketCap(actorEmail, validityHours) {
+        const cmcApiKey = (process.env.CMC_API_KEY || "").trim();
+        if (!cmcApiKey) {
+          this.markProviderFailure("CoinMarketCap", "CMC_API_KEY not configured", 30 * 60 * 1e3);
+          return null;
+        }
+        this.config.cmcApiCallsCount++;
         try {
-          const cmcApiKey = process.env.CMC_API_KEY || "e16a28cafc354543ab8369dedc2a58c0";
           const res = await fetch("https://pro-api.coinmarketcap.com/v1/cryptocurrency/quotes/latest?symbol=USDT&convert=IDR", {
             headers: {
               "X-CMC_PRO_API_KEY": cmcApiKey,
-              "Accept": "application/json"
+              ...FX_FETCH_HEADERS
             },
-            signal: AbortSignal.timeout(6e3)
+            signal: AbortSignal.timeout(8e3)
           });
           if (res.ok) {
             const data = await res.json();
-            const price = data?.data?.USDT?.quote?.IDR?.price;
-            if (price && typeof price === "number" && price > 0) {
+            const price = Number(data?.data?.USDT?.quote?.IDR?.price);
+            if (this.isValidIdrRate(price)) {
+              this.hasLoggedCmcQuota = false;
+              this.markProviderHealthy("CoinMarketCap");
               const syncRes = this.syncWithCoinMarketCap(price, actorEmail, validityHours);
               return { success: true, rateRecord: syncRes.rateRecord, source: "COINMARKETCAP", cached: false };
             }
+          } else if (res.status === 429 || res.status === 402 || res.status === 403) {
+            this.markProviderFailure("CoinMarketCap", `HTTP ${res.status} Quota/Auth`, 12 * 60 * 60 * 1e3);
+            this.markCmcQuotaExhausted(12 * 60 * 60 * 1e3);
+          } else {
+            this.markProviderFailure("CoinMarketCap", `HTTP ${res.status}`, 10 * 60 * 1e3);
           }
-        } catch (e) {
+        } catch (err) {
+          this.markProviderFailure("CoinMarketCap", err?.message || "CMC fetch error", 10 * 60 * 1e3);
         }
-        try {
-          const res = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=tether&vs_currencies=idr", {
-            signal: AbortSignal.timeout(6e3)
-          });
-          if (res.ok) {
-            const data = await res.json();
-            const price = parseFloat(data?.tether?.idr);
-            if (price && !isNaN(price) && price > 0) {
-              const syncRes = this.syncWithLiveRate(price, "LIVE_API", actorEmail, validityHours, "Disinkronkan dari CoinGecko Public Live Ticker API");
-              return { success: true, rateRecord: syncRes.rateRecord, source: "LIVE_API", cached: false };
-            }
-          }
-        } catch (e) {
-          console.warn("[FxConversionService] CoinGecko live rate fetch failed, trying Open Exchange Rates:", e.message);
-        }
-        try {
-          const res = await fetch("https://open.er-api.com/v6/latest/USD", {
-            signal: AbortSignal.timeout(6e3)
-          });
-          if (res.ok) {
-            const data = await res.json();
-            const price = data?.rates?.IDR;
-            if (price && typeof price === "number" && price > 0) {
-              const syncRes = this.syncWithLiveRate(price, "LIVE_API", actorEmail, validityHours, "Disinkronkan dari Open Exchange Rates live USD/IDR forex API");
-              return { success: true, rateRecord: syncRes.rateRecord, source: "LIVE_API", cached: false };
-            }
-          }
-        } catch (e) {
-          console.warn("[FxConversionService] Open Exchange Rate API fetch failed:", e.message);
-        }
-        return { success: false, error: "Gagal mengambil kurs real live USDT/IDR dari API eksternal." };
+        return null;
       }
       /**
        * Convert spot price using authoritative conversion formula:
@@ -2196,11 +3934,14 @@ var init_BinancePublicFeed = __esm({
         this.name = "Binance Spot Public Stream";
         this.ws = null;
         this.status = "DISCONNECTED";
-        this.symbols = /* @__PURE__ */ new Set(["BTCUSDT", "ETHUSDT"]);
+        this.pinnedSymbols = /* @__PURE__ */ new Set(["USDTIDR"]);
+        this.symbols = /* @__PURE__ */ new Set(["BTCUSDT", "ETHUSDT", "USDTIDR"]);
         this.ticks = /* @__PURE__ */ new Map();
+        this.tickListeners = /* @__PURE__ */ new Set();
         this.reconnectAttempts = 0;
         this.reconnectTimer = null;
         this.pingInterval = null;
+        this.maxLifetimeTimer = null;
         this.primaryUrl = "wss://stream.binance.com:9443/ws";
         this.fallbackUrl = "wss://data-stream.binance.vision/ws";
         this.useFallback = false;
@@ -2212,6 +3953,7 @@ var init_BinancePublicFeed = __esm({
           lastMessageTimestamp: 0,
           avgLatencyMs: 0
         };
+        this.lastUsdtIdrRestPollAt = 0;
         this.seedBaselineTicks();
       }
       seedBaselineTicks() {
@@ -2261,9 +4003,20 @@ var init_BinancePublicFeed = __esm({
             this.metrics.lastHeartbeat = Date.now();
             this.sendSubscriptions();
             this.startHeartbeat();
+            this.schedule24hRefresh();
+            void this.bootstrapUsdtIdrSnapshot(true);
           });
           this.ws.on("message", (data) => {
             this.handleMessage(data);
+          });
+          this.ws.on("ping", (payload) => {
+            this.metrics.lastHeartbeat = Date.now();
+            try {
+              if (this.ws && this.ws.readyState === WebSocket2.OPEN) {
+                this.ws.pong(payload);
+              }
+            } catch {
+            }
           });
           this.ws.on("pong", () => {
             this.metrics.lastHeartbeat = Date.now();
@@ -2291,21 +4044,97 @@ var init_BinancePublicFeed = __esm({
         this.pingInterval = setInterval(() => {
           if (this.ws && this.ws.readyState === WebSocket2.OPEN) {
             this.ws.ping();
+            const usdtTick = this.ticks.get("USDTIDR");
+            if (!usdtTick || Date.now() - usdtTick.receivedAt >= 25e3) {
+              void this.bootstrapUsdtIdrSnapshot(false);
+            }
           }
         }, 15e3);
+        this.pingInterval.unref?.();
+      }
+      /**
+       * Binance Spot WS does not emit an initial bookTicker/trade snapshot on SUBSCRIBE,
+       * and USDTIDR can sit quiet for 30-90s between orderbook/trade changes.
+       * Poll Binance Spot bookTicker on connect and during quiet intervals so USDTIDR stays live.
+       */
+      async bootstrapUsdtIdrSnapshot(force = false) {
+        const now = Date.now();
+        if (!force && now - this.lastUsdtIdrRestPollAt < 2e4) {
+          return this.getTick("USDTIDR");
+        }
+        this.lastUsdtIdrRestPollAt = now;
+        const endpoints = [
+          "https://api.binance.com/api/v3/ticker/bookTicker?symbol=USDTIDR",
+          "https://data-api.binance.vision/api/v3/ticker/bookTicker?symbol=USDTIDR"
+        ];
+        for (const endpoint of endpoints) {
+          try {
+            const res = await fetch(endpoint, {
+              headers: {
+                Accept: "application/json",
+                "User-Agent": "DIMONEX-Market-Aggregator/1.0"
+              },
+              signal: AbortSignal.timeout(5e3)
+            });
+            if (!res.ok) continue;
+            const data = await res.json();
+            const bestBid = parseFloat(data?.bidPrice);
+            const bestAsk = parseFloat(data?.askPrice);
+            const spreadValid = bestBid > 0 && bestAsk >= bestBid && (bestAsk - bestBid) / bestBid <= 0.1;
+            const mid = spreadValid ? parseFloat(((bestBid + bestAsk) / 2).toFixed(2)) : 0;
+            if (spreadValid && mid >= 1e3 && mid <= 1e5) {
+              const ts = Date.now();
+              const tick = {
+                provider: "binance",
+                symbol: "USDTIDR",
+                lastPrice: mid,
+                bestBid,
+                bestAsk,
+                exchangeTimestamp: ts,
+                receivedAt: ts,
+                latencyMs: Math.max(0, ts - now),
+                isFresh: true,
+                isValid: true
+              };
+              this.ticks.set("USDTIDR", tick);
+              this.metrics.lastMessageTimestamp = ts;
+              this.emitTick(tick);
+              return tick;
+            }
+          } catch (err) {
+            this.metrics.lastError = err?.message || this.metrics.lastError;
+          }
+        }
+        return this.getTick("USDTIDR");
+      }
+      schedule24hRefresh() {
+        if (this.maxLifetimeTimer) clearTimeout(this.maxLifetimeTimer);
+        this.maxLifetimeTimer = setTimeout(() => {
+          if (!this.intentionalDisconnect) {
+            void this.reconnect();
+          }
+        }, 23.5 * 60 * 60 * 1e3);
+        this.maxLifetimeTimer.unref?.();
       }
       cleanupSocket() {
         if (this.pingInterval) {
           clearInterval(this.pingInterval);
           this.pingInterval = null;
         }
+        if (this.maxLifetimeTimer) {
+          clearTimeout(this.maxLifetimeTimer);
+          this.maxLifetimeTimer = null;
+        }
         if (this.ws) {
-          this.ws.removeAllListeners();
+          const sock = this.ws;
+          this.ws = null;
+          sock.removeAllListeners();
+          sock.on("error", () => {
+          });
           try {
-            this.ws.terminate();
+            sock.terminate();
           } catch (_) {
           }
-          this.ws = null;
         }
       }
       async disconnect() {
@@ -2335,9 +4164,10 @@ var init_BinancePublicFeed = __esm({
         }
       }
       syncSymbols(nextSymbols) {
-        const desired = new Set(
-          nextSymbols.map((s) => s.trim().toUpperCase()).filter(Boolean)
-        );
+        const desired = /* @__PURE__ */ new Set([
+          ...nextSymbols.map((s) => s.trim().toUpperCase()).filter(Boolean),
+          ...this.pinnedSymbols
+        ]);
         const toAdd = [];
         const toRemove = [];
         for (const sym of desired) {
@@ -2353,6 +4183,20 @@ var init_BinancePublicFeed = __esm({
         if (this.ws && this.ws.readyState === WebSocket2.OPEN) {
           if (toRemove.length > 0) this.sendStreamBatch("UNSUBSCRIBE", toRemove);
           if (toAdd.length > 0) this.sendStreamBatch("SUBSCRIBE", toAdd);
+        }
+      }
+      onTick(listener) {
+        this.tickListeners.add(listener);
+        return () => {
+          this.tickListeners.delete(listener);
+        };
+      }
+      emitTick(tick) {
+        for (const listener of this.tickListeners) {
+          try {
+            listener(tick);
+          } catch {
+          }
         }
       }
       getSubscribedSymbols() {
@@ -2380,20 +4224,38 @@ var init_BinancePublicFeed = __esm({
         const streams = [];
         for (const sym of targetSymbols) {
           const lower = sym.toLowerCase();
-          streams.push(`${lower}@trade`);
-          streams.push(`${lower}@bookTicker`);
+          if (this.pinnedSymbols.has(sym)) {
+            streams.push(`${lower}@depth5@1000ms`);
+            streams.push(`${lower}@bookTicker`);
+            streams.push(`${lower}@ticker`);
+            streams.push(`${lower}@aggTrade`);
+            streams.push(`${lower}@miniTicker`);
+          } else {
+            streams.push(`${lower}@trade`);
+            streams.push(`${lower}@bookTicker`);
+          }
         }
         const chunkSize = 80;
-        for (let i = 0; i < streams.length; i += chunkSize) {
-          const batch = streams.slice(i, i + chunkSize);
-          const payload = {
-            method,
-            params: batch,
-            id: Date.now() + i
+        const totalChunks = Math.ceil(streams.length / chunkSize);
+        for (let c = 0; c < totalChunks; c++) {
+          const batch = streams.slice(c * chunkSize, (c + 1) * chunkSize);
+          const sendBatch = () => {
+            if (!this.ws || this.ws.readyState !== WebSocket2.OPEN) return;
+            const payload = {
+              method,
+              params: batch,
+              id: Date.now() + c
+            };
+            try {
+              this.ws.send(JSON.stringify(payload));
+            } catch (_) {
+            }
           };
-          try {
-            this.ws.send(JSON.stringify(payload));
-          } catch (_) {
+          if (c === 0) {
+            sendBatch();
+          } else {
+            const t = setTimeout(sendBatch, c * 150);
+            t.unref?.();
           }
         }
       }
@@ -2402,16 +4264,46 @@ var init_BinancePublicFeed = __esm({
       }
       handleMessage(data) {
         try {
-          const msg = JSON.parse(data.toString());
+          const raw = JSON.parse(data.toString());
           this.metrics.messagesReceived++;
           const now = Date.now();
           this.metrics.lastMessageTimestamp = now;
-          if (msg.s && msg.b && msg.a) {
+          const streamName = typeof raw?.stream === "string" ? raw.stream : "";
+          const msg = raw?.stream && raw?.data ? raw.data : raw;
+          const streamSymbol = streamName ? streamName.split("@")[0].toUpperCase() : "";
+          if (Array.isArray(msg?.bids) && Array.isArray(msg?.asks) && msg.bids.length > 0 && msg.asks.length > 0) {
+            const symbol = (msg.s || streamSymbol || "USDTIDR").toUpperCase();
+            const bestBid = parseFloat(msg.bids[0][0]);
+            const bestAsk = parseFloat(msg.asks[0][0]);
+            const isSpreadSane = symbol !== "USDTIDR" || bestBid > 0 && (bestAsk - bestBid) / bestBid <= 0.1 && bestBid >= 1e3 && bestAsk <= 1e5;
+            const isBookValid = bestBid > 0 && bestAsk >= bestBid && isSpreadSane;
+            if (isBookValid) {
+              const mid = parseFloat(((bestBid + bestAsk) / 2).toFixed(2));
+              const tick = {
+                provider: "binance",
+                symbol,
+                lastPrice: mid,
+                bestBid,
+                bestAsk,
+                exchangeTimestamp: now,
+                receivedAt: now,
+                latencyMs: 15,
+                isFresh: true,
+                isValid: true
+              };
+              this.ticks.set(symbol, tick);
+              this.emitTick(tick);
+            }
+            return;
+          }
+          if (msg.s && msg.b && msg.a && !msg.e) {
             const symbol = msg.s.toUpperCase();
             const bestBid = parseFloat(msg.b);
             const bestAsk = parseFloat(msg.a);
             const prev = this.ticks.get(symbol);
-            const lastPrice = prev?.lastPrice || (bestBid + bestAsk) / 2;
+            const isSpreadSane = symbol !== "USDTIDR" || bestBid > 0 && (bestAsk - bestBid) / bestBid <= 0.1 && bestBid >= 1e3 && bestAsk <= 1e5;
+            const isBookValid = bestBid > 0 && bestAsk >= bestBid && isSpreadSane;
+            const lastPrice = symbol === "USDTIDR" && isBookValid ? parseFloat(((bestBid + bestAsk) / 2).toFixed(2)) : prev?.lastPrice || (bestBid + bestAsk) / 2;
             const tick = {
               provider: "binance",
               symbol,
@@ -2422,12 +4314,15 @@ var init_BinancePublicFeed = __esm({
               receivedAt: now,
               latencyMs: 10,
               isFresh: true,
-              isValid: bestBid > 0 && bestAsk >= bestBid
+              isValid: isBookValid
             };
-            this.ticks.set(symbol, tick);
+            if (tick.isValid) {
+              this.ticks.set(symbol, tick);
+              this.emitTick(tick);
+            }
             return;
           }
-          if (msg.e === "trade" && msg.s && msg.p) {
+          if ((msg.e === "trade" || msg.e === "aggTrade") && msg.s && msg.p) {
             const symbol = msg.s.toUpperCase();
             const lastPrice = parseFloat(msg.p);
             const exchangeTime = Number(msg.T || msg.E || now);
@@ -2445,7 +4340,61 @@ var init_BinancePublicFeed = __esm({
               isFresh: true,
               isValid: lastPrice > 0
             };
-            this.ticks.set(symbol, tick);
+            if (tick.isValid) {
+              this.ticks.set(symbol, tick);
+              this.emitTick(tick);
+            }
+            return;
+          }
+          if (msg.e === "24hrTicker" && msg.s) {
+            const symbol = msg.s.toUpperCase();
+            const closePrice = parseFloat(msg.c);
+            const bestBid = parseFloat(msg.b);
+            const bestAsk = parseFloat(msg.a);
+            const exchangeTime = Number(msg.E || now);
+            const hasValidBook = bestBid > 0 && bestAsk >= bestBid && (symbol !== "USDTIDR" || (bestAsk - bestBid) / bestBid <= 0.1 && bestBid >= 1e3 && bestAsk <= 1e5);
+            const effectivePrice = symbol === "USDTIDR" && hasValidBook ? parseFloat(((bestBid + bestAsk) / 2).toFixed(2)) : closePrice;
+            if (effectivePrice > 0) {
+              const tick = {
+                provider: "binance",
+                symbol,
+                lastPrice: effectivePrice,
+                bestBid: hasValidBook ? bestBid : effectivePrice,
+                bestAsk: hasValidBook ? bestAsk : effectivePrice,
+                exchangeTimestamp: exchangeTime,
+                receivedAt: now,
+                latencyMs: Math.max(0, now - exchangeTime),
+                isFresh: true,
+                isValid: true
+              };
+              this.ticks.set(symbol, tick);
+              this.emitTick(tick);
+            }
+            return;
+          }
+          if (msg.e === "24hrMiniTicker" && msg.s && msg.c) {
+            const symbol = msg.s.toUpperCase();
+            const closePrice = parseFloat(msg.c);
+            const exchangeTime = Number(msg.E || now);
+            const prev = this.ticks.get(symbol);
+            const hasFreshBook = prev && now - prev.receivedAt < 15e3 && prev.bestBid > 0 && prev.bestAsk >= prev.bestBid;
+            const effectivePrice = symbol === "USDTIDR" && hasFreshBook ? parseFloat(((prev.bestBid + prev.bestAsk) / 2).toFixed(2)) : closePrice;
+            const tick = {
+              provider: "binance",
+              symbol,
+              lastPrice: effectivePrice,
+              bestBid: prev?.bestBid || effectivePrice,
+              bestAsk: prev?.bestAsk || effectivePrice,
+              exchangeTimestamp: exchangeTime,
+              receivedAt: now,
+              latencyMs: Math.max(0, now - exchangeTime),
+              isFresh: true,
+              isValid: effectivePrice > 0
+            };
+            if (tick.isValid) {
+              this.ticks.set(symbol, tick);
+              this.emitTick(tick);
+            }
           }
         } catch (_) {
         }
@@ -2461,6 +4410,7 @@ var init_BinancePublicFeed = __esm({
           this.connect().catch(() => {
           });
         }, backoffMs);
+        this.reconnectTimer.unref?.();
       }
       getConnectionStatus() {
         return this.status;
@@ -2485,8 +4435,9 @@ var init_BinancePublicFeed = __esm({
         const sym = symbol.toUpperCase();
         const tick = this.ticks.get(sym);
         if (!tick) return null;
+        const maxAgeMs = sym === "USDTIDR" ? 12e4 : 15e3;
         const age = Date.now() - tick.receivedAt;
-        const isFresh = age < 15e3;
+        const isFresh = age < maxAgeMs;
         return {
           ...tick,
           isFresh
@@ -2622,6 +4573,7 @@ var init_BybitPublicFeed = __esm({
             }
           }
         }, 15e3);
+        this.pingInterval.unref?.();
       }
       cleanupSocket() {
         if (this.pingInterval) {
@@ -2629,12 +4581,15 @@ var init_BybitPublicFeed = __esm({
           this.pingInterval = null;
         }
         if (this.ws) {
-          this.ws.removeAllListeners();
+          const sock = this.ws;
+          this.ws = null;
+          sock.removeAllListeners();
+          sock.on("error", () => {
+          });
           try {
-            this.ws.terminate();
+            sock.terminate();
           } catch (_) {
           }
-          this.ws = null;
         }
       }
       async disconnect() {
@@ -2798,6 +4753,7 @@ var init_BybitPublicFeed = __esm({
           this.connect().catch(() => {
           });
         }, backoffMs);
+        this.reconnectTimer.unref?.();
       }
       getConnectionStatus() {
         return this.status;
@@ -2871,9 +4827,10 @@ var init_CoinMarketCapFeed = __esm({
           lastMessageTimestamp: Date.now(),
           avgLatencyMs: 0
         };
-        this.apiKey = process.env.CMC_API_KEY || "e16a28cafc354543ab8369dedc2a58c0";
+        this.apiKey = (process.env.CMC_API_KEY || "").trim();
         this.isRateLimitedUntil = 0;
         this.hasLoggedQuotaError = false;
+        this.lastExternalFallbackFetchAt = 0;
         const now = Date.now();
         this.ticks.set("BTCUSDT", {
           provider: "coinmarketcap",
@@ -2923,7 +4880,8 @@ var init_CoinMarketCapFeed = __esm({
             this.fetchQuotes().catch((err) => {
               this.metrics.lastError = err.message;
             });
-          }, 3e4);
+          }, 6e4);
+          this.pollInterval.unref?.();
         } catch (err) {
           this.status = "DEGRADED";
           this.metrics.lastError = err.message;
@@ -2976,14 +4934,18 @@ var init_CoinMarketCapFeed = __esm({
       }
       /**
        * Fetch real quotes directly from CoinMarketCap Pro API.
-       * If the API key exceeds its monthly credit limit (HTTP 429 error code 1010),
-       * smoothly backs off CMC requests for 1 hour and automatically falls back to live CoinGecko & Indodax rates,
-       * completely avoiding console log spam.
+       * If the API key exceeds its monthly credit limit (HTTP 429 error code 1008/1010),
+       * smoothly backs off CMC requests for 12 hours via shared FxConversionService cooldown
+       * and falls back to live Binance/Bybit WS feeds + throttled CoinGecko / Open Exchange Rates.
        */
       async fetchQuotes() {
         const now = Date.now();
         const startTime = now;
-        if (now < this.isRateLimitedUntil) {
+        if (!this.apiKey || now < this.isRateLimitedUntil || fxConversionService.isCmcQuotaExhausted(now)) {
+          if (!this.apiKey && !this.hasLoggedQuotaError) {
+            this.hasLoggedQuotaError = true;
+            this.metrics.lastError = "CMC_API_KEY not configured; using Binance/Bybit/CoinGecko fallback feeds";
+          }
           await this.fetchFallbackQuotes();
           return;
         }
@@ -3004,10 +4966,11 @@ var init_CoinMarketCapFeed = __esm({
           ]);
           if (!resUsd.ok) {
             const errText = await resUsd.text();
-            if (resUsd.status === 429) {
-              this.isRateLimitedUntil = Date.now() + 36e5;
-              if (!this.hasLoggedQuotaError) {
-                console.warn("[CoinMarketCapFeed] CoinMarketCap monthly credit limit reached. Automatically switching to CoinGecko & Indodax live fallback feeds.");
+            if (resUsd.status === 429 || resUsd.status === 402 || resUsd.status === 403) {
+              this.isRateLimitedUntil = Date.now() + 12 * 36e5;
+              const shouldLog = fxConversionService.markCmcQuotaExhausted(12 * 36e5);
+              if (shouldLog && !this.hasLoggedQuotaError) {
+                console.warn("[CoinMarketCapFeed] CoinMarketCap quota limit reached. Automatically switching to live Binance/Bybit/CoinGecko fallback feeds (12h backoff).");
                 this.hasLoggedQuotaError = true;
               }
             }
@@ -3015,10 +4978,11 @@ var init_CoinMarketCapFeed = __esm({
           }
           if (!resIdr.ok) {
             const errText = await resIdr.text();
-            if (resIdr.status === 429) {
-              this.isRateLimitedUntil = Date.now() + 36e5;
-              if (!this.hasLoggedQuotaError) {
-                console.warn("[CoinMarketCapFeed] CoinMarketCap monthly credit limit reached. Automatically switching to CoinGecko & Indodax live fallback feeds.");
+            if (resIdr.status === 429 || resIdr.status === 402 || resIdr.status === 403) {
+              this.isRateLimitedUntil = Date.now() + 12 * 36e5;
+              const shouldLog = fxConversionService.markCmcQuotaExhausted(12 * 36e5);
+              if (shouldLog && !this.hasLoggedQuotaError) {
+                console.warn("[CoinMarketCapFeed] CoinMarketCap quota limit reached. Automatically switching to live Binance/Bybit/CoinGecko fallback feeds (12h backoff).");
                 this.hasLoggedQuotaError = true;
               }
             }
@@ -3154,88 +5118,71 @@ var init_CoinMarketCapFeed = __esm({
         } catch {
         }
         try {
-          const cgRes = await fetch(
-            "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,tether&vs_currencies=usd,idr",
-            { signal: AbortSignal.timeout(6e3) }
-          );
-          if (cgRes.ok) {
-            const cgData = await cgRes.json();
-            if (!this.ticks.get("BTCUSDT")?.lastPrice && cgData.bitcoin?.usd) {
-              const btcPrice = parseFloat(cgData.bitcoin.usd);
-              const spread = btcPrice * 1e-4;
-              this.ticks.set("BTCUSDT", {
-                provider: "coinmarketcap",
-                symbol: "BTCUSDT",
-                lastPrice: parseFloat(btcPrice.toFixed(2)),
-                bestBid: parseFloat((btcPrice - spread).toFixed(2)),
-                bestAsk: parseFloat((btcPrice + spread).toFixed(2)),
-                exchangeTimestamp: now,
-                receivedAt: now,
-                latencyMs: 45,
-                isFresh: true,
-                isValid: true
-              });
-              updatedTicks++;
-            }
-            if (!this.ticks.get("ETHUSDT")?.lastPrice && cgData.ethereum?.usd) {
-              const ethPrice = parseFloat(cgData.ethereum.usd);
-              const spread = ethPrice * 1e-4;
-              this.ticks.set("ETHUSDT", {
-                provider: "coinmarketcap",
-                symbol: "ETHUSDT",
-                lastPrice: parseFloat(ethPrice.toFixed(2)),
-                bestBid: parseFloat((ethPrice - spread).toFixed(2)),
-                bestAsk: parseFloat((ethPrice + spread).toFixed(2)),
-                exchangeTimestamp: now,
-                receivedAt: now,
-                latencyMs: 45,
-                isFresh: true,
-                isValid: true
-              });
-              updatedTicks++;
-            }
-            if (cgData.tether?.idr) {
-              const usdtIdr = parseFloat(cgData.tether.idr);
-              const spread = usdtIdr * 2e-4;
-              this.ticks.set("USDTIDR", {
-                provider: "coinmarketcap",
-                symbol: "USDTIDR",
-                lastPrice: parseFloat(usdtIdr.toFixed(2)),
-                bestBid: parseFloat((usdtIdr - spread).toFixed(2)),
-                bestAsk: parseFloat((usdtIdr + spread).toFixed(2)),
-                exchangeTimestamp: now,
-                receivedAt: now,
-                latencyMs: 45,
-                isFresh: true,
-                isValid: true
-              });
-              fxConversionService.syncWithLiveRate(usdtIdr, "LIVE_API", "coingecko-feed@dimonex.id", 6, "Sinkronisasi kurs USDT/IDR dari CoinGecko live API");
-              updatedTicks++;
-            }
+          const fxResult = await fxConversionService.fetchAndSyncLiveRate("cmc-fallback@dimonex.id", 6, false);
+          const fxRate = fxResult.rateRecord?.rate || fxConversionService.getCurrentRate().rate;
+          if (fxRate > 0 && fxConversionService.getCurrentRate().source !== "SYSTEM_DEFAULT") {
+            const spread = fxRate * 2e-4;
+            this.ticks.set("USDTIDR", {
+              provider: "coinmarketcap",
+              symbol: "USDTIDR",
+              lastPrice: parseFloat(fxRate.toFixed(2)),
+              bestBid: parseFloat((fxRate - spread).toFixed(2)),
+              bestAsk: parseFloat((fxRate + spread).toFixed(2)),
+              exchangeTimestamp: now,
+              receivedAt: now,
+              latencyMs: 40,
+              isFresh: true,
+              isValid: true
+            });
+            updatedTicks++;
           }
         } catch {
         }
-        if (!this.ticks.get("USDTIDR")?.lastPrice || now - (this.ticks.get("USDTIDR")?.receivedAt || 0) > 3e5) {
+        const needsSpotCryptoFallback = (!this.ticks.get("BTCUSDT")?.lastPrice || !this.ticks.get("ETHUSDT")?.lastPrice) && now - this.lastExternalFallbackFetchAt >= 15 * 60 * 1e3;
+        if (needsSpotCryptoFallback) {
+          this.lastExternalFallbackFetchAt = now;
           try {
-            const forexRes = await fetch("https://open.er-api.com/v6/latest/USD", { signal: AbortSignal.timeout(5e3) });
-            if (forexRes.ok) {
-              const forexData = await forexRes.json();
-              const rate = parseFloat(forexData?.rates?.IDR);
-              if (rate > 0) {
-                const spread = rate * 2e-4;
-                this.ticks.set("USDTIDR", {
+            const cgRes = await fetch(
+              "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum&vs_currencies=usd",
+              {
+                headers: { Accept: "application/json", "User-Agent": "DIMONEX-FX-Engine/1.0" },
+                signal: AbortSignal.timeout(8e3)
+              }
+            );
+            if (cgRes.ok) {
+              const cgData = await cgRes.json();
+              if (!this.ticks.get("BTCUSDT")?.lastPrice && cgData.bitcoin?.usd) {
+                const btcPrice = parseFloat(cgData.bitcoin.usd);
+                const spread = btcPrice * 1e-4;
+                this.ticks.set("BTCUSDT", {
                   provider: "coinmarketcap",
-                  symbol: "USDTIDR",
-                  lastPrice: parseFloat(rate.toFixed(2)),
-                  bestBid: parseFloat((rate - spread).toFixed(2)),
-                  bestAsk: parseFloat((rate + spread).toFixed(2)),
+                  symbol: "BTCUSDT",
+                  lastPrice: parseFloat(btcPrice.toFixed(2)),
+                  bestBid: parseFloat((btcPrice - spread).toFixed(2)),
+                  bestAsk: parseFloat((btcPrice + spread).toFixed(2)),
                   exchangeTimestamp: now,
                   receivedAt: now,
-                  latencyMs: 40,
+                  latencyMs: 45,
                   isFresh: true,
                   isValid: true
                 });
-                fxConversionService.syncWithLiveRate(rate, "LIVE_API", "forex-feed@dimonex.id", 6, "Sinkronisasi kurs USDT/IDR dari Open Forex API");
+                updatedTicks++;
+              }
+              if (!this.ticks.get("ETHUSDT")?.lastPrice && cgData.ethereum?.usd) {
+                const ethPrice = parseFloat(cgData.ethereum.usd);
+                const spread = ethPrice * 1e-4;
+                this.ticks.set("ETHUSDT", {
+                  provider: "coinmarketcap",
+                  symbol: "ETHUSDT",
+                  lastPrice: parseFloat(ethPrice.toFixed(2)),
+                  bestBid: parseFloat((ethPrice - spread).toFixed(2)),
+                  bestAsk: parseFloat((ethPrice + spread).toFixed(2)),
+                  exchangeTimestamp: now,
+                  receivedAt: now,
+                  latencyMs: 45,
+                  isFresh: true,
+                  isValid: true
+                });
                 updatedTicks++;
               }
             }
@@ -3351,6 +5298,41 @@ var init_PriceAggregatorService = __esm({
         this.binance = new BinancePublicFeed();
         this.bybit = new BybitPublicFeed();
         this.cmc = new CoinMarketCapFeed();
+        const toFxTickInfo = (tick) => {
+          if (!tick) {
+            return {
+              rate: 0,
+              receivedAt: 0,
+              isFresh: false,
+              isValid: false,
+              wsStatus: this.binance.getConnectionStatus(),
+              lastError: this.binance.getMetrics().lastError
+            };
+          }
+          const mid = tick.bestBid > 0 && tick.bestAsk >= tick.bestBid ? parseFloat(((tick.bestBid + tick.bestAsk) / 2).toFixed(2)) : tick.lastPrice;
+          return {
+            rate: mid,
+            bestBid: tick.bestBid,
+            bestAsk: tick.bestAsk,
+            receivedAt: tick.receivedAt,
+            isFresh: tick.isFresh,
+            isValid: tick.isValid && mid > 0,
+            wsStatus: this.binance.getConnectionStatus(),
+            lastError: this.binance.getMetrics().lastError
+          };
+        };
+        fxConversionService.registerBinanceWsFxProvider(
+          () => toFxTickInfo(this.binance.getTick("USDTIDR")),
+          async () => toFxTickInfo(await this.binance.bootstrapUsdtIdrSnapshot(true))
+        );
+        this.binance.onTick((tick) => {
+          if (tick.symbol === "USDTIDR" && tick.isValid) {
+            const mid = tick.bestBid > 0 && tick.bestAsk >= tick.bestBid ? parseFloat(((tick.bestBid + tick.bestAsk) / 2).toFixed(2)) : tick.lastPrice;
+            if (mid > 0) {
+              fxConversionService.ingestBinanceWsTick(mid, tick.receivedAt);
+            }
+          }
+        });
         this.binance.connect().catch(() => {
         });
         this.bybit.connect().catch(() => {
@@ -3766,18 +5748,28 @@ var init_PriceAggregatorService = __esm({
           fxRate: fxConversionService.getCurrentRate()
         };
       }
+      async shutdown() {
+        await Promise.allSettled([
+          this.binance.disconnect(),
+          this.bybit.disconnect(),
+          this.cmc.disconnect()
+        ]);
+      }
     };
     priceAggregatorService = new PriceAggregatorService();
   }
 });
 
 // server/serverApp.ts
+import "dotenv/config";
 import express from "express";
 import http from "http";
 import { WebSocketServer as WebSocketServer2 } from "ws";
 import { createServer as createViteServer } from "vite";
 import path6 from "path";
 import fs7 from "fs";
+import dns2 from "node:dns";
+import zlib from "node:zlib";
 
 // server/routes/auth.ts
 import { Router } from "express";
@@ -3792,6 +5784,7 @@ import crypto3 from "crypto";
 
 // server/ledger/LedgerService.ts
 init_database();
+init_postgresStore();
 import crypto2 from "crypto";
 var LedgerService = class {
   /**
@@ -3878,7 +5871,11 @@ var LedgerService = class {
     };
     db.journalTransactions.set(journal.id, journal);
     db.journalIdempotencyIndex.set(req.idempotencyKey, journal.id);
+    postgresStore.enqueueJournalTransaction(journal);
     db.ledgerEntries.push(...createdEntries);
+    for (const entry of createdEntries) {
+      postgresStore.enqueueLedgerEntry(entry);
+    }
     db.scheduleSave();
     return { journal, entries: createdEntries };
   }
@@ -3909,10 +5906,13 @@ var LedgerService = class {
     });
   }
   /**
-   * Lock balance for placing a new order.
-   * Moves amount from BalanceAvailable to BalanceLocked.
+   * Lock balance for placing a new order or withdrawal.
+   * Moves amount from BalanceAvailable to BalanceLocked and enqueues PG persistence.
    */
   static lockBalance(userId, currency, amountUnits) {
+    if (amountUnits <= 0n) {
+      throw new Error(`Lock amount must be strictly positive: got ${amountUnits}`);
+    }
     const userAcc = db.createOrGetAccount(userId, currency);
     const avail = BigInt(userAcc.balanceAvailable);
     const locked = BigInt(userAcc.balanceLocked);
@@ -3923,13 +5923,15 @@ var LedgerService = class {
     userAcc.balanceLocked = (locked + amountUnits).toString();
     userAcc.version += 1;
     userAcc.updatedAt = Date.now();
+    db.ledgerAccounts.set(userAcc.id, userAcc);
     db.scheduleSave();
   }
   /**
    * Unlock balance when cancelling an order or after remaining IOC.
-   * Moves amount from BalanceLocked back to BalanceAvailable.
+   * Moves amount from BalanceLocked back to BalanceAvailable and enqueues PG persistence.
    */
   static unlockBalance(userId, currency, amountUnits) {
+    if (amountUnits <= 0n) return;
     const userAcc = db.createOrGetAccount(userId, currency);
     const avail = BigInt(userAcc.balanceAvailable);
     const locked = BigInt(userAcc.balanceLocked);
@@ -3940,6 +5942,7 @@ var LedgerService = class {
     userAcc.balanceLocked = (locked - amountUnits).toString();
     userAcc.version += 1;
     userAcc.updatedAt = Date.now();
+    db.ledgerAccounts.set(userAcc.id, userAcc);
     db.scheduleSave();
   }
   static unlockBalanceUpToLocked(userId, currency, amountUnits) {
@@ -3953,7 +5956,89 @@ var LedgerService = class {
     return toUnlock;
   }
   /**
-   * Settle a trade match between Maker and Taker atomically.
+   * Settle a completed withdrawal by consuming locked funds and crediting external hot wallet clearing.
+   */
+  static settleLockedWithdrawal(params) {
+    const { userId, currency, amountUnits, referenceId, idempotencyKey, description } = params;
+    if (amountUnits <= 0n) throw new Error("Withdrawal amount must be positive");
+    if (db.journalIdempotencyIndex.has(idempotencyKey)) return;
+    const userAcc = db.createOrGetAccount(userId, currency);
+    const hotWalletAcc = db.createOrGetAccount(SYSTEM_HOT_WALLET_ID, currency);
+    const locked = BigInt(userAcc.balanceLocked);
+    if (locked < amountUnits) {
+      throw new Error(`Insufficient locked balance for withdrawal settlement: locked ${locked}, required ${amountUnits} ${currency}`);
+    }
+    const now = Date.now();
+    userAcc.balanceLocked = (locked - amountUnits).toString();
+    userAcc.version += 1;
+    userAcc.updatedAt = now;
+    hotWalletAcc.balanceAvailable = (BigInt(hotWalletAcc.balanceAvailable) + amountUnits).toString();
+    hotWalletAcc.version += 1;
+    hotWalletAcc.updatedAt = now;
+    db.ledgerAccounts.set(userAcc.id, userAcc);
+    db.ledgerAccounts.set(hotWalletAcc.id, hotWalletAcc);
+    const journalId = crypto2.randomUUID();
+    const journal = {
+      id: journalId,
+      idempotencyKey,
+      txType: "WITHDRAW",
+      referenceId,
+      description: description || `Withdrawal settled ${amountUnits} ${currency} for user ${userId}`,
+      createdAt: now
+    };
+    const entries = [
+      {
+        id: crypto2.randomUUID(),
+        journalId,
+        accountId: userAcc.id,
+        entryType: "DEBIT",
+        amount: amountUnits.toString(),
+        balanceAfter: (BigInt(userAcc.balanceAvailable) + BigInt(userAcc.balanceLocked)).toString(),
+        createdAt: now
+      },
+      {
+        id: crypto2.randomUUID(),
+        journalId,
+        accountId: hotWalletAcc.id,
+        entryType: "CREDIT",
+        amount: amountUnits.toString(),
+        balanceAfter: (BigInt(hotWalletAcc.balanceAvailable) + BigInt(hotWalletAcc.balanceLocked)).toString(),
+        createdAt: now
+      }
+    ];
+    db.journalTransactions.set(journal.id, journal);
+    db.journalIdempotencyIndex.set(idempotencyKey, journal.id);
+    postgresStore.enqueueJournalTransaction(journal);
+    db.ledgerEntries.push(...entries);
+    for (const entry of entries) {
+      postgresStore.enqueueLedgerEntry(entry);
+    }
+    db.scheduleSave();
+  }
+  /**
+   * Refund a rejected/failed withdrawal from balanceLocked back to balanceAvailable.
+   */
+  static refundLockedWithdrawal(params) {
+    const { userId, currency, amountUnits, referenceId, idempotencyKey, description } = params;
+    if (amountUnits <= 0n) throw new Error("Refund amount must be positive");
+    if (db.journalIdempotencyIndex.has(idempotencyKey)) return;
+    this.unlockBalanceUpToLocked(userId, currency, amountUnits);
+    const now = Date.now();
+    const journal = {
+      id: crypto2.randomUUID(),
+      idempotencyKey,
+      txType: "ORDER_UNLOCK",
+      referenceId,
+      description: description || `Withdrawal rejected/refunded ${amountUnits} ${currency} for user ${userId}`,
+      createdAt: now
+    };
+    db.journalTransactions.set(journal.id, journal);
+    db.journalIdempotencyIndex.set(idempotencyKey, journal.id);
+    postgresStore.enqueueJournalTransaction(journal);
+    db.scheduleSave();
+  }
+  /**
+   * Settle a trade match between Maker and Taker atomically with snapshot rollback and immutable LedgerEntry logs.
    */
   static settleTrade(params) {
     const {
@@ -3970,134 +6055,175 @@ var LedgerService = class {
       makerLockedSliceUnits,
       takerLockedSliceUnits
     } = params;
+    const idempKey = `trade-settle-${tradeId}`;
+    if (db.journalIdempotencyIndex.has(idempKey)) {
+      return;
+    }
     const makerBaseAcc = db.createOrGetAccount(makerUserId, baseCurrency);
     const makerQuoteAcc = db.createOrGetAccount(makerUserId, quoteCurrency);
     const takerBaseAcc = db.createOrGetAccount(takerUserId, baseCurrency);
     const takerQuoteAcc = db.createOrGetAccount(takerUserId, quoteCurrency);
     const feeQuoteAcc = db.createOrGetAccount(SYSTEM_FEE_ID, quoteCurrency);
-    if (makerSide === "BUY") {
-      const makerQuoteLocked = BigInt(makerQuoteAcc.balanceLocked);
-      const totalMakerCost = quoteVolumeUnits + makerFeeUnits;
-      if (makerLockedSliceUnits !== void 0) {
-        const releaseFromLocked = makerLockedSliceUnits <= makerQuoteLocked ? makerLockedSliceUnits : makerQuoteLocked;
-        makerQuoteAcc.balanceLocked = (makerQuoteLocked - releaseFromLocked).toString();
-        if (releaseFromLocked >= totalMakerCost) {
-          const refund = releaseFromLocked - totalMakerCost;
-          if (refund > 0n) {
-            makerQuoteAcc.balanceAvailable = (BigInt(makerQuoteAcc.balanceAvailable) + refund).toString();
+    const uniqueAccounts = Array.from(
+      /* @__PURE__ */ new Set([makerBaseAcc, makerQuoteAcc, takerBaseAcc, takerQuoteAcc, feeQuoteAcc])
+    );
+    const snapshots = uniqueAccounts.map((acc) => ({
+      acc,
+      balanceAvailable: acc.balanceAvailable,
+      balanceLocked: acc.balanceLocked,
+      totalBefore: BigInt(acc.balanceAvailable) + BigInt(acc.balanceLocked),
+      version: acc.version,
+      updatedAt: acc.updatedAt
+    }));
+    try {
+      if (makerSide === "BUY") {
+        const makerQuoteLocked = BigInt(makerQuoteAcc.balanceLocked);
+        const totalMakerCost = quoteVolumeUnits + makerFeeUnits;
+        if (makerLockedSliceUnits !== void 0) {
+          const releaseFromLocked = makerLockedSliceUnits <= makerQuoteLocked ? makerLockedSliceUnits : makerQuoteLocked;
+          makerQuoteAcc.balanceLocked = (makerQuoteLocked - releaseFromLocked).toString();
+          if (releaseFromLocked >= totalMakerCost) {
+            const refund = releaseFromLocked - totalMakerCost;
+            if (refund > 0n) {
+              makerQuoteAcc.balanceAvailable = (BigInt(makerQuoteAcc.balanceAvailable) + refund).toString();
+            }
+          } else {
+            const shortfall = totalMakerCost - releaseFromLocked;
+            const makerAvail = BigInt(makerQuoteAcc.balanceAvailable);
+            if (makerAvail >= shortfall) {
+              makerQuoteAcc.balanceAvailable = (makerAvail - shortfall).toString();
+            } else {
+              const remLocked = BigInt(makerQuoteAcc.balanceLocked);
+              if (makerAvail + remLocked >= shortfall) {
+                makerQuoteAcc.balanceAvailable = "0";
+                makerQuoteAcc.balanceLocked = (remLocked - (shortfall - makerAvail)).toString();
+              } else {
+                throw new Error("Maker insufficient quote balance during trade settlement");
+              }
+            }
           }
         } else {
-          const shortfall = totalMakerCost - releaseFromLocked;
-          const makerAvail = BigInt(makerQuoteAcc.balanceAvailable);
-          if (makerAvail >= shortfall) {
-            makerQuoteAcc.balanceAvailable = (makerAvail - shortfall).toString();
-          } else {
-            const remLocked = BigInt(makerQuoteAcc.balanceLocked);
-            if (makerAvail + remLocked >= shortfall) {
-              makerQuoteAcc.balanceAvailable = "0";
-              makerQuoteAcc.balanceLocked = (remLocked - (shortfall - makerAvail)).toString();
-            } else {
-              throw new Error("Maker insufficient quote balance during trade settlement");
+          if (makerQuoteLocked < quoteVolumeUnits) {
+            throw new Error("Maker locked quote balance underflow during trade settlement");
+          }
+          makerQuoteAcc.balanceLocked = (makerQuoteLocked - quoteVolumeUnits).toString();
+          if (makerFeeUnits > 0n) {
+            const makerAvail = BigInt(makerQuoteAcc.balanceAvailable);
+            if (makerAvail >= makerFeeUnits) {
+              makerQuoteAcc.balanceAvailable = (makerAvail - makerFeeUnits).toString();
             }
           }
         }
-      } else {
-        if (makerQuoteLocked < quoteVolumeUnits) {
-          throw new Error("Maker locked quote balance underflow during trade settlement");
-        }
-        makerQuoteAcc.balanceLocked = (makerQuoteLocked - quoteVolumeUnits).toString();
-        if (makerFeeUnits > 0n) {
-          const makerAvail = BigInt(makerQuoteAcc.balanceAvailable);
-          if (makerAvail >= makerFeeUnits) {
-            makerQuoteAcc.balanceAvailable = (makerAvail - makerFeeUnits).toString();
+        const takerBaseLocked = BigInt(takerBaseAcc.balanceLocked);
+        if (takerBaseLocked >= matchQuantityUnits) {
+          takerBaseAcc.balanceLocked = (takerBaseLocked - matchQuantityUnits).toString();
+        } else {
+          const rem = matchQuantityUnits - takerBaseLocked;
+          const takerBaseAvail = BigInt(takerBaseAcc.balanceAvailable);
+          if (takerBaseAvail < rem) {
+            throw new Error("Taker insufficient base balance");
           }
+          takerBaseAcc.balanceLocked = "0";
+          takerBaseAcc.balanceAvailable = (takerBaseAvail - rem).toString();
         }
-      }
-      const takerBaseLocked = BigInt(takerBaseAcc.balanceLocked);
-      if (takerBaseLocked >= matchQuantityUnits) {
-        takerBaseAcc.balanceLocked = (takerBaseLocked - matchQuantityUnits).toString();
+        makerBaseAcc.balanceAvailable = (BigInt(makerBaseAcc.balanceAvailable) + matchQuantityUnits).toString();
+        const netTakerQuote = quoteVolumeUnits > takerFeeUnits ? quoteVolumeUnits - takerFeeUnits : 0n;
+        if (netTakerQuote > 0n) {
+          takerQuoteAcc.balanceAvailable = (BigInt(takerQuoteAcc.balanceAvailable) + netTakerQuote).toString();
+        }
+        const totalFee = makerFeeUnits + takerFeeUnits;
+        if (totalFee > 0n) {
+          feeQuoteAcc.balanceAvailable = (BigInt(feeQuoteAcc.balanceAvailable) + totalFee).toString();
+        }
       } else {
-        const rem = matchQuantityUnits - takerBaseLocked;
-        const takerBaseAvail = BigInt(takerBaseAcc.balanceAvailable);
-        if (takerBaseAvail < rem) {
-          throw new Error("Taker insufficient base balance");
+        const makerBaseLocked = BigInt(makerBaseAcc.balanceLocked);
+        if (makerBaseLocked < matchQuantityUnits) {
+          throw new Error("Maker locked base balance underflow during settlement");
         }
-        takerBaseAcc.balanceLocked = "0";
-        takerBaseAcc.balanceAvailable = (takerBaseAvail - rem).toString();
-      }
-      makerBaseAcc.balanceAvailable = (BigInt(makerBaseAcc.balanceAvailable) + matchQuantityUnits).toString();
-      const netTakerQuote = quoteVolumeUnits > takerFeeUnits ? quoteVolumeUnits - takerFeeUnits : 0n;
-      if (netTakerQuote > 0n) {
-        takerQuoteAcc.balanceAvailable = (BigInt(takerQuoteAcc.balanceAvailable) + netTakerQuote).toString();
-      }
-      const totalFee = makerFeeUnits + takerFeeUnits;
-      if (totalFee > 0n) {
-        feeQuoteAcc.balanceAvailable = (BigInt(feeQuoteAcc.balanceAvailable) + totalFee).toString();
-      }
-    } else {
-      const makerBaseLocked = BigInt(makerBaseAcc.balanceLocked);
-      if (makerBaseLocked < matchQuantityUnits) {
-        throw new Error("Maker locked base balance underflow during settlement");
-      }
-      makerBaseAcc.balanceLocked = (makerBaseLocked - matchQuantityUnits).toString();
-      takerBaseAcc.balanceAvailable = (BigInt(takerBaseAcc.balanceAvailable) + matchQuantityUnits).toString();
-      const totalTakerCost = quoteVolumeUnits + takerFeeUnits;
-      const takerLocked = BigInt(takerQuoteAcc.balanceLocked);
-      if (takerLockedSliceUnits !== void 0) {
-        const releaseFromLocked = takerLockedSliceUnits <= takerLocked ? takerLockedSliceUnits : takerLocked;
-        takerQuoteAcc.balanceLocked = (takerLocked - releaseFromLocked).toString();
-        if (releaseFromLocked >= totalTakerCost) {
-          const refund = releaseFromLocked - totalTakerCost;
-          if (refund > 0n) {
-            takerQuoteAcc.balanceAvailable = (BigInt(takerQuoteAcc.balanceAvailable) + refund).toString();
+        makerBaseAcc.balanceLocked = (makerBaseLocked - matchQuantityUnits).toString();
+        takerBaseAcc.balanceAvailable = (BigInt(takerBaseAcc.balanceAvailable) + matchQuantityUnits).toString();
+        const totalTakerCost = quoteVolumeUnits + takerFeeUnits;
+        const takerLocked = BigInt(takerQuoteAcc.balanceLocked);
+        if (takerLockedSliceUnits !== void 0) {
+          const releaseFromLocked = takerLockedSliceUnits <= takerLocked ? takerLockedSliceUnits : takerLocked;
+          takerQuoteAcc.balanceLocked = (takerLocked - releaseFromLocked).toString();
+          if (releaseFromLocked >= totalTakerCost) {
+            const refund = releaseFromLocked - totalTakerCost;
+            if (refund > 0n) {
+              takerQuoteAcc.balanceAvailable = (BigInt(takerQuoteAcc.balanceAvailable) + refund).toString();
+            }
+          } else {
+            const shortfall = totalTakerCost - releaseFromLocked;
+            const takerQuoteAvail = BigInt(takerQuoteAcc.balanceAvailable);
+            if (takerQuoteAvail >= shortfall) {
+              takerQuoteAcc.balanceAvailable = (takerQuoteAvail - shortfall).toString();
+            } else {
+              const remLocked = BigInt(takerQuoteAcc.balanceLocked);
+              if (takerQuoteAvail + remLocked >= shortfall) {
+                takerQuoteAcc.balanceAvailable = "0";
+                takerQuoteAcc.balanceLocked = (remLocked - (shortfall - takerQuoteAvail)).toString();
+              } else {
+                throw new Error("Taker insufficient quote balance during settlement");
+              }
+            }
           }
         } else {
-          const shortfall = totalTakerCost - releaseFromLocked;
-          const takerQuoteAvail = BigInt(takerQuoteAcc.balanceAvailable);
-          if (takerQuoteAvail >= shortfall) {
-            takerQuoteAcc.balanceAvailable = (takerQuoteAvail - shortfall).toString();
+          if (takerLocked >= totalTakerCost) {
+            takerQuoteAcc.balanceLocked = (takerLocked - totalTakerCost).toString();
           } else {
-            const remLocked = BigInt(takerQuoteAcc.balanceLocked);
-            if (takerQuoteAvail + remLocked >= shortfall) {
-              takerQuoteAcc.balanceAvailable = "0";
-              takerQuoteAcc.balanceLocked = (remLocked - (shortfall - takerQuoteAvail)).toString();
-            } else {
+            const rem = totalTakerCost - takerLocked;
+            const takerQuoteAvail = BigInt(takerQuoteAcc.balanceAvailable);
+            if (takerQuoteAvail < rem) {
               throw new Error("Taker insufficient quote balance during settlement");
             }
+            takerQuoteAcc.balanceLocked = "0";
+            takerQuoteAcc.balanceAvailable = (takerQuoteAvail - rem).toString();
           }
         }
-      } else {
-        if (takerLocked >= totalTakerCost) {
-          takerQuoteAcc.balanceLocked = (takerLocked - totalTakerCost).toString();
-        } else {
-          const rem = totalTakerCost - takerLocked;
-          const takerQuoteAvail = BigInt(takerQuoteAcc.balanceAvailable);
-          if (takerQuoteAvail < rem) {
-            throw new Error("Taker insufficient quote balance during settlement");
-          }
-          takerQuoteAcc.balanceLocked = "0";
-          takerQuoteAcc.balanceAvailable = (takerQuoteAvail - rem).toString();
+        const netMakerQuote = quoteVolumeUnits > makerFeeUnits ? quoteVolumeUnits - makerFeeUnits : 0n;
+        if (netMakerQuote > 0n) {
+          makerQuoteAcc.balanceAvailable = (BigInt(makerQuoteAcc.balanceAvailable) + netMakerQuote).toString();
+        }
+        const totalFee = makerFeeUnits + takerFeeUnits;
+        if (totalFee > 0n) {
+          feeQuoteAcc.balanceAvailable = (BigInt(feeQuoteAcc.balanceAvailable) + totalFee).toString();
         }
       }
-      const netMakerQuote = quoteVolumeUnits > makerFeeUnits ? quoteVolumeUnits - makerFeeUnits : 0n;
-      if (netMakerQuote > 0n) {
-        makerQuoteAcc.balanceAvailable = (BigInt(makerQuoteAcc.balanceAvailable) + netMakerQuote).toString();
+    } catch (err) {
+      for (const snap of snapshots) {
+        snap.acc.balanceAvailable = snap.balanceAvailable;
+        snap.acc.balanceLocked = snap.balanceLocked;
+        snap.acc.version = snap.version;
+        snap.acc.updatedAt = snap.updatedAt;
       }
-      const totalFee = makerFeeUnits + takerFeeUnits;
-      if (totalFee > 0n) {
-        feeQuoteAcc.balanceAvailable = (BigInt(feeQuoteAcc.balanceAvailable) + totalFee).toString();
-      }
+      throw err;
     }
     const now = Date.now();
-    const uniqueAccounts = /* @__PURE__ */ new Set([makerBaseAcc, makerQuoteAcc, takerBaseAcc, takerQuoteAcc, feeQuoteAcc]);
-    uniqueAccounts.forEach((acc) => {
+    const journalId = crypto2.randomUUID();
+    const createdEntries = [];
+    for (const snap of snapshots) {
+      const acc = snap.acc;
       acc.version += 1;
       acc.updatedAt = now;
-    });
-    const journalId = crypto2.randomUUID();
+      db.ledgerAccounts.set(acc.id, acc);
+      const totalAfter = BigInt(acc.balanceAvailable) + BigInt(acc.balanceLocked);
+      const netDelta = totalAfter - snap.totalBefore;
+      if (netDelta !== 0n) {
+        const entry = {
+          id: crypto2.randomUUID(),
+          journalId,
+          accountId: acc.id,
+          entryType: netDelta > 0n ? "CREDIT" : "DEBIT",
+          amount: (netDelta > 0n ? netDelta : -netDelta).toString(),
+          balanceAfter: totalAfter.toString(),
+          createdAt: now
+        };
+        createdEntries.push(entry);
+      }
+    }
     const journal = {
       id: journalId,
-      idempotencyKey: `trade-settle-${tradeId}`,
+      idempotencyKey: idempKey,
       txType: "TRADE_SETTLEMENT",
       referenceId: tradeId,
       description: `Trade settlement ${matchQuantityUnits} units @ ${params.matchPriceUnits}`,
@@ -4105,6 +6231,13 @@ var LedgerService = class {
     };
     db.journalTransactions.set(journal.id, journal);
     db.journalIdempotencyIndex.set(journal.idempotencyKey, journal.id);
+    postgresStore.enqueueJournalTransaction(journal);
+    if (createdEntries.length > 0) {
+      db.ledgerEntries.push(...createdEntries);
+      for (const entry of createdEntries) {
+        postgresStore.enqueueLedgerEntry(entry);
+      }
+    }
   }
   /**
    * Verify mathematical balance consistency across all accounts in the exchange.
@@ -5742,7 +7875,17 @@ var vipRewardsService = new VipRewardsService();
 
 // server/auth/AuthService.ts
 var BASE32_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-var SESSION_SECRET = process.env.SESSION_SECRET || "dimonex-stateless-hmac-secret-v1-production-2026";
+var SESSION_SECRET = (() => {
+  const configured = (process.env.SESSION_SECRET || "").trim();
+  if (configured.length >= 32) return configured;
+  if (process.env.NODE_ENV === "production") {
+    console.warn("[DIMONEX Auth] WARNING: SESSION_SECRET is unset or <32 chars; generating ephemeral runtime key (tokens will not survive restarts).");
+  }
+  return configured || crypto4.randomBytes(32).toString("hex");
+})();
+function getSessionSigningKey() {
+  return SESSION_SECRET;
+}
 var BLOCKED_REGISTRATION_DOMAINS = [
   "forexzig.com",
   ...process.env.BLOCKED_EMAIL_DOMAINS ? process.env.BLOCKED_EMAIL_DOMAINS.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean) : []
@@ -5755,6 +7898,60 @@ var BlockedEmailDomainError = class extends Error {
   }
 };
 var AuthService = class {
+  static {
+    // Bounded token revocation cache (sha256(token) -> expiresAtMs)
+    this.revokedTokens = /* @__PURE__ */ new Map();
+  }
+  static hashTokenForRevocation(token) {
+    return crypto4.createHash("sha256").update(token).digest("hex");
+  }
+  static pruneRevokedTokens(now = Date.now()) {
+    for (const [hash, exp] of this.revokedTokens.entries()) {
+      if (exp <= now) {
+        this.revokedTokens.delete(hash);
+      }
+    }
+    if (this.revokedTokens.size > 1e4) {
+      const overflow = this.revokedTokens.size - 1e4;
+      let removed = 0;
+      for (const key of this.revokedTokens.keys()) {
+        this.revokedTokens.delete(key);
+        removed++;
+        if (removed >= overflow) break;
+      }
+    }
+  }
+  static revokeToken(token, expiresAtMs) {
+    if (!token || typeof token !== "string") return;
+    let exp = expiresAtMs || Date.now() + 14 * 24 * 3600 * 1e3;
+    if (!expiresAtMs && token.includes(".")) {
+      const parts = token.split(".");
+      if (parts.length === 2) {
+        try {
+          const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf-8"));
+          if (payload && typeof payload.exp === "number" && Number.isFinite(payload.exp)) {
+            exp = payload.exp;
+          }
+        } catch {
+        }
+      }
+    }
+    if (this.revokedTokens.size > 1e3) {
+      this.pruneRevokedTokens();
+    }
+    this.revokedTokens.set(this.hashTokenForRevocation(token), exp);
+  }
+  static isTokenRevoked(token) {
+    if (!token || typeof token !== "string") return false;
+    const hash = this.hashTokenForRevocation(token);
+    const exp = this.revokedTokens.get(hash);
+    if (!exp) return false;
+    if (exp <= Date.now()) {
+      this.revokedTokens.delete(hash);
+      return false;
+    }
+    return true;
+  }
   /**
    * Check whether an email belongs to a blocked domain or its subdomains.
    */
@@ -5937,17 +8134,30 @@ var AuthService = class {
       throw new Error(`Akun terkunci sementara karena percobaan gagal berulang. Coba lagi dalam ${waitMinutes} menit.`);
     }
     const computedHash = db.hashPassword(password, targetUser.passwordSalt);
-    if (computedHash !== targetUser.passwordHash) {
+    const computedBuf = Buffer.from(computedHash, "hex");
+    const storedBuf = Buffer.from(targetUser.passwordHash || "", "hex");
+    const passwordMatches = computedBuf.length > 0 && computedBuf.length === storedBuf.length && crypto4.timingSafeEqual(computedBuf, storedBuf);
+    if (!passwordMatches) {
       targetUser.failedLoginAttempts += 1;
+      targetUser.updatedAt = now;
       if (targetUser.failedLoginAttempts >= 5) {
         targetUser.lockedUntil = now + 15 * 60 * 1e3;
         targetUser.failedLoginAttempts = 0;
+        db.users.set(targetUser.id, targetUser);
+        db.scheduleSave();
         throw new Error("Terlalu banyak percobaan gagal. Akun dibekukan selama 15 menit untuk keamanan.");
       }
+      db.users.set(targetUser.id, targetUser);
+      db.scheduleSave();
       throw new Error("Email atau kata sandi tidak valid");
     }
-    targetUser.failedLoginAttempts = 0;
-    targetUser.lockedUntil = void 0;
+    if (targetUser.failedLoginAttempts !== 0 || targetUser.lockedUntil !== void 0) {
+      targetUser.failedLoginAttempts = 0;
+      targetUser.lockedUntil = void 0;
+      targetUser.updatedAt = now;
+      db.users.set(targetUser.id, targetUser);
+      db.scheduleSave();
+    }
     if (targetUser.isTotpEnabled && targetUser.totpSecret) {
       if (!totpCode) {
         return { requiresTotp: true };
@@ -5968,6 +8178,7 @@ var AuthService = class {
    */
   static authenticateToken(token) {
     if (!token || typeof token !== "string") return null;
+    if (this.isTokenRevoked(token)) return null;
     if (token.includes(".")) {
       const parts = token.split(".");
       if (parts.length === 2) {
@@ -5986,29 +8197,7 @@ var AuthService = class {
                 const { passwordHash: passwordHash2, passwordSalt: passwordSalt2, ...safeUser2 } = user2;
                 return safeUser2;
               }
-              if (!user2 && payload.email) {
-                const salt = db.generateSalt();
-                const rehydratedUser = {
-                  id: payload.userId,
-                  email: payload.email,
-                  passwordHash: "",
-                  passwordSalt: salt,
-                  role: payload.role || "user",
-                  status: "active",
-                  isTotpEnabled: false,
-                  failedLoginAttempts: 0,
-                  createdAt: payload.iat || Date.now(),
-                  updatedAt: Date.now()
-                };
-                db.users.set(rehydratedUser.id, rehydratedUser);
-                db.createOrGetAccount(rehydratedUser.id, "IDR", "0");
-                db.createOrGetAccount(rehydratedUser.id, "BTC", "0");
-                db.createOrGetAccount(rehydratedUser.id, "ETH", "0");
-                db.createOrGetAccount(rehydratedUser.id, "USDT", "0");
-                db.saveToDisk();
-                const { passwordHash: passwordHash2, passwordSalt: passwordSalt2, ...safeUser2 } = rehydratedUser;
-                return safeUser2;
-              }
+              return null;
             }
           }
         } catch {
@@ -6030,7 +8219,271 @@ var AuthService = class {
 
 // server/routes/auth.ts
 init_database();
+
+// server/db/redisClient.ts
+import { Redis } from "ioredis";
+var RedisCacheManager = class {
+  constructor() {
+    this.client = null;
+    this.enabled = false;
+    this.connected = false;
+    this.lastError = null;
+    this.memCache = /* @__PURE__ */ new Map();
+    this.memRateLimits = /* @__PURE__ */ new Map();
+    this.memIdempLocks = /* @__PURE__ */ new Map();
+    this.cleanupTimer = null;
+    this.initClient();
+    this.startMemoryCleanup();
+  }
+  initClient() {
+    const redisUrl = (process.env.REDIS_URL || "").trim();
+    const redisHost = (process.env.REDIS_HOST || "").trim();
+    if (!redisUrl && !redisHost) {
+      this.enabled = false;
+      this.connected = false;
+      return;
+    }
+    this.enabled = true;
+    const commonOpts = {
+      maxRetriesPerRequest: 1,
+      connectTimeout: 3e3,
+      enableReadyCheck: true,
+      retryStrategy: (times) => Math.min(times * 500, 5e3)
+    };
+    try {
+      if (redisUrl) {
+        this.client = new Redis(redisUrl, commonOpts);
+      } else {
+        this.client = new Redis({
+          host: redisHost,
+          port: parseInt(process.env.REDIS_PORT || "6379", 10),
+          password: process.env.REDIS_PASSWORD || void 0,
+          db: parseInt(process.env.REDIS_DB || "0", 10),
+          ...commonOpts
+        });
+      }
+      this.client.on("ready", () => {
+        this.connected = true;
+        this.lastError = null;
+        console.log("[DIMONEX Redis] Terhubung & siap (cache + rate-limit + idempotency aktif).");
+      });
+      this.client.on("close", () => {
+        this.connected = false;
+      });
+      this.client.on("error", (err) => {
+        this.connected = false;
+        if (this.lastError !== err.message) {
+          this.lastError = err.message;
+          console.warn("[DIMONEX Redis] Koneksi terganggu, menggunakan fallback memori sementara:", err.message);
+        }
+      });
+    } catch (err) {
+      this.connected = false;
+      this.lastError = err?.message || "Redis init error";
+      this.client = null;
+    }
+  }
+  startMemoryCleanup() {
+    this.cleanupTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [k, entry] of this.memCache.entries()) {
+        if (entry.expiresAt <= now) this.memCache.delete(k);
+      }
+      for (const [k, entry] of this.memRateLimits.entries()) {
+        if (entry.resetAt <= now) this.memRateLimits.delete(k);
+      }
+      for (const [k, exp] of this.memIdempLocks.entries()) {
+        if (exp <= now) this.memIdempLocks.delete(k);
+      }
+      if (this.memCache.size > 5e3) {
+        this.memCache.clear();
+      }
+    }, 3e4);
+    this.cleanupTimer.unref?.();
+  }
+  isConfigured() {
+    return this.enabled;
+  }
+  isConnected() {
+    return this.connected && Boolean(this.client);
+  }
+  getHealthSummary() {
+    return {
+      mode: this.isConnected() ? "redis" : this.enabled ? "redis-reconnecting-fallback" : "memory-fallback",
+      configured: this.enabled,
+      connected: this.isConnected()
+    };
+  }
+  async cacheGetJson(key) {
+    const now = Date.now();
+    if (this.client && this.connected) {
+      try {
+        const raw = await this.client.get(key);
+        if (!raw) return null;
+        return JSON.parse(raw);
+      } catch {
+      }
+    }
+    const local = this.memCache.get(key);
+    if (!local) return null;
+    if (local.expiresAt <= now) {
+      this.memCache.delete(key);
+      return null;
+    }
+    try {
+      return JSON.parse(local.value);
+    } catch {
+      return null;
+    }
+  }
+  async cacheSetJson(key, value, ttlMs) {
+    const safeTtl = Math.max(100, Math.round(ttlMs));
+    let serialized = "";
+    try {
+      serialized = JSON.stringify(value);
+    } catch {
+      return;
+    }
+    this.memCache.set(key, {
+      value: serialized,
+      expiresAt: Date.now() + Math.min(safeTtl, 5e3)
+    });
+    if (this.client && this.connected) {
+      try {
+        await this.client.set(key, serialized, "PX", safeTtl);
+      } catch {
+      }
+    }
+  }
+  async cacheDel(key) {
+    this.memCache.delete(key);
+    if (this.client && this.connected) {
+      try {
+        await this.client.del(key);
+      } catch {
+      }
+    }
+  }
+  /**
+   * Atomic sliding/fixed window rate limiter backed by Redis Lua or local fallback.
+   */
+  async checkRateLimit(key, limit, windowMs) {
+    const now = Date.now();
+    const safeWindow = Math.max(1e3, windowMs);
+    if (this.client && this.connected) {
+      try {
+        const lua = `
+          local current = redis.call("INCR", KEYS[1])
+          if current == 1 then
+            redis.call("PEXPIRE", KEYS[1], ARGV[1])
+            return {current, tonumber(ARGV[1])}
+          end
+          local ttl = redis.call("PTTL", KEYS[1])
+          if ttl < 0 then
+            redis.call("PEXPIRE", KEYS[1], ARGV[1])
+            ttl = tonumber(ARGV[1])
+          end
+          return {current, ttl}
+        `;
+        const res = await this.client.eval(lua, 1, `rl:${key}`, String(safeWindow));
+        const count = Number(res?.[0] || 1);
+        const ttl = Number(res?.[1] || safeWindow);
+        return {
+          allowed: count <= limit,
+          remaining: Math.max(0, limit - count),
+          resetMs: Math.max(0, ttl)
+        };
+      } catch {
+      }
+    }
+    const existing = this.memRateLimits.get(key);
+    if (!existing || existing.resetAt <= now) {
+      this.memRateLimits.set(key, { count: 1, resetAt: now + safeWindow });
+      return { allowed: true, remaining: Math.max(0, limit - 1), resetMs: safeWindow };
+    }
+    existing.count += 1;
+    return {
+      allowed: existing.count <= limit,
+      remaining: Math.max(0, limit - existing.count),
+      resetMs: Math.max(0, existing.resetAt - now)
+    };
+  }
+  /**
+   * Distributed NX idempotency lock to guarantee duplicate order submissions cannot double-execute.
+   */
+  async acquireIdempotencyLock(key, ttlMs = 15e3) {
+    const safeTtl = Math.max(1e3, ttlMs);
+    if (this.client && this.connected) {
+      try {
+        const res = await this.client.set(`idemp:${key}`, "1", "PX", safeTtl, "NX");
+        return res === "OK";
+      } catch {
+      }
+    }
+    const now = Date.now();
+    const existingExp = this.memIdempLocks.get(key);
+    if (existingExp && existingExp > now) {
+      return false;
+    }
+    this.memIdempLocks.set(key, now + safeTtl);
+    return true;
+  }
+  async shutdown() {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+    if (this.client) {
+      try {
+        await this.client.quit();
+      } catch {
+        try {
+          this.client.disconnect();
+        } catch {
+        }
+      }
+      this.client = null;
+      this.connected = false;
+    }
+  }
+};
+var redisClient = new RedisCacheManager();
+
+// server/middleware/rateLimit.ts
+function createRateLimiter(options) {
+  return async (req, res, next) => {
+    try {
+      const userId = options.keyByUser ? req.user?.id : void 0;
+      const ip = req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.socket?.remoteAddress || "unknown";
+      const identity = userId ? `u:${userId}` : `ip:${ip}`;
+      const result = await redisClient.checkRateLimit(
+        `${options.prefix}:${identity}`,
+        options.limit,
+        options.windowMs
+      );
+      res.setHeader("X-RateLimit-Limit", String(options.limit));
+      res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+      if (!result.allowed) {
+        res.setHeader("Retry-After", String(Math.ceil(result.resetMs / 1e3)));
+        return res.status(429).json({
+          error: "Terlalu banyak permintaan dalam waktu singkat. Coba lagi sebentar.",
+          retryAfterMs: result.resetMs
+        });
+      }
+      next();
+    } catch {
+      next();
+    }
+  };
+}
+
+// server/routes/auth.ts
 var authRouter = Router();
+var authRateLimiter = createRateLimiter({
+  prefix: "auth-ip",
+  limit: 30,
+  windowMs: 6e4
+});
 var requireAuth = (req, res, next) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -6055,7 +8508,7 @@ var requireAdmin = (req, res, next) => {
     next();
   });
 };
-authRouter.post("/register", (req, res) => {
+authRouter.post("/register", authRateLimiter, (req, res) => {
   try {
     const { email, password, referralCode } = req.body;
     if (!email || !password) {
@@ -6080,7 +8533,7 @@ authRouter.post("/register", (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
-authRouter.post("/login", (req, res) => {
+authRouter.post("/login", authRateLimiter, (req, res) => {
   try {
     const { email, password, totpCode } = req.body;
     if (!email || !password) {
@@ -6145,15 +8598,32 @@ authRouter.put("/preferences", requireAuth, (req, res) => {
 });
 authRouter.post("/2fa/generate", requireAuth, (req, res) => {
   const user = req.user;
-  const { secret, otpauthUrl } = AuthService.generateTotpSecret();
   const dbUser = db.users.get(user.id);
+  if (!dbUser) {
+    return res.status(404).json({ error: "Pengguna tidak ditemukan" });
+  }
+  if (dbUser.isTotpEnabled && dbUser.totpSecret) {
+    const currentCode = typeof req.body?.code === "string" ? req.body.code : "";
+    if (!currentCode || !AuthService.verifyTotpCode(dbUser.totpSecret, currentCode)) {
+      return res.status(403).json({
+        error: "2FA sudah aktif. Masukkan kode TOTP saat ini yang valid sebelum membuat kunci rahasia baru."
+      });
+    }
+  }
+  const { secret, otpauthUrl } = AuthService.generateTotpSecret();
   dbUser.totpSecret = secret;
+  dbUser.updatedAt = Date.now();
+  db.users.set(dbUser.id, dbUser);
+  db.scheduleSave();
   res.json({ secret, otpauthUrl });
 });
 authRouter.post("/2fa/enable", requireAuth, (req, res) => {
   const user = req.user;
-  const { code } = req.body;
+  const code = typeof req.body?.code === "string" ? req.body.code : "";
   const dbUser = db.users.get(user.id);
+  if (!dbUser) {
+    return res.status(404).json({ error: "Pengguna tidak ditemukan" });
+  }
   if (!dbUser.totpSecret) {
     return res.status(400).json({ error: "Silakan generate kunci 2FA terlebih dahulu" });
   }
@@ -6163,12 +8633,17 @@ authRouter.post("/2fa/enable", requireAuth, (req, res) => {
   }
   dbUser.isTotpEnabled = true;
   dbUser.updatedAt = Date.now();
+  db.users.set(dbUser.id, dbUser);
+  db.scheduleSave();
   res.json({ success: true, message: "2FA TOTP berhasil diaktifkan" });
 });
 authRouter.post("/2fa/disable", requireAuth, (req, res) => {
   const user = req.user;
-  const { code } = req.body;
+  const code = typeof req.body?.code === "string" ? req.body.code : "";
   const dbUser = db.users.get(user.id);
+  if (!dbUser) {
+    return res.status(404).json({ error: "Pengguna tidak ditemukan" });
+  }
   if (dbUser.isTotpEnabled && dbUser.totpSecret) {
     const isValid = AuthService.verifyTotpCode(dbUser.totpSecret, code);
     if (!isValid) {
@@ -6177,6 +8652,9 @@ authRouter.post("/2fa/disable", requireAuth, (req, res) => {
   }
   dbUser.isTotpEnabled = false;
   dbUser.totpSecret = void 0;
+  dbUser.updatedAt = Date.now();
+  db.users.set(dbUser.id, dbUser);
+  db.scheduleSave();
   res.json({ success: true, message: "2FA TOTP berhasil dinonaktifkan" });
 });
 authRouter.get("/sessions", requireAuth, (req, res) => {
@@ -6192,7 +8670,9 @@ authRouter.get("/sessions", requireAuth, (req, res) => {
 });
 authRouter.post("/logout", requireAuth, (req, res) => {
   const token = req.token;
+  AuthService.revokeToken(token);
   db.sessions.delete(token);
+  db.scheduleSave();
   res.json({ success: true, message: "Berhasil keluar" });
 });
 
@@ -6258,6 +8738,7 @@ kycRouter.post("/submit", requireAuth, (req, res) => {
       details: `KYC submitted for NIK ${nik.slice(0, 6)}****** with full name: ${fullName}`,
       createdAt: Date.now()
     });
+    db.scheduleSave();
     res.json({
       success: true,
       message: "KYC berhasil diverifikasi! Akun Anda kini berstatus Terverifikasi (Tier 1)",
@@ -6278,9 +8759,11 @@ import crypto8 from "crypto";
 init_PrecisionMath();
 import crypto6 from "crypto";
 init_database();
+init_postgresStore();
 
 // server/engine/KlineService.ts
 init_database();
+init_postgresStore();
 import fs2 from "fs";
 import path2 from "path";
 var TIMEFRAME_SECONDS = {
@@ -6304,41 +8787,132 @@ var KlineService = class {
     this.klineStore = /* @__PURE__ */ new Map();
     this.processedTradeIds = /* @__PURE__ */ new Set();
     this.saveTimer = null;
+    this.isDirty = false;
+    this.isSavingAsync = false;
+    this.lastAsyncSavedAt = 0;
     const loaded = this.loadFromDisk();
     if (!loaded) {
       this.rebuildFromDbTrades();
       this.saveToDisk();
     }
   }
-  scheduleSave() {
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => {
-      this.saveToDisk();
-      this.saveTimer = null;
-    }, 500);
-  }
-  saveToDisk() {
+  fastStringify(obj) {
     try {
-      const dir = getExchangeDataDirectory();
-      if (!fs2.existsSync(dir)) fs2.mkdirSync(dir, { recursive: true });
-      const obj = {};
-      for (const [k, v] of this.klineStore.entries()) {
-        obj[k] = v.length > 1e3 ? v.slice(-1e3) : v;
-      }
-      const jsonStr = JSON.stringify(
+      return JSON.stringify(obj);
+    } catch {
+      return JSON.stringify(
         obj,
-        (key, value) => typeof value === "bigint" ? value.toString() : value
+        (_key, value) => typeof value === "bigint" ? value.toString() : value
       );
-      const targetFiles = [
-        path2.join(dir, "klines_state.json")
-      ];
-      const bundledDir = path2.resolve(process.cwd(), "server", "data");
-      if (dir !== bundledDir && fs2.existsSync(bundledDir)) {
+    }
+  }
+  buildPayloadObject() {
+    const obj = {};
+    for (const [k, v] of this.klineStore.entries()) {
+      obj[k] = v.length > 1e3 ? v.slice(-1e3) : v;
+    }
+    return obj;
+  }
+  getTargetFilePaths() {
+    const dir = getExchangeDataDirectory();
+    if (!fs2.existsSync(dir)) fs2.mkdirSync(dir, { recursive: true });
+    const primary = path2.join(dir, "klines_state.json");
+    const targetFiles = [primary];
+    const bundledDir = path2.resolve(process.cwd(), "server", "data");
+    if (path2.resolve(dir) !== path2.resolve(bundledDir) && fs2.existsSync(bundledDir)) {
+      const mirror = path2.join(bundledDir, "klines_state.json");
+      if (mirror !== primary) {
+        targetFiles.push(mirror);
+      }
+    }
+    return targetFiles;
+  }
+  scheduleSave() {
+    this.isDirty = true;
+    if (process.env.VERCEL === "1") {
+      this.saveToDisk();
+      return;
+    }
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      void this.saveToDiskAsync();
+    }, 21e3);
+    if (typeof this.saveTimer.unref === "function") {
+      this.saveTimer.unref();
+    }
+  }
+  async syncWithPostgres() {
+    if (!postgresStore.isReady()) return;
+    const snap = await postgresStore.loadSnapshot("klines_state");
+    if (snap && snap.payload && typeof snap.payload === "object" && Object.keys(snap.payload).length > 0) {
+      let pgCandles = 0;
+      for (const arr of Object.values(snap.payload)) {
+        if (Array.isArray(arr)) pgCandles += arr.length;
+      }
+      let localCandles = 0;
+      for (const arr of this.klineStore.values()) localCandles += arr.length;
+      if (pgCandles >= localCandles) {
+        this.klineStore.clear();
+        for (const [k, v] of Object.entries(snap.payload)) {
+          if (Array.isArray(v)) {
+            this.klineStore.set(k, v.length > 1e3 ? v.slice(-1e3) : v);
+          }
+        }
+        console.log(`[KlineService] Memuat ${this.klineStore.size} timeframe candle dari PostgreSQL (${pgCandles} candle total).`);
+        return;
+      }
+    }
+    const jsonStr = this.fastStringify(this.buildPayloadObject());
+    await postgresStore.saveSnapshot("klines_state", jsonStr, Date.now());
+  }
+  async saveToDiskAsync() {
+    if (!this.isDirty && this.klineStore.size > 0) return true;
+    if (this.isSavingAsync) return false;
+    this.isSavingAsync = true;
+    this.isDirty = false;
+    this.lastAsyncSavedAt = Date.now();
+    try {
+      const jsonStr = this.fastStringify(this.buildPayloadObject());
+      if (postgresStore.isReady()) {
+        await postgresStore.saveSnapshot("klines_state", jsonStr, Date.now());
+        if (process.env.ENABLE_DISK_MIRROR !== "true") {
+          return true;
+        }
+      }
+      const targetFiles = this.getTargetFilePaths();
+      for (const filePath of targetFiles) {
         try {
-          targetFiles.push(path2.join(bundledDir, "klines_state.json"));
+          const tempFile = `${filePath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+          await fs2.promises.writeFile(tempFile, jsonStr, "utf-8");
+          try {
+            await fs2.promises.rename(tempFile, filePath);
+          } catch {
+            await fs2.promises.copyFile(tempFile, filePath);
+            try {
+              await fs2.promises.unlink(tempFile);
+            } catch {
+            }
+          }
         } catch {
         }
       }
+      return true;
+    } catch (e) {
+      console.error("[KlineService] Gagal menyimpan klines secara asinkron:", e);
+      return false;
+    } finally {
+      this.isSavingAsync = false;
+      if (this.isDirty && !this.saveTimer) {
+        this.scheduleSave();
+      }
+    }
+  }
+  writeDiskSnapshotSync() {
+    try {
+      this.isDirty = false;
+      const jsonStr = this.fastStringify(this.buildPayloadObject());
+      const targetFiles = this.getTargetFilePaths();
       for (const filePath of targetFiles) {
         try {
           const tempFile = `${filePath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
@@ -6360,6 +8934,23 @@ var KlineService = class {
       console.error("[KlineService] Gagal menyimpan klines ke disk:", e);
       return false;
     }
+  }
+  flushSync() {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    return this.writeDiskSnapshotSync();
+  }
+  saveToDisk() {
+    if (postgresStore.isReady()) {
+      this.scheduleSave();
+      if (!this.isSavingAsync && Date.now() - this.lastAsyncSavedAt >= 3e3) {
+        void this.saveToDiskAsync();
+      }
+      return true;
+    }
+    return this.writeDiskSnapshotSync();
   }
   loadFromDisk() {
     try {
@@ -6436,14 +9027,14 @@ var KlineService = class {
       "1M"
     ];
     const quoteDec = pair.quoteDecimals !== void 0 && pair.quoteDecimals !== null ? pair.quoteDecimals : pair.quoteCurrency === "USDT" ? 6 : 2;
-    const tradePrice = Number(BigInt(trade.price)) / 10 ** quoteDec;
-    const tradeQty = Number(trade.quantity) / 10 ** pair.baseDecimals;
+    const tradePrice = Number(BigInt(trade.price || "0")) / 10 ** quoteDec;
+    const tradeQty = Number(trade.quantity || "0") / 10 ** pair.baseDecimals;
     const tradeSec = Math.floor(trade.createdAt / 1e3);
     const isDuplicate = this.processedTradeIds.has(trade.id);
     this.processedTradeIds.add(trade.id);
-    if (this.processedTradeIds.size > 2e3) {
+    if (this.processedTradeIds.size > 5e3) {
       const arr = Array.from(this.processedTradeIds);
-      this.processedTradeIds = new Set(arr.slice(-1e3));
+      this.processedTradeIds = new Set(arr.slice(-2500));
     }
     for (const tf of timeframes) {
       const interval = TIMEFRAME_SECONDS[tf];
@@ -6526,8 +9117,8 @@ var KlineService = class {
     for (const trade of pairTrades) {
       if (seenIds.has(trade.id)) continue;
       seenIds.add(trade.id);
-      const price = Number(BigInt(trade.price)) / 10 ** quoteDec;
-      const qty = Number(trade.quantity) / 10 ** pair.baseDecimals;
+      const price = Number(BigInt(trade.price || "0")) / 10 ** quoteDec;
+      const qty = Number(trade.quantity || "0") / 10 ** pair.baseDecimals;
       const tradeSec = Math.floor(trade.createdAt / 1e3);
       const candleTime = Math.floor(tradeSec / interval) * interval;
       let existing = map.get(candleTime);
@@ -6678,17 +9269,246 @@ var KlineService = class {
 var klineService = new KlineService();
 
 // server/engine/OrderBook.ts
+var tradeSettledListeners = /* @__PURE__ */ new Set();
+function registerTradeSettledListener(listener) {
+  tradeSettledListeners.add(listener);
+  return () => {
+    tradeSettledListeners.delete(listener);
+  };
+}
 var OrderBook = class {
   constructor(pairConfig) {
-    // Sorted arrays:
-    // Bids: Sorted by Price DESCENDING, then timestamp ASCENDING
-    this.bids = [];
-    // Asks: Sorted by Price ASCENDING, then timestamp ASCENDING
-    this.asks = [];
+    // Intrusive price-level maps & sorted price indices
+    this.bidLevels = /* @__PURE__ */ new Map();
+    this.askLevels = /* @__PURE__ */ new Map();
+    this.bidPrices = [];
+    // Descending (highest bid at index 0)
+    this.askPrices = [];
+    // Ascending (lowest ask at index 0)
+    this.orderIndex = /* @__PURE__ */ new Map();
+    // Cached flat views invalidated only on book mutation for backward-compatible readers
+    this.bidsCache = null;
+    this.asksCache = null;
+    // Dirty price-level trackers for incremental L2 delta streaming
+    this.dirtyBidPrices = /* @__PURE__ */ new Set();
+    this.dirtyAskPrices = /* @__PURE__ */ new Set();
     this.eventSequence = 0;
     this.eventLog = [];
     this.pairId = pairConfig.id;
     this.pairConfig = pairConfig;
+  }
+  invalidateCache(side) {
+    if (!side || side === "BUY") this.bidsCache = null;
+    if (!side || side === "SELL") this.asksCache = null;
+  }
+  markPriceDirty(side, priceUnits) {
+    if (side === "BUY") this.dirtyBidPrices.add(priceUnits);
+    else this.dirtyAskPrices.add(priceUnits);
+  }
+  /**
+   * Backward-compatible flat array getters (cached between mutations).
+   */
+  get bids() {
+    if (this.bidsCache !== null) return this.bidsCache;
+    const out = [];
+    for (let i = 0; i < this.bidPrices.length; i++) {
+      const lvl = this.bidLevels.get(this.bidPrices[i]);
+      let cur = lvl?.head || null;
+      while (cur) {
+        out.push(cur.order);
+        cur = cur.next;
+      }
+    }
+    this.bidsCache = out;
+    return out;
+  }
+  set bids(orders) {
+    this.clearSide("BUY");
+    if (Array.isArray(orders) && orders.length > 0) {
+      this.restoreSideOrders("BUY", orders);
+    }
+  }
+  get asks() {
+    if (this.asksCache !== null) return this.asksCache;
+    const out = [];
+    for (let i = 0; i < this.askPrices.length; i++) {
+      const lvl = this.askLevels.get(this.askPrices[i]);
+      let cur = lvl?.head || null;
+      while (cur) {
+        out.push(cur.order);
+        cur = cur.next;
+      }
+    }
+    this.asksCache = out;
+    return out;
+  }
+  set asks(orders) {
+    this.clearSide("SELL");
+    if (Array.isArray(orders) && orders.length > 0) {
+      this.restoreSideOrders("SELL", orders);
+    }
+  }
+  get bestBidPrice() {
+    return this.bidPrices.length > 0 ? this.bidPrices[0] : null;
+  }
+  get bestAskPrice() {
+    return this.askPrices.length > 0 ? this.askPrices[0] : null;
+  }
+  get bestBidOrder() {
+    if (this.bidPrices.length === 0) return null;
+    return this.bidLevels.get(this.bidPrices[0])?.head?.order || null;
+  }
+  get bestAskOrder() {
+    if (this.askPrices.length === 0) return null;
+    return this.askLevels.get(this.askPrices[0])?.head?.order || null;
+  }
+  get totalOpenOrdersCount() {
+    return this.orderIndex.size;
+  }
+  snapshotSideOrders(side) {
+    return side === "BUY" ? [...this.bids] : [...this.asks];
+  }
+  clearSide(side) {
+    const levels = side === "BUY" ? this.bidLevels : this.askLevels;
+    const prices = side === "BUY" ? this.bidPrices : this.askPrices;
+    for (const lvl of levels.values()) {
+      this.markPriceDirty(side, lvl.priceUnits);
+      let cur = lvl.head;
+      while (cur) {
+        this.orderIndex.delete(cur.order.id);
+        cur = cur.next;
+      }
+    }
+    levels.clear();
+    prices.length = 0;
+    this.invalidateCache(side);
+  }
+  restoreSideOrders(side, orders) {
+    for (const o of orders) {
+      if (o && o.side === side) {
+        this.insertNode(o);
+      }
+    }
+  }
+  insertPriceSorted(prices, price, desc) {
+    let low = 0;
+    let high = prices.length;
+    while (low < high) {
+      const mid = low + high >>> 1;
+      const midPrice = prices[mid];
+      if (desc ? midPrice > price : midPrice < price) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    if (low < prices.length && prices[low] === price) return;
+    prices.splice(low, 0, price);
+  }
+  removePriceSorted(prices, price, desc) {
+    let low = 0;
+    let high = prices.length - 1;
+    while (low <= high) {
+      const mid = low + high >>> 1;
+      const midPrice = prices[mid];
+      if (midPrice === price) {
+        prices.splice(mid, 1);
+        return;
+      }
+      if (desc ? midPrice > price : midPrice < price) {
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+  }
+  insertNode(order) {
+    if (this.orderIndex.has(order.id)) return this.orderIndex.get(order.id);
+    const rem = BigInt(order.quantity) - BigInt(order.filledQuantity);
+    if (rem <= 0n) return null;
+    const side = order.side;
+    const priceUnits = BigInt(order.price);
+    const levels = side === "BUY" ? this.bidLevels : this.askLevels;
+    const prices = side === "BUY" ? this.bidPrices : this.askPrices;
+    const desc = side === "BUY";
+    let level = levels.get(priceUnits);
+    if (!level) {
+      level = {
+        priceUnits,
+        priceStr: order.price,
+        head: null,
+        tail: null,
+        totalRemainingQty: 0n,
+        count: 0
+      };
+      levels.set(priceUnits, level);
+      this.insertPriceSorted(prices, priceUnits, desc);
+    }
+    const node = {
+      order,
+      priceUnits,
+      side,
+      prev: null,
+      next: null,
+      level
+    };
+    if (!level.tail) {
+      level.head = node;
+      level.tail = node;
+    } else if (order.createdAt >= level.tail.order.createdAt) {
+      node.prev = level.tail;
+      level.tail.next = node;
+      level.tail = node;
+    } else {
+      let cursor = level.tail;
+      while (cursor && order.createdAt < cursor.order.createdAt) {
+        cursor = cursor.prev;
+      }
+      if (!cursor) {
+        node.next = level.head;
+        if (level.head) level.head.prev = node;
+        level.head = node;
+      } else {
+        node.prev = cursor;
+        node.next = cursor.next;
+        if (cursor.next) cursor.next.prev = node;
+        else level.tail = node;
+        cursor.next = node;
+      }
+    }
+    level.totalRemainingQty += rem;
+    level.count += 1;
+    this.orderIndex.set(order.id, node);
+    this.markPriceDirty(side, priceUnits);
+    this.invalidateCache(side);
+    return node;
+  }
+  removeNode(node, remainingToSubtract) {
+    const level = node.level;
+    const side = node.side;
+    const levels = side === "BUY" ? this.bidLevels : this.askLevels;
+    const prices = side === "BUY" ? this.bidPrices : this.askPrices;
+    const desc = side === "BUY";
+    if (node.prev) node.prev.next = node.next;
+    else level.head = node.next;
+    if (node.next) node.next.prev = node.prev;
+    else level.tail = node.prev;
+    node.prev = null;
+    node.next = null;
+    const rem = remainingToSubtract !== void 0 ? remainingToSubtract : (() => {
+      const r = BigInt(node.order.quantity) - BigInt(node.order.filledQuantity);
+      return r > 0n ? r : 0n;
+    })();
+    level.totalRemainingQty -= rem;
+    if (level.totalRemainingQty < 0n) level.totalRemainingQty = 0n;
+    level.count -= 1;
+    this.orderIndex.delete(node.order.id);
+    this.markPriceDirty(side, level.priceUnits);
+    this.invalidateCache(side);
+    if (level.count <= 0 || !level.head) {
+      levels.delete(level.priceUnits);
+      this.removePriceSorted(prices, level.priceUnits, desc);
+    }
   }
   recordEvent(type, data) {
     this.eventSequence += 1;
@@ -6705,6 +9525,12 @@ var OrderBook = class {
       this.eventLog.splice(0, this.eventLog.length - 800);
     }
     return evt;
+  }
+  isAuthorizedMMWashTrade(makerUserId, takerUserId) {
+    const makerRole = (db.users.get(makerUserId)?.role || "").toUpperCase();
+    const takerRole = (db.users.get(takerUserId)?.role || "").toUpperCase();
+    const isPrivilegedRole = (r) => r === "MM" || r === "ADMIN" || r === "SUPERADMIN";
+    return isPrivilegedRole(makerRole) && isPrivilegedRole(takerRole);
   }
   calculateRemainingLockForOrder(order, remainingQty) {
     const trackedLock = BigInt(order.lockedAmount || "0");
@@ -6772,28 +9598,33 @@ var OrderBook = class {
     const takerPriceUnits = BigInt(takerOrder.price);
     let takerRemainingQty = BigInt(takerOrder.quantity) - BigInt(takerOrder.filledQuantity);
     const stpPolicy = db.riskControls?.selfTradePreventionPolicy || "ALLOW_WASH";
-    const bookSide = isBuy ? this.asks : this.bids;
-    let bookIdx = 0;
-    while (bookIdx < bookSide.length && takerRemainingQty > 0n) {
-      const makerOrder = bookSide[bookIdx];
-      const makerPriceUnits = BigInt(makerOrder.price);
+    const oppPrices = isBuy ? this.askPrices : this.bidPrices;
+    const oppLevels = isBuy ? this.askLevels : this.bidLevels;
+    while (oppPrices.length > 0 && takerRemainingQty > 0n) {
+      const bestPrice = oppPrices[0];
+      const level = oppLevels.get(bestPrice);
+      if (!level || !level.head) {
+        oppLevels.delete(bestPrice);
+        oppPrices.shift();
+        continue;
+      }
       if (takerOrder.orderType === "LIMIT") {
-        if (isBuy && takerPriceUnits < makerPriceUnits) {
-          break;
-        }
-        if (!isBuy && takerPriceUnits > makerPriceUnits) {
-          break;
-        }
+        if (isBuy && takerPriceUnits < bestPrice) break;
+        if (!isBuy && takerPriceUnits > bestPrice) break;
+      }
+      const makerNode = level.head;
+      const makerOrder = makerNode.order;
+      const makerRemainingQty = BigInt(makerOrder.quantity) - BigInt(makerOrder.filledQuantity);
+      if (makerRemainingQty <= 0n || makerOrder.status === "FILLED" || makerOrder.status === "CANCELLED") {
+        this.removeNode(makerNode, 0n);
+        continue;
       }
       const isSelfTrade = makerOrder.userId === takerOrder.userId;
-      const isVolumeBotMatch = Boolean(
-        takerOrder.clientOrderId?.includes("-vol-") || makerOrder.clientOrderId?.includes("-vol-") || takerOrder.clientOrderId?.includes("vol") || makerOrder.clientOrderId?.includes("vol") || takerOrder.clientOrderId?.includes("shft") || makerOrder.clientOrderId?.includes("shft")
-      );
-      if (isSelfTrade && !isVolumeBotMatch && stpPolicy !== "ALLOW_WASH") {
+      const allowMMWash = isSelfTrade && this.isAuthorizedMMWashTrade(makerOrder.userId, takerOrder.userId);
+      if (isSelfTrade && !allowMMWash && stpPolicy !== "ALLOW_WASH") {
         if (stpPolicy === "CANCEL_MAKER" || stpPolicy === "REJECT_BOTH") {
-          bookSide.splice(bookIdx, 1);
-          const makerRem = BigInt(makerOrder.quantity) - BigInt(makerOrder.filledQuantity);
-          const makerUnlock = this.calculateRemainingLockForOrder(makerOrder, makerRem);
+          this.removeNode(makerNode, makerRemainingQty);
+          const makerUnlock = this.calculateRemainingLockForOrder(makerOrder, makerRemainingQty);
           makerOrder.status = "CANCELLED";
           makerOrder.lockedAmount = "0";
           makerOrder.updatedAt = Date.now();
@@ -6822,9 +9653,8 @@ var OrderBook = class {
         takerRemainingQty = 0n;
         break;
       }
-      const makerRemainingQty = BigInt(makerOrder.quantity) - BigInt(makerOrder.filledQuantity);
       const matchQty = takerRemainingQty < makerRemainingQty ? takerRemainingQty : makerRemainingQty;
-      const executionPriceUnits = makerPriceUnits;
+      const executionPriceUnits = bestPrice;
       const quoteVolumeUnits = PrecisionMath.calculateQuoteAmount(
         matchQty,
         this.pairConfig.baseDecimals,
@@ -6834,6 +9664,8 @@ var OrderBook = class {
       const takerFeeUnits = isSelfTrade ? 0n : PrecisionMath.calculateFee(quoteVolumeUnits, this.pairConfig.takerFeeBps);
       const makerRemAfter = makerRemainingQty - matchQty;
       const takerRemAfter = takerRemainingQty - matchQty;
+      const makerPrevLock = makerOrder.lockedAmount;
+      const takerPrevLock = takerOrder.lockedAmount;
       const makerLockedSliceUnits = this.consumeOrderLockSlice(makerOrder, matchQty, makerRemainingQty, makerRemAfter);
       const takerLockedSliceUnits = this.consumeOrderLockSlice(takerOrder, matchQty, takerRemainingQty, takerRemAfter);
       const tradeId = crypto6.randomUUID();
@@ -6852,28 +9684,62 @@ var OrderBook = class {
         takerSide: takerOrder.side,
         createdAt: Date.now()
       };
-      LedgerService.settleTrade({
-        tradeId: trade.id,
-        pairId: this.pairId,
-        baseCurrency: this.pairConfig.baseCurrency,
-        quoteCurrency: this.pairConfig.quoteCurrency,
-        makerUserId: makerOrder.userId,
-        takerUserId: takerOrder.userId,
-        makerSide: makerOrder.side,
-        matchPriceUnits: executionPriceUnits,
-        matchQuantityUnits: matchQty,
-        quoteVolumeUnits,
-        makerFeeUnits,
-        takerFeeUnits,
-        makerLockedSliceUnits,
-        takerLockedSliceUnits
-      });
+      try {
+        LedgerService.settleTrade({
+          tradeId: trade.id,
+          pairId: this.pairId,
+          baseCurrency: this.pairConfig.baseCurrency,
+          quoteCurrency: this.pairConfig.quoteCurrency,
+          makerUserId: makerOrder.userId,
+          takerUserId: takerOrder.userId,
+          makerSide: makerOrder.side,
+          matchPriceUnits: executionPriceUnits,
+          matchQuantityUnits: matchQty,
+          quoteVolumeUnits,
+          makerFeeUnits,
+          takerFeeUnits,
+          makerLockedSliceUnits,
+          takerLockedSliceUnits
+        });
+      } catch (err) {
+        makerOrder.lockedAmount = makerPrevLock;
+        takerOrder.lockedAmount = takerPrevLock;
+        const msg = String(err?.message || err);
+        if (msg.includes("Maker")) {
+          console.warn(`[OrderBook] Evicting insolvent resting maker order (${makerOrder.id}) during processOrder:`, msg);
+          const makerUnlock = this.calculateRemainingLockForOrder(makerOrder, makerRemainingQty);
+          this.removeNode(makerNode, makerRemainingQty);
+          makerOrder.status = "CANCELLED";
+          makerOrder.lockedAmount = "0";
+          makerOrder.updatedAt = Date.now();
+          db.orders.set(makerOrder.id, makerOrder);
+          result.cancelledOrders.push(makerOrder);
+          result.events.push(this.recordEvent("ORDER_CANCELLED", { orderId: makerOrder.id, reason: "SETTLEMENT_INVARIANT_EVICTION" }));
+          if (makerUnlock > 0n) {
+            const unlockCurrency = makerOrder.side === "BUY" ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
+            try {
+              LedgerService.unlockBalanceUpToLocked(makerOrder.userId, unlockCurrency, makerUnlock);
+            } catch {
+            }
+          }
+          continue;
+        }
+        throw err;
+      }
       const newMakerFilled = BigInt(makerOrder.filledQuantity) + matchQty;
       makerOrder.filledQuantity = newMakerFilled.toString();
       makerOrder.status = newMakerFilled === BigInt(makerOrder.quantity) ? "FILLED" : "PARTIALLY_FILLED";
       makerOrder.updatedAt = Date.now();
       db.orders.set(makerOrder.id, makerOrder);
       result.makerOrdersUpdated.push(makerOrder);
+      if (makerOrder.status === "FILLED") {
+        this.removeNode(makerNode, makerRemainingQty);
+      } else {
+        level.totalRemainingQty -= matchQty;
+        if (level.totalRemainingQty < 0n) level.totalRemainingQty = 0n;
+        this.markPriceDirty(makerNode.side, bestPrice);
+        this.invalidateCache(makerNode.side);
+      }
       takerRemainingQty = takerRemAfter;
       const newTakerFilled = BigInt(takerOrder.quantity) - takerRemainingQty;
       takerOrder.filledQuantity = newTakerFilled.toString();
@@ -6881,14 +9747,17 @@ var OrderBook = class {
       takerOrder.updatedAt = Date.now();
       db.orders.set(takerOrder.id, takerOrder);
       db.trades.push(trade);
+      postgresStore.enqueueTrade(trade);
       this.updateTickerWithTrade(trade);
       klineService.processTrade(trade);
       result.trades.push(trade);
       result.events.push(this.recordEvent("ORDER_MATCHED", trade));
-      if (makerOrder.status === "FILLED") {
-        bookSide.splice(bookIdx, 1);
-      } else {
-        bookIdx += 1;
+      for (const listener of tradeSettledListeners) {
+        try {
+          listener(trade);
+        } catch (err) {
+          console.warn("[OrderBook] Trade listener error:", err?.message || err);
+        }
       }
     }
     if (takerRemainingQty > 0n) {
@@ -6905,55 +9774,195 @@ var OrderBook = class {
           LedgerService.unlockBalanceUpToLocked(takerOrder.userId, unlockCurrency, remainingLock);
         }
       } else {
-        this.insertOrderIntoBook(takerOrder);
+        this.insertOrderIntoBook(takerOrder, result);
       }
     }
     return result;
   }
-  insertOrderIntoBook(order) {
-    if (order.side === "BUY") {
-      const price = BigInt(order.price);
-      let i = 0;
-      while (i < this.bids.length) {
-        const otherPrice = BigInt(this.bids[i].price);
-        if (price > otherPrice) {
-          break;
-        } else if (price === otherPrice && order.createdAt < this.bids[i].createdAt) {
-          break;
-        }
-        i++;
+  matchRestingBook(result) {
+    const res = result || {
+      trades: [],
+      takerOrder: {},
+      makerOrdersUpdated: [],
+      cancelledOrders: [],
+      events: []
+    };
+    while (this.bidPrices.length > 0 && this.askPrices.length > 0) {
+      const bidPrice = this.bidPrices[0];
+      const askPrice = this.askPrices[0];
+      if (bidPrice < askPrice) {
+        break;
       }
-      this.bids.splice(i, 0, order);
-    } else {
-      const price = BigInt(order.price);
-      let i = 0;
-      while (i < this.asks.length) {
-        const otherPrice = BigInt(this.asks[i].price);
-        if (price < otherPrice) {
-          break;
-        } else if (price === otherPrice && order.createdAt < this.asks[i].createdAt) {
-          break;
-        }
-        i++;
+      const bidLevel = this.bidLevels.get(bidPrice);
+      const askLevel = this.askLevels.get(askPrice);
+      if (!bidLevel || !bidLevel.head) {
+        this.bidLevels.delete(bidPrice);
+        this.bidPrices.shift();
+        continue;
       }
-      this.asks.splice(i, 0, order);
+      if (!askLevel || !askLevel.head) {
+        this.askLevels.delete(askPrice);
+        this.askPrices.shift();
+        continue;
+      }
+      const bestBidNode = bidLevel.head;
+      const bestAskNode = askLevel.head;
+      const bestBid = bestBidNode.order;
+      const bestAsk = bestAskNode.order;
+      const isBidMaker = bestBid.createdAt <= bestAsk.createdAt;
+      const makerNode = isBidMaker ? bestBidNode : bestAskNode;
+      const takerNode = isBidMaker ? bestAskNode : bestBidNode;
+      const makerOrder = makerNode.order;
+      const takerOrder = takerNode.order;
+      const makerRem = BigInt(makerOrder.quantity) - BigInt(makerOrder.filledQuantity);
+      const takerRem = BigInt(takerOrder.quantity) - BigInt(takerOrder.filledQuantity);
+      if (makerRem <= 0n) {
+        this.removeNode(makerNode, 0n);
+        continue;
+      }
+      if (takerRem <= 0n) {
+        this.removeNode(takerNode, 0n);
+        continue;
+      }
+      const matchQty = takerRem < makerRem ? takerRem : makerRem;
+      const executionPriceUnits = BigInt(makerOrder.price);
+      const quoteVolumeUnits = PrecisionMath.calculateQuoteAmount(
+        matchQty,
+        this.pairConfig.baseDecimals,
+        executionPriceUnits
+      );
+      const isSelfTrade = makerOrder.userId === takerOrder.userId;
+      const makerFeeUnits = isSelfTrade ? 0n : PrecisionMath.calculateFee(quoteVolumeUnits, this.pairConfig.makerFeeBps);
+      const takerFeeUnits = isSelfTrade ? 0n : PrecisionMath.calculateFee(quoteVolumeUnits, this.pairConfig.takerFeeBps);
+      const makerPrevLock = makerOrder.lockedAmount;
+      const takerPrevLock = takerOrder.lockedAmount;
+      const makerRemAfter = makerRem - matchQty;
+      const takerRemAfter = takerRem - matchQty;
+      const makerLockedSliceUnits = this.consumeOrderLockSlice(makerOrder, matchQty, makerRem, makerRemAfter);
+      const takerLockedSliceUnits = this.consumeOrderLockSlice(takerOrder, matchQty, takerRem, takerRemAfter);
+      const tradeId = crypto6.randomUUID();
+      const trade = {
+        id: tradeId,
+        pairId: this.pairId,
+        makerOrderId: makerOrder.id,
+        takerOrderId: takerOrder.id,
+        makerUserId: makerOrder.userId,
+        takerUserId: takerOrder.userId,
+        price: executionPriceUnits.toString(),
+        quantity: matchQty.toString(),
+        quoteVolume: quoteVolumeUnits.toString(),
+        makerFee: makerFeeUnits.toString(),
+        takerFee: takerFeeUnits.toString(),
+        takerSide: takerOrder.side,
+        createdAt: Date.now()
+      };
+      try {
+        LedgerService.settleTrade({
+          tradeId,
+          pairId: this.pairId,
+          makerUserId: makerOrder.userId,
+          takerUserId: takerOrder.userId,
+          makerSide: makerOrder.side,
+          matchPriceUnits: executionPriceUnits,
+          matchQuantityUnits: matchQty,
+          quoteVolumeUnits,
+          makerFeeUnits,
+          takerFeeUnits,
+          makerLockedSliceUnits,
+          takerLockedSliceUnits,
+          baseCurrency: this.pairConfig.baseCurrency,
+          quoteCurrency: this.pairConfig.quoteCurrency
+        });
+      } catch (err) {
+        makerOrder.lockedAmount = makerPrevLock;
+        takerOrder.lockedAmount = takerPrevLock;
+        const msg = String(err?.message || err);
+        console.error(`[OrderBook] Match settlement failed for resting cross (${makerOrder.id} vs ${takerOrder.id}):`, msg);
+        const evictNode = (node) => {
+          const ord = node.order;
+          const rem = BigInt(ord.quantity) - BigInt(ord.filledQuantity);
+          const unlockAmt = this.calculateRemainingLockForOrder(ord, rem);
+          this.removeNode(node, rem > 0n ? rem : 0n);
+          ord.status = "CANCELLED";
+          ord.lockedAmount = "0";
+          ord.updatedAt = Date.now();
+          db.orders.set(ord.id, ord);
+          res.cancelledOrders.push(ord);
+          res.events.push(this.recordEvent("ORDER_CANCELLED", { orderId: ord.id, reason: "SETTLEMENT_INVARIANT_EVICTION" }));
+          if (unlockAmt > 0n) {
+            const unlockCurr = ord.side === "BUY" ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
+            try {
+              LedgerService.unlockBalanceUpToLocked(ord.userId, unlockCurr, unlockAmt);
+            } catch {
+            }
+          }
+        };
+        if (msg.includes("Taker")) {
+          evictNode(takerNode);
+        } else {
+          evictNode(makerNode);
+        }
+        continue;
+      }
+      makerOrder.filledQuantity = (BigInt(makerOrder.filledQuantity) + matchQty).toString();
+      makerOrder.updatedAt = Date.now();
+      if (BigInt(makerOrder.filledQuantity) >= BigInt(makerOrder.quantity)) {
+        makerOrder.status = "FILLED";
+        makerOrder.lockedAmount = "0";
+        this.removeNode(makerNode, makerRem);
+      } else {
+        makerOrder.status = "PARTIALLY_FILLED";
+        makerNode.level.totalRemainingQty -= matchQty;
+        if (makerNode.level.totalRemainingQty < 0n) makerNode.level.totalRemainingQty = 0n;
+        this.markPriceDirty(makerNode.side, makerNode.priceUnits);
+        this.invalidateCache(makerNode.side);
+      }
+      db.orders.set(makerOrder.id, makerOrder);
+      if (!res.makerOrdersUpdated.some((o) => o.id === makerOrder.id)) {
+        res.makerOrdersUpdated.push(makerOrder);
+      }
+      takerOrder.filledQuantity = (BigInt(takerOrder.filledQuantity) + matchQty).toString();
+      takerOrder.updatedAt = Date.now();
+      if (BigInt(takerOrder.filledQuantity) >= BigInt(takerOrder.quantity)) {
+        takerOrder.status = "FILLED";
+        takerOrder.lockedAmount = "0";
+        this.removeNode(takerNode, takerRem);
+      } else {
+        takerOrder.status = "PARTIALLY_FILLED";
+        takerNode.level.totalRemainingQty -= matchQty;
+        if (takerNode.level.totalRemainingQty < 0n) takerNode.level.totalRemainingQty = 0n;
+        this.markPriceDirty(takerNode.side, takerNode.priceUnits);
+        this.invalidateCache(takerNode.side);
+      }
+      db.orders.set(takerOrder.id, takerOrder);
+      if (!res.makerOrdersUpdated.some((o) => o.id === takerOrder.id) && takerOrder.id !== res.takerOrder?.id) {
+        res.makerOrdersUpdated.push(takerOrder);
+      }
+      db.trades.push(trade);
+      postgresStore.enqueueTrade(trade);
+      this.updateTickerWithTrade(trade);
+      klineService.processTrade(trade);
+      res.trades.push(trade);
+      res.events.push(this.recordEvent("ORDER_MATCHED", trade));
+      for (const listener of tradeSettledListeners) {
+        try {
+          listener(trade);
+        } catch (err) {
+          console.warn("[OrderBook] Trade listener error:", err?.message || err);
+        }
+      }
     }
+    return res;
+  }
+  insertOrderIntoBook(order, result) {
+    if (!this.orderIndex.has(order.id)) {
+      this.insertNode(order);
+    }
+    return this.matchRestingBook(result);
   }
   cancelOrder(orderId, userId, userRole) {
-    let targetOrder;
-    let foundIn = "";
-    let index = -1;
-    index = this.bids.findIndex((o) => o.id === orderId);
-    if (index !== -1) {
-      targetOrder = this.bids[index];
-      foundIn = "bids";
-    } else {
-      index = this.asks.findIndex((o) => o.id === orderId);
-      if (index !== -1) {
-        targetOrder = this.asks[index];
-        foundIn = "asks";
-      }
-    }
+    const node = this.orderIndex.get(orderId);
+    let targetOrder = node?.order;
     if (!targetOrder) {
       const dbOrder = db.orders.get(orderId);
       if (dbOrder) {
@@ -6968,18 +9977,13 @@ var OrderBook = class {
     const roleUpper = (userRole || "").toUpperCase();
     const isOwner = targetOrder.userId === userId;
     const isPrivileged = roleUpper === "ADMIN" || roleUpper === "SUPERADMIN" || roleUpper === "MM";
-    const isBotOrder = Boolean(
-      targetOrder.clientOrderId && (targetOrder.clientOrderId.startsWith("bot-") || targetOrder.clientOrderId.startsWith("shft-") || targetOrder.clientOrderId.includes("-ord-") || targetOrder.clientOrderId.includes("-vol-") || targetOrder.clientOrderId.includes("shft"))
-    );
-    if (!isOwner && !isPrivileged && !isBotOrder) {
+    if (!isOwner && !isPrivileged) {
       throw new Error("Anda tidak memiliki otorisasi untuk membatalkan order ini");
     }
-    if (foundIn === "bids" && index !== -1) {
-      this.bids.splice(index, 1);
-    } else if (foundIn === "asks" && index !== -1) {
-      this.asks.splice(index, 1);
-    }
     const remainingQty = BigInt(targetOrder.quantity) - BigInt(targetOrder.filledQuantity);
+    if (node) {
+      this.removeNode(node, remainingQty > 0n ? remainingQty : 0n);
+    }
     const unlockAmount = this.calculateRemainingLockForOrder(targetOrder, remainingQty);
     targetOrder.status = "CANCELLED";
     targetOrder.lockedAmount = "0";
@@ -6993,55 +9997,57 @@ var OrderBook = class {
     return targetOrder;
   }
   updateTickerWithTrade(trade) {
-    const updated = db.recalculatePair24hStats(this.pairId);
+    const updated = db.recordTradeFor24hStats(trade);
     if (updated) {
       this.pairConfig = { ...updated };
     }
   }
   /**
-   * Get L2 Depth Snapshot (Aggregated by Price level)
+   * Consume incremental L2 price-level changes since last check for sequence-numbered WS delta broadcasts.
+   */
+  consumeDepthDeltas() {
+    const bids = [];
+    const asks = [];
+    for (const p of this.dirtyBidPrices) {
+      const lvl = this.bidLevels.get(p);
+      bids.push([p.toString(), lvl ? lvl.totalRemainingQty.toString() : "0"]);
+    }
+    for (const p of this.dirtyAskPrices) {
+      const lvl = this.askLevels.get(p);
+      asks.push([p.toString(), lvl ? lvl.totalRemainingQty.toString() : "0"]);
+    }
+    this.dirtyBidPrices.clear();
+    this.dirtyAskPrices.clear();
+    return {
+      sequence: this.eventSequence,
+      bids,
+      asks
+    };
+  }
+  /**
+   * Get L2 Depth Snapshot in O(limit) directly from aggregated PriceLevel queues.
    */
   getDepth(limit = 60) {
-    const bidMap = /* @__PURE__ */ new Map();
-    for (const b of this.bids) {
-      const rem = BigInt(b.quantity) - BigInt(b.filledQuantity);
-      if (rem > 0n) {
-        bidMap.set(b.price, (bidMap.get(b.price) || 0n) + rem);
-      }
-    }
-    const askMap = /* @__PURE__ */ new Map();
-    for (const a of this.asks) {
-      const rem = BigInt(a.quantity) - BigInt(a.filledQuantity);
-      if (rem > 0n) {
-        askMap.set(a.price, (askMap.get(a.price) || 0n) + rem);
-      }
-    }
-    const sortedBids = Array.from(bidMap.entries()).sort((a, b) => {
-      const diff = BigInt(b[0]) - BigInt(a[0]);
-      return diff > 0n ? 1 : diff < 0n ? -1 : 0;
-    });
     let cumBid = 0n;
     const aggregatedBids = [];
-    for (const [p, q] of sortedBids) {
-      cumBid += q;
-      aggregatedBids.push([p, q.toString(), cumBid.toString()]);
-      if (aggregatedBids.length >= limit) break;
+    for (let i = 0; i < this.bidPrices.length && aggregatedBids.length < limit; i++) {
+      const lvl = this.bidLevels.get(this.bidPrices[i]);
+      if (!lvl || lvl.totalRemainingQty <= 0n) continue;
+      cumBid += lvl.totalRemainingQty;
+      aggregatedBids.push([lvl.priceStr, lvl.totalRemainingQty.toString(), cumBid.toString()]);
     }
-    const sortedAsks = Array.from(askMap.entries()).sort((a, b) => {
-      const diff = BigInt(a[0]) - BigInt(b[0]);
-      return diff > 0n ? 1 : diff < 0n ? -1 : 0;
-    });
     let cumAsk = 0n;
     const aggregatedAsks = [];
-    for (const [p, q] of sortedAsks) {
-      cumAsk += q;
-      aggregatedAsks.push([p, q.toString(), cumAsk.toString()]);
-      if (aggregatedAsks.length >= limit) break;
+    for (let i = 0; i < this.askPrices.length && aggregatedAsks.length < limit; i++) {
+      const lvl = this.askLevels.get(this.askPrices[i]);
+      if (!lvl || lvl.totalRemainingQty <= 0n) continue;
+      cumAsk += lvl.totalRemainingQty;
+      aggregatedAsks.push([lvl.priceStr, lvl.totalRemainingQty.toString(), cumAsk.toString()]);
     }
     let spread = "0";
-    if (sortedBids.length > 0 && sortedAsks.length > 0) {
-      const bestBid = BigInt(sortedBids[0][0]);
-      const bestAsk = BigInt(sortedAsks[0][0]);
+    if (aggregatedBids.length > 0 && aggregatedAsks.length > 0) {
+      const bestBid = BigInt(aggregatedBids[0][0]);
+      const bestAsk = BigInt(aggregatedAsks[0][0]);
       if (bestAsk > bestBid) {
         spread = (bestAsk - bestBid).toString();
       }
@@ -7384,15 +10390,24 @@ var MatchingEngineManager = class {
     this.initializeBooks();
   }
   initializeBooks() {
+    this.orderBooks.clear();
     for (const [pairId, pair] of db.tradingPairs.entries()) {
       const book = new OrderBook(pair);
-      for (const order of db.orders.values()) {
-        if (order.pairId === pairId && (order.status === "NEW" || order.status === "PARTIALLY_FILLED")) {
-          book.insertOrderIntoBook(order);
-        }
-      }
       this.orderBooks.set(pairId, book);
     }
+    for (const id of db.openOrderIds) {
+      const order = db.orders.get(id);
+      if (order && (order.status === "NEW" || order.status === "PARTIALLY_FILLED")) {
+        const book = this.orderBooks.get(order.pairId);
+        if (book) book.insertOrderIntoBook(order);
+      }
+    }
+  }
+  reinitializeBooks() {
+    this.initializeBooks();
+  }
+  getOpenOrderCount() {
+    return db.openOrderIds.size;
   }
   getOrderBook(pairId) {
     const book = this.orderBooks.get(pairId);
@@ -7433,6 +10448,22 @@ var MatchingEngineManager = class {
     if (qtyUnits > BigInt(pair.maxOrderSize)) {
       throw new Error(`Kuantitas order melebihi batas maksimum: ${pair.maxOrderSize}`);
     }
+    const book = this.getOrderBook(input.pairId);
+    const maxPairOpenOrders = Number(process.env.MAX_BOOK_ORDERS_PER_PAIR || 5e4);
+    if (book.totalOpenOrdersCount >= maxPairOpenOrders && input.orderType === "LIMIT") {
+      throw new Error(`Antrean order book untuk ${input.pairId} mencapai kapasitas maksimum (${maxPairOpenOrders}). Coba sesaat lagi.`);
+    }
+    if (input.clientOrderId) {
+      const userOrders = db.ordersByUser.get(input.userId);
+      if (userOrders) {
+        for (const existingId of userOrders) {
+          const ord = db.orders.get(existingId);
+          if (ord && ord.pairId === input.pairId && ord.clientOrderId === input.clientOrderId && (ord.status === "NEW" || ord.status === "PARTIALLY_FILLED")) {
+            throw new Error(`Duplicate clientOrderId detected for active order (${input.clientOrderId})`);
+          }
+        }
+      }
+    }
     let priceUnits = 0n;
     if (input.orderType === "LIMIT") {
       if (!input.price || BigInt(input.price) <= 0n) {
@@ -7440,18 +10471,18 @@ var MatchingEngineManager = class {
       }
       priceUnits = BigInt(input.price);
     } else {
-      const book2 = this.getOrderBook(input.pairId);
       if (input.side === "BUY") {
-        if (book2.asks.length === 0) {
+        const bestAsk = book.bestAskPrice;
+        if (bestAsk === null) {
           throw new Error("Tidak ada likuiditas jual (ask) untuk market order beli saat ini");
         }
-        const bestAsk = BigInt(book2.asks[0].price);
         priceUnits = bestAsk * 101n / 100n;
       } else {
-        if (book2.bids.length === 0) {
+        const bestBid = book.bestBidPrice;
+        if (bestBid === null) {
           throw new Error("Tidak ada likuiditas beli (bid) untuk market order jual saat ini");
         }
-        priceUnits = BigInt(book2.bids[0].price);
+        priceUnits = bestBid;
       }
     }
     let lockedAmount = 0n;
@@ -7486,8 +10517,25 @@ var MatchingEngineManager = class {
       updatedAt: Date.now()
     };
     db.orders.set(order.id, order);
-    const book = this.getOrderBook(input.pairId);
-    const result = book.processOrder(order);
+    let result;
+    try {
+      result = book.processOrder(order);
+    } catch (err) {
+      const remLock = BigInt(order.lockedAmount || "0");
+      if (order.status === "NEW" || order.status === "PARTIALLY_FILLED") {
+        order.status = "CANCELLED";
+        order.lockedAmount = "0";
+        order.updatedAt = Date.now();
+        db.orders.set(order.id, order);
+        if (remLock > 0n) {
+          try {
+            LedgerService.unlockBalanceUpToLocked(input.userId, lockedCurrency, remLock);
+          } catch {
+          }
+        }
+      }
+      throw err;
+    }
     const elapsedMs = performance.now() - startMs;
     engineTelemetry.recordOrderPlaced(input.pairId, elapsedMs);
     return result;
@@ -7528,21 +10576,85 @@ init_database();
 // server/websocket/MarketDataWs.ts
 import { WebSocket } from "ws";
 init_database();
+var SOFT_BUFFER_LIMIT_BYTES = 1024 * 1024;
+var HARD_BUFFER_LIMIT_BYTES = 2 * 1024 * 1024;
 var MarketDataWebSocketService = class {
   constructor() {
     this.wss = null;
     this.clients = /* @__PURE__ */ new Set();
     this.depthInterval = null;
+    this.heartbeatInterval = null;
+    this.lastBroadcastDepthSeq = /* @__PURE__ */ new Map();
+    this.slowClientsDropped = 0;
   }
   setBotProvider(fn) {
     this.botProvider = fn;
   }
+  setModularBotsProvider(fn) {
+    this.modularBotsProvider = fn;
+  }
+  getConnectionStats() {
+    return {
+      activeConnections: this.clients.size,
+      slowClientsDropped: this.slowClientsDropped
+    };
+  }
+  safeSend(client, message) {
+    if (client.ws.readyState !== WebSocket.OPEN) return false;
+    const buffered = client.ws.bufferedAmount;
+    if (buffered >= HARD_BUFFER_LIMIT_BYTES) {
+      this.slowClientsDropped += 1;
+      this.clients.delete(client);
+      try {
+        client.ws.terminate();
+      } catch {
+      }
+      return false;
+    }
+    if (buffered >= SOFT_BUFFER_LIMIT_BYTES) {
+      return false;
+    }
+    try {
+      client.ws.send(message);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  isPrivateChannel(channel) {
+    return channel.startsWith("orders:") || channel === "orders" || channel.startsWith("bots:") || channel === "bots" || channel.startsWith("modular_bots:") || channel === "modular_bots" || channel.startsWith("notifications:") || channel === "notifications";
+  }
+  authenticateSubscription(sub, token) {
+    if (typeof token === "string" && token.trim().length > 0) {
+      const cleanToken = token.startsWith("Bearer ") ? token.slice(7).trim() : token.trim();
+      const verified = AuthService.authenticateToken(cleanToken);
+      if (verified) {
+        sub.userId = verified.id;
+        sub.userRole = (verified.role || "").toUpperCase();
+        return true;
+      }
+      return false;
+    }
+    return Boolean(sub.userId);
+  }
+  canSubscribePrivateChannel(sub, channel) {
+    if (!sub.userId) return false;
+    const isAdmin = sub.userRole === "ADMIN" || sub.userRole === "SUPERADMIN";
+    if (!channel.includes(":")) {
+      return channel === "bots" || channel === "modular_bots" ? isAdmin || sub.userRole === "MM" : isAdmin;
+    }
+    const targetUserId = channel.split(":")[1];
+    return isAdmin || targetUserId === sub.userId;
+  }
   initialize(wss) {
     this.wss = wss;
     wss.on("connection", (ws) => {
-      const sub = { ws, channels: /* @__PURE__ */ new Set(["ticker"]) };
+      const sub = { ws, channels: /* @__PURE__ */ new Set(["ticker"]), isAlive: true };
       this.clients.add(sub);
-      ws.send(JSON.stringify({
+      ws.on("pong", () => {
+        sub.isAlive = true;
+      });
+      this.safeSend(sub, JSON.stringify({
         type: "snapshot",
         channel: "ticker",
         data: Array.from(db.tradingPairs.values())
@@ -7550,46 +10662,122 @@ var MarketDataWebSocketService = class {
       ws.on("message", (message) => {
         try {
           const payload = JSON.parse(message.toString());
-          if (payload.action === "subscribe" && payload.channel) {
-            sub.channels.add(payload.channel);
-            if (payload.userId) sub.userId = payload.userId;
-            if (payload.channel.startsWith("depth:")) {
-              const pairId = payload.channel.split(":")[1];
+          if (!payload || typeof payload !== "object") return;
+          if (payload.action === "ping") {
+            this.safeSend(sub, JSON.stringify({ type: "pong", ts: Date.now() }));
+            return;
+          }
+          if (payload.action === "auth" && typeof payload.token === "string") {
+            const ok = this.authenticateSubscription(sub, payload.token);
+            this.safeSend(sub, JSON.stringify(
+              ok ? { type: "auth_ok", userId: sub.userId } : { type: "error", code: "UNAUTHORIZED", message: "Invalid WebSocket authentication token" }
+            ));
+            return;
+          }
+          if (payload.action === "subscribe" && typeof payload.channel === "string") {
+            const channel = payload.channel;
+            if (payload.token) {
+              this.authenticateSubscription(sub, payload.token);
+            }
+            if (this.isPrivateChannel(channel)) {
+              if (!this.canSubscribePrivateChannel(sub, channel)) {
+                this.safeSend(sub, JSON.stringify({
+                  type: "error",
+                  code: "UNAUTHORIZED",
+                  channel,
+                  message: "Authentication required or unauthorized for private channel"
+                }));
+                return;
+              }
+            }
+            sub.channels.add(channel);
+            if (channel.startsWith("depth:")) {
+              const pairId = channel.split(":")[1];
               const book = matchingEngine.getOrderBook(pairId);
               const depthData = book.getDepth(60);
-              ws.send(JSON.stringify({
+              this.safeSend(sub, JSON.stringify({
                 type: "depth",
                 pairId,
-                channel: payload.channel,
+                channel,
+                seq: book.eventSequence,
                 data: depthData
               }));
             }
-            if (payload.channel.startsWith("bots") || payload.channel === "bots") {
-              const targetUserId = payload.channel.includes(":") ? payload.channel.split(":")[1] : sub.userId || payload.userId;
+            if ((channel.startsWith("bots:") || channel === "bots") && sub.userId) {
+              const requestedId = channel.includes(":") ? channel.split(":")[1] : sub.userId;
+              const isAdmin = sub.userRole === "ADMIN" || sub.userRole === "SUPERADMIN";
+              const targetUserId = isAdmin ? requestedId : sub.userId;
               if (targetUserId && this.botProvider) {
                 const userBots = this.botProvider(targetUserId);
-                ws.send(JSON.stringify({
+                this.safeSend(sub, JSON.stringify({
                   type: "bot_snapshot",
-                  channel: payload.channel,
+                  channel,
                   data: userBots
                 }));
               }
             }
-          } else if (payload.action === "unsubscribe" && payload.channel) {
+            if ((channel.startsWith("modular_bots:") || channel === "modular_bots") && sub.userId) {
+              const requestedId = channel.includes(":") ? channel.split(":")[1] : sub.userId;
+              const isAdmin = sub.userRole === "ADMIN" || sub.userRole === "SUPERADMIN";
+              const targetUserId = isAdmin ? requestedId : sub.userId;
+              if (targetUserId && this.modularBotsProvider) {
+                this.safeSend(sub, JSON.stringify({
+                  type: "modular_bot_snapshot",
+                  channel,
+                  data: this.modularBotsProvider(targetUserId)
+                }));
+              }
+            }
+          } else if (payload.action === "unsubscribe" && typeof payload.channel === "string") {
             sub.channels.delete(payload.channel);
           }
-        } catch (err) {
+        } catch {
         }
       });
       ws.on("close", () => {
         this.clients.delete(sub);
       });
+      ws.on("error", () => {
+        this.clients.delete(sub);
+      });
     });
+    this.heartbeatInterval = setInterval(() => {
+      for (const client of this.clients) {
+        if (!client.isAlive) {
+          this.clients.delete(client);
+          try {
+            client.ws.terminate();
+          } catch {
+          }
+          continue;
+        }
+        client.isAlive = false;
+        try {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.ping();
+          }
+        } catch {
+        }
+      }
+    }, 15e3);
+    this.heartbeatInterval.unref?.();
     this.depthInterval = setInterval(() => {
       this.broadcastPeriodicDepth();
-    }, 150);
+    }, 250);
+    this.depthInterval.unref?.();
+  }
+  shutdown() {
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
+    }
+    if (this.depthInterval) {
+      clearInterval(this.depthInterval);
+      this.depthInterval = null;
+    }
   }
   broadcastPeriodicDepth() {
+    if (this.clients.size === 0) return;
     for (const [pairId] of db.tradingPairs.entries()) {
       const channel = `depth:${pairId}`;
       let hasSubscribers = false;
@@ -7601,15 +10789,24 @@ var MarketDataWebSocketService = class {
       }
       if (hasSubscribers) {
         const book = matchingEngine.getOrderBook(pairId);
+        const prevSeq = this.lastBroadcastDepthSeq.get(pairId);
+        if (prevSeq !== void 0 && prevSeq === book.eventSequence) {
+          continue;
+        }
+        this.lastBroadcastDepthSeq.set(pairId, book.eventSequence);
         const depth = book.getDepth(60);
-        this.broadcast(channel, { type: "depth", pairId, data: depth });
+        const delta = book.consumeDepthDeltas();
+        this.broadcast(channel, { type: "depth", pairId, seq: book.eventSequence, delta, data: depth });
       }
     }
   }
   broadcastDepth(pairId) {
+    if (this.clients.size === 0) return;
     const book = matchingEngine.getOrderBook(pairId);
+    this.lastBroadcastDepthSeq.set(pairId, book.eventSequence);
     const depth = book.getDepth(60);
-    this.broadcast(`depth:${pairId}`, { type: "depth", pairId, data: depth });
+    const delta = book.consumeDepthDeltas();
+    this.broadcast(`depth:${pairId}`, { type: "depth", pairId, seq: book.eventSequence, delta, data: depth });
   }
   broadcastTicker(pair) {
     if (pair) {
@@ -7634,8 +10831,8 @@ var MarketDataWebSocketService = class {
     }
     const message = JSON.stringify({ channel, ...payload });
     for (const client of this.clients) {
-      if ((client.channels.has(channel) || channel === "ticker") && client.ws.readyState === WebSocket.OPEN && client.ws.bufferedAmount < 1024 * 1024) {
-        client.ws.send(message);
+      if (client.channels.has(channel) || channel === "ticker") {
+        this.safeSend(client, message);
       }
     }
   }
@@ -7647,8 +10844,9 @@ var MarketDataWebSocketService = class {
       pair: db.tradingPairs.get(trade.pairId)
     });
     for (const client of this.clients) {
-      if ((client.userId === trade.makerUserId || client.userId === trade.takerUserId) && client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(JSON.stringify({
+      if (!client.userId) continue;
+      if (client.userId === trade.makerUserId || client.userId === trade.takerUserId) {
+        this.safeSend(client, JSON.stringify({
           type: "trade_notification",
           channel: `orders:${client.userId}`,
           data: trade
@@ -7658,13 +10856,16 @@ var MarketDataWebSocketService = class {
   }
   broadcastOrderUpdate(order) {
     const channel = `orders:${order.userId}`;
+    const msg = JSON.stringify({
+      type: "order_update",
+      channel,
+      data: order
+    });
     for (const client of this.clients) {
-      if (client.userId === order.userId && client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(JSON.stringify({
-          type: "order_update",
-          channel,
-          data: order
-        }));
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === "ADMIN" || client.userRole === "SUPERADMIN";
+      if (client.userId === order.userId || isAdmin && client.channels.has(channel)) {
+        this.safeSend(client, msg);
       }
     }
   }
@@ -7676,8 +10877,10 @@ var MarketDataWebSocketService = class {
       data: bot
     });
     for (const client of this.clients) {
-      if ((client.userId === bot.userId || client.channels.has(channel) || client.channels.has("bots") || client.channels.has(`bots:${bot.userId}`)) && client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(message);
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === "ADMIN" || client.userRole === "SUPERADMIN";
+      if (client.userId === bot.userId || client.channels.has(channel) || isAdmin && client.channels.has("bots")) {
+        this.safeSend(client, message);
       }
     }
   }
@@ -7689,8 +10892,10 @@ var MarketDataWebSocketService = class {
       data: bot || { id: botId, status: "STOPPED" }
     });
     for (const client of this.clients) {
-      if ((client.userId === userId || client.channels.has(channel) || client.channels.has("bots") || client.channels.has(`bots:${userId}`)) && client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(message);
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === "ADMIN" || client.userRole === "SUPERADMIN";
+      if (client.userId === userId || client.channels.has(channel) || isAdmin && client.channels.has("bots")) {
+        this.safeSend(client, message);
       }
     }
   }
@@ -7701,9 +10906,7 @@ var MarketDataWebSocketService = class {
       data: assets
     });
     for (const client of this.clients) {
-      if (client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(message);
-      }
+      this.safeSend(client, message);
     }
   }
   broadcastUserNotification(userId, notification) {
@@ -7714,8 +10917,9 @@ var MarketDataWebSocketService = class {
       data: notification
     });
     for (const client of this.clients) {
-      if ((client.userId === userId || client.channels.has(channel)) && client.ws.readyState === WebSocket.OPEN && client.ws.bufferedAmount < 1024 * 1024) {
-        client.ws.send(message);
+      if (!client.userId) continue;
+      if (client.userId === userId || client.channels.has(channel)) {
+        this.safeSend(client, message);
       }
     }
   }
@@ -7726,8 +10930,51 @@ var MarketDataWebSocketService = class {
       data: announcement
     });
     for (const client of this.clients) {
-      if (client.ws.readyState === WebSocket.OPEN && client.ws.bufferedAmount < 1024 * 1024) {
-        client.ws.send(message);
+      this.safeSend(client, message);
+    }
+  }
+  broadcastModularBotUpdate(bot) {
+    const channel = `modular_bots:${bot.ownerUserId}`;
+    const message = JSON.stringify({
+      type: "modular_bot_updated",
+      channel,
+      data: bot
+    });
+    for (const client of this.clients) {
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === "ADMIN" || client.userRole === "SUPERADMIN";
+      if (client.userId === bot.ownerUserId || client.channels.has(channel) || isAdmin && client.channels.has("modular_bots")) {
+        this.safeSend(client, message);
+      }
+    }
+  }
+  broadcastModularSignal(userId, signal) {
+    const channel = `modular_bots:${userId}`;
+    const message = JSON.stringify({
+      type: "modular_bot_signal",
+      channel,
+      data: signal
+    });
+    for (const client of this.clients) {
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === "ADMIN" || client.userRole === "SUPERADMIN";
+      if (client.userId === userId || client.channels.has(channel) || isAdmin && client.channels.has("modular_bots")) {
+        this.safeSend(client, message);
+      }
+    }
+  }
+  broadcastModularExecution(userId, execution) {
+    const channel = `modular_bots:${userId}`;
+    const message = JSON.stringify({
+      type: "modular_bot_execution",
+      channel,
+      data: execution
+    });
+    for (const client of this.clients) {
+      if (!client.userId) continue;
+      const isAdmin = client.userRole === "ADMIN" || client.userRole === "SUPERADMIN";
+      if (client.userId === userId || client.channels.has(channel) || isAdmin && client.channels.has("modular_bots")) {
+        this.safeSend(client, message);
       }
     }
   }
@@ -7736,7 +10983,7 @@ var marketWsService = new MarketDataWebSocketService();
 
 // server/services/MarketLifecycleScheduler.ts
 init_database();
-import crypto11 from "crypto";
+import crypto12 from "crypto";
 
 // server/services/listing/ListingActivationService.ts
 init_database();
@@ -8168,6 +11415,1928 @@ var ListingActivationService = class {
   }
 };
 
+// server/services/earn/EarnService.ts
+init_database();
+import crypto11 from "crypto";
+init_PrecisionMath();
+init_FxConversionService();
+var MS_PER_DAY = 864e5;
+var EarnVaultConflictError = class extends Error {
+  constructor(message, dependencies) {
+    super(message);
+    this.statusCode = 409;
+    this.requiresForce = true;
+    this.name = "EarnVaultConflictError";
+    this.dependencies = dependencies;
+  }
+};
+var EarnService = class {
+  constructor() {
+    this.schedulerTimer = null;
+    this.ensureDefaultVaults();
+  }
+  /**
+   * Resolves double-entry debit legs for paying out Staking Earn yields.
+   * Priority 1: Exchange Fee Collector (`SYSTEM_FEE_ID`) in the payout asset.
+   * Priority 2: Fallback to Exchange Treasury Reserve (`SYSTEM_TREASURY_ID`) for any remaining shortfall.
+   * Preserves strict double-entry balance and prevents `SYSTEM_FEE_ID` overdraft.
+   */
+  buildYieldFundingDebits(asset, amountUnits) {
+    const feeAcc = db.createOrGetAccount(SYSTEM_FEE_ID, asset);
+    const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, asset);
+    const rawFeeAvail = BigInt(feeAcc.balanceAvailable || "0");
+    const feeAvail = rawFeeAvail > 0n ? rawFeeAvail : 0n;
+    const feeFundedUnits = feeAvail >= amountUnits ? amountUnits : feeAvail;
+    const treasuryFundedUnits = amountUnits - feeFundedUnits;
+    const entries = [];
+    if (feeFundedUnits > 0n) {
+      entries.push({ accountId: feeAcc.id, entryType: "DEBIT", amount: feeFundedUnits });
+    }
+    if (treasuryFundedUnits > 0n) {
+      entries.push({ accountId: treasuryAcc.id, entryType: "DEBIT", amount: treasuryFundedUnits });
+    }
+    const fundingSource = treasuryFundedUnits === 0n ? "EXCHANGE_FEE_POOL" : feeFundedUnits > 0n ? "HYBRID_FEE_AND_TREASURY" : "TREASURY_RESERVE";
+    return {
+      entries,
+      fundingSource,
+      feeFundedUnits,
+      treasuryFundedUnits
+    };
+  }
+  /**
+   * Checks whether all trading pairs where `symbol` is the base currency have been delisted
+   * (or the asset has been explicitly deleted/retired).
+   */
+  isSymbolDelisted(symbol) {
+    const clean = symbol.trim().toUpperCase();
+    if (db.deletedAssetSymbols.has(clean)) return true;
+    const basePairs = Array.from(db.tradingPairs.values()).filter(
+      (p) => p.baseCurrency.toUpperCase() === clean
+    );
+    if (basePairs.length > 0 && basePairs.every((p) => Boolean(p.isDelisted))) {
+      return true;
+    }
+    return false;
+  }
+  /**
+   * Resolves exact asset metadata from db.assets.
+   * When allowDeletedFallback is true, safely resolves deleted/delisted assets so admin & solvency
+   * views never crash on orphaned vaults.
+   */
+  resolveAssetInfo(symbol, allowDeletedFallback = false) {
+    const clean = symbol.trim().toUpperCase();
+    const isDelisted = this.isSymbolDelisted(clean);
+    for (const ast of db.assets.values()) {
+      if (ast.symbol.toUpperCase() === clean) {
+        return {
+          symbol: ast.symbol,
+          name: ast.name,
+          decimals: ast.decimals,
+          logoUrl: ast.logoUrl,
+          status: ast.status,
+          isAssetDeleted: false,
+          isDelisted: isDelisted || ast.status === "RETIRED"
+        };
+      }
+    }
+    if (!allowDeletedFallback) {
+      throw new Error(`Asset ${clean} tidak terdaftar di registry aset DIMONEX`);
+    }
+    let inferredDecimals = this.resolveCurrencyDecimals(clean);
+    for (const pos of db.earnPositions.values()) {
+      if (pos.asset.toUpperCase() === clean && Number.isInteger(pos.decimals)) {
+        inferredDecimals = pos.decimals;
+        break;
+      }
+    }
+    return {
+      symbol: clean,
+      name: `${clean} (Asset Terhapus)`,
+      decimals: inferredDecimals,
+      logoUrl: void 0,
+      status: "DELETED",
+      isAssetDeleted: true,
+      isDelisted: true
+    };
+  }
+  /**
+   * Computes live valuation in USD & IDR for 1 unit of an asset using real DB market pairs & FX rate.
+   */
+  getAssetValuationRates(symbol) {
+    const clean = symbol.trim().toUpperCase();
+    const fxRate = Math.max(1, fxConversionService.getCurrentRate().rate || 16350);
+    if (clean === "IDR") {
+      return { priceIdr: 1, priceUsd: 1 / fxRate };
+    }
+    if (clean === "USDT") {
+      const usdtIdrPair = db.tradingPairs.get("USDT-IDR");
+      const liveIdr = usdtIdrPair ? Number(PrecisionMath.formatFromUnits(BigInt(usdtIdrPair.lastPrice), usdtIdrPair.quoteDecimals, true)) : fxRate;
+      const effectiveIdr = Number.isFinite(liveIdr) && liveIdr > 0 ? liveIdr : fxRate;
+      return { priceIdr: effectiveIdr, priceUsd: 1 };
+    }
+    const idrPair = db.tradingPairs.get(`${clean}-IDR`);
+    if (idrPair && BigInt(idrPair.lastPrice) > 0n) {
+      const idrVal = Number(PrecisionMath.formatFromUnits(BigInt(idrPair.lastPrice), idrPair.quoteDecimals, true));
+      if (Number.isFinite(idrVal) && idrVal > 0) {
+        return { priceIdr: idrVal, priceUsd: idrVal / fxRate };
+      }
+    }
+    const usdtPair = db.tradingPairs.get(`${clean}-USDT`);
+    if (usdtPair && BigInt(usdtPair.lastPrice) > 0n) {
+      const usdVal = Number(PrecisionMath.formatFromUnits(BigInt(usdtPair.lastPrice), usdtPair.quoteDecimals, true));
+      if (Number.isFinite(usdVal) && usdVal > 0) {
+        return { priceIdr: usdVal * fxRate, priceUsd: usdVal };
+      }
+    }
+    return { priceIdr: 0, priceUsd: 0 };
+  }
+  unitsToUsdIdr(units, decimals, symbol) {
+    if (units <= 0n) return { usd: 0, idr: 0 };
+    const tokenQty = Number(PrecisionMath.formatFromUnits(units, decimals, true));
+    if (!Number.isFinite(tokenQty) || tokenQty <= 0) return { usd: 0, idr: 0 };
+    const { priceIdr, priceUsd } = this.getAssetValuationRates(symbol);
+    return {
+      usd: Math.round(tokenQty * priceUsd * 100) / 100,
+      idr: Math.round(tokenQty * priceIdr)
+    };
+  }
+  /**
+   * Seeds initial Institutional Earn Vaults strictly mapped to verified assets in db.assets
+   * only if db.earnVaults is currently empty. Zero mock balances or fake TVL are inserted.
+   */
+  ensureDefaultVaults() {
+    if (db.earnVaults.size > 0) return;
+    if (db.auditLogs.some(
+      (l) => l.action === "EARN_VAULT_DELETED" || l.action === "EARN_TOKEN_VAULTS_DELETED" || l.action === "EARN_ORPHANED_VAULTS_CLEANED"
+    )) {
+      return;
+    }
+    const now = Date.now();
+    const activeAssetSymbols = /* @__PURE__ */ new Set();
+    for (const ast of db.assets.values()) {
+      if (ast.status === "ACTIVE") activeAssetSymbols.add(ast.symbol.toUpperCase());
+    }
+    const candidates = [
+      {
+        id: "vault-usdt-flex",
+        asset: "USDT",
+        name: "Tether USD Institutional Flexible",
+        type: "FLEXIBLE",
+        durationDays: 0,
+        apyBps: 720,
+        // 7.20% APY
+        minStakeUnits: PrecisionMath.parseToUnits("10", 6).toString(),
+        maxStakeUnits: PrecisionMath.parseToUnits("250000", 6).toString(),
+        totalCapUnits: PrecisionMath.parseToUnits("5000000", 6).toString(),
+        earlyRedeemAllowed: true,
+        earlyRedeemPenaltyBps: 0,
+        autoCompoundSupported: true,
+        status: "ACTIVE",
+        isFeatured: true,
+        custodyNote: "Segregated Earn Custody Account \xB7 Daily 00:00 UTC Yield Distribution"
+      },
+      {
+        id: "vault-usdt-90d",
+        asset: "USDT",
+        name: "Tether USD 90-Day Prime Term",
+        type: "FIXED",
+        durationDays: 90,
+        apyBps: 1150,
+        // 11.50% APY
+        minStakeUnits: PrecisionMath.parseToUnits("100", 6).toString(),
+        maxStakeUnits: PrecisionMath.parseToUnits("500000", 6).toString(),
+        totalCapUnits: PrecisionMath.parseToUnits("10000000", 6).toString(),
+        earlyRedeemAllowed: true,
+        earlyRedeemPenaltyBps: 150,
+        // 1.50% principal penalty if redeemed before maturity
+        autoCompoundSupported: false,
+        status: "ACTIVE",
+        isFeatured: true,
+        custodyNote: "Locked Institutional Term Custody \xB7 Accrued Yield Daily UTC"
+      },
+      {
+        id: "vault-idr-flex",
+        asset: "IDR",
+        name: "Rupiah Treasury Flexible Yield",
+        type: "FLEXIBLE",
+        durationDays: 0,
+        apyBps: 580,
+        // 5.80% APY
+        minStakeUnits: PrecisionMath.parseToUnits("100000", 2).toString(),
+        // Rp 100,000
+        maxStakeUnits: PrecisionMath.parseToUnits("2000000000", 2).toString(),
+        // Rp 2B
+        totalCapUnits: PrecisionMath.parseToUnits("50000000000", 2).toString(),
+        // Rp 50B
+        earlyRedeemAllowed: true,
+        earlyRedeemPenaltyBps: 0,
+        autoCompoundSupported: true,
+        status: "ACTIVE",
+        isFeatured: false,
+        custodyNote: "IDR Segregated Liquidity Reserve \xB7 Instant Flexible Redemption"
+      },
+      {
+        id: "vault-btc-60d",
+        asset: "BTC",
+        name: "Bitcoin Prime 60-Day Vault",
+        type: "FIXED",
+        durationDays: 60,
+        apyBps: 425,
+        // 4.25% APY
+        minStakeUnits: PrecisionMath.parseToUnits("0.001", 8).toString(),
+        maxStakeUnits: PrecisionMath.parseToUnits("25", 8).toString(),
+        totalCapUnits: PrecisionMath.parseToUnits("250", 8).toString(),
+        earlyRedeemAllowed: true,
+        earlyRedeemPenaltyBps: 100,
+        // 1.00%
+        autoCompoundSupported: false,
+        status: "ACTIVE",
+        isFeatured: true,
+        custodyNote: "Cold-Vault Segregated Custody \xB7 Guaranteed Principal Return"
+      },
+      {
+        id: "vault-eth-flex",
+        asset: "ETH",
+        name: "Ethereum Validator Liquid Staking",
+        type: "STAKING",
+        durationDays: 0,
+        apyBps: 540,
+        // 5.40% APY
+        minStakeUnits: PrecisionMath.parseToUnits("0.01", 8).toString(),
+        maxStakeUnits: PrecisionMath.parseToUnits("500", 8).toString(),
+        totalCapUnits: PrecisionMath.parseToUnits("5000", 8).toString(),
+        earlyRedeemAllowed: true,
+        earlyRedeemPenaltyBps: 0,
+        autoCompoundSupported: true,
+        status: "ACTIVE",
+        isFeatured: false,
+        custodyNote: "On-Chain Validator Delegation Pool \xB7 Compounding Supported"
+      },
+      {
+        id: "vault-sol-30d",
+        asset: "SOL",
+        name: "Solana 30-Day Validator Staking",
+        type: "STAKING",
+        durationDays: 30,
+        apyBps: 780,
+        // 7.80% APY
+        minStakeUnits: PrecisionMath.parseToUnits("0.5", 8).toString(),
+        maxStakeUnits: PrecisionMath.parseToUnits("5000", 8).toString(),
+        totalCapUnits: PrecisionMath.parseToUnits("50000", 8).toString(),
+        earlyRedeemAllowed: true,
+        earlyRedeemPenaltyBps: 120,
+        autoCompoundSupported: false,
+        status: "ACTIVE",
+        isFeatured: false,
+        custodyNote: "Delegated Solana Epoch Staking \xB7 30-Day Institutional Term"
+      },
+      {
+        id: "vault-ton-launch",
+        asset: "TON",
+        name: "TON Network Ecosystem Launchpool",
+        type: "LAUNCHPOOL",
+        durationDays: 0,
+        apyBps: 1240,
+        // 12.40% APY
+        minStakeUnits: PrecisionMath.parseToUnits("5", 8).toString(),
+        maxStakeUnits: PrecisionMath.parseToUnits("25000", 8).toString(),
+        totalCapUnits: PrecisionMath.parseToUnits("250000", 8).toString(),
+        earlyRedeemAllowed: true,
+        earlyRedeemPenaltyBps: 0,
+        autoCompoundSupported: true,
+        status: "ACTIVE",
+        isFeatured: true,
+        custodyNote: "Ecosystem Staking Pool \xB7 Flexible Unstake Anytime"
+      }
+    ];
+    for (const c of candidates) {
+      if (!activeAssetSymbols.has(c.asset)) continue;
+      db.earnVaults.set(c.id, {
+        ...c,
+        createdAt: now,
+        updatedAt: now
+      });
+    }
+    db.scheduleSave();
+  }
+  /**
+   * Aggregates live TVL & staker counts directly from persisted EarnPosition entries.
+   */
+  getVaultLiveStats(vaultId) {
+    let totalStakedUnits = 0n;
+    const stakerUsers = /* @__PURE__ */ new Set();
+    let activePositionsCount = 0;
+    for (const pos of db.earnPositions.values()) {
+      if (pos.vaultId !== vaultId) continue;
+      if (pos.status === "REDEEMED") continue;
+      const pUnits = BigInt(pos.principalUnits || "0");
+      if (pUnits > 0n) {
+        totalStakedUnits += pUnits;
+        stakerUsers.add(pos.userId);
+        activePositionsCount += 1;
+      }
+    }
+    return {
+      totalStakedUnits,
+      activeStakersCount: stakerUsers.size,
+      activePositionsCount
+    };
+  }
+  enrichVault(vault) {
+    const assetInfo = this.resolveAssetInfo(vault.asset, true);
+    const stats = this.getVaultLiveStats(vault.id);
+    const capUnits = BigInt(vault.totalCapUnits || "0");
+    const remainingCapUnits = capUnits > 0n ? capUnits > stats.totalStakedUnits ? capUnits - stats.totalStakedUnits : 0n : 0n;
+    let utilizationBps = 0;
+    if (capUnits > 0n) {
+      utilizationBps = Number(stats.totalStakedUnits * 10000n / capUnits);
+      if (utilizationBps > 1e4) utilizationBps = 1e4;
+    }
+    const vals = this.unitsToUsdIdr(stats.totalStakedUnits, assetInfo.decimals, vault.asset);
+    return {
+      ...vault,
+      decimals: assetInfo.decimals,
+      assetName: assetInfo.name,
+      assetLogoUrl: assetInfo.logoUrl,
+      assetStatus: assetInfo.status,
+      isAssetDeleted: assetInfo.isAssetDeleted,
+      isDelisted: assetInfo.isDelisted,
+      apyPct: vault.apyBps / 100,
+      totalStakedUnits: stats.totalStakedUnits.toString(),
+      totalStakedDisplay: PrecisionMath.formatFromUnits(stats.totalStakedUnits, assetInfo.decimals, true),
+      totalStakedUsd: vals.usd,
+      totalStakedIdr: vals.idr,
+      remainingCapUnits: remainingCapUnits.toString(),
+      utilizationBps,
+      activeStakersCount: stats.activeStakersCount,
+      activePositionsCount: stats.activePositionsCount
+    };
+  }
+  listPublicVaults() {
+    this.ensureDefaultVaults();
+    const vaults = Array.from(db.earnVaults.values()).map((v) => this.enrichVault(v)).filter(
+      (v) => v.status !== "CLOSED" && !v.isAssetDeleted && !v.isDelisted && v.assetStatus !== "RETIRED"
+    ).sort((a, b) => Number(b.isFeatured) - Number(a.isFeatured) || b.apyBps - a.apyBps);
+    const uniqueStakers = /* @__PURE__ */ new Set();
+    let totalTvlUsd = 0;
+    let totalTvlIdr = 0;
+    for (const pos of db.earnPositions.values()) {
+      if (pos.status !== "REDEEMED" && BigInt(pos.principalUnits || "0") > 0n) {
+        uniqueStakers.add(pos.userId);
+      }
+    }
+    for (const v of vaults) {
+      totalTvlUsd += v.totalStakedUsd;
+      totalTvlIdr += v.totalStakedIdr;
+    }
+    let totalYieldDistributedUsd = 0;
+    for (const payout of db.earnPayouts) {
+      const vals = this.unitsToUsdIdr(BigInt(payout.amountUnits || "0"), payout.decimals, payout.asset);
+      totalYieldDistributedUsd += vals.usd;
+    }
+    return {
+      vaults,
+      platformStats: {
+        totalVaults: vaults.length,
+        activeVaults: vaults.filter((v) => v.status === "ACTIVE").length,
+        totalStakersCount: uniqueStakers.size,
+        totalValueLockedUsd: Math.round(totalTvlUsd * 100) / 100,
+        totalValueLockedIdr: Math.round(totalTvlIdr),
+        totalYieldDistributedUsd: Math.round(totalYieldDistributedUsd * 100) / 100
+      }
+    };
+  }
+  listAdminVaults() {
+    this.ensureDefaultVaults();
+    return Array.from(db.earnVaults.values()).map((v) => this.enrichVault(v)).sort((a, b) => b.createdAt - a.createdAt);
+  }
+  calculateDailyYieldUnits(principalUnits, apyBps) {
+    if (principalUnits <= 0n || apyBps <= 0) return 0n;
+    return principalUnits * BigInt(apyBps) / 3650000n;
+  }
+  enrichPosition(pos, nowMs = Date.now()) {
+    const vault = db.earnVaults.get(pos.vaultId);
+    const effectiveApyBps = vault && vault.durationDays === 0 ? vault.apyBps : pos.apyBps;
+    const principalUnits = BigInt(pos.principalUnits || "0");
+    const accruedUnits = BigInt(pos.accruedYieldUnits || "0");
+    const claimedUnits = BigInt(pos.claimedYieldUnits || "0");
+    const totalEarnedUnits = BigInt(pos.totalYieldEarnedUnits || "0");
+    const dailyEstUnits = pos.status === "REDEEMED" ? 0n : this.calculateDailyYieldUnits(principalUnits, effectiveApyBps);
+    const elapsedMs = pos.status === "ACTIVE" && nowMs > pos.lastAccruedAt ? BigInt(Math.min(MS_PER_DAY, nowMs - pos.lastAccruedAt)) : 0n;
+    const liveAccruingUnits = pos.status === "ACTIVE" && elapsedMs > 0n ? principalUnits * BigInt(effectiveApyBps) * elapsedMs / (3650000n * BigInt(MS_PER_DAY)) : 0n;
+    const principalVals = this.unitsToUsdIdr(principalUnits, pos.decimals, pos.asset);
+    const isMatured = pos.maturesAt !== null ? nowMs >= pos.maturesAt : true;
+    return {
+      ...pos,
+      apyBps: effectiveApyBps,
+      vaultName: vault?.name || `${pos.asset} Vault`,
+      vaultType: vault?.type || (pos.durationDays === 0 ? "FLEXIBLE" : "FIXED"),
+      vaultStatus: vault?.status || "ACTIVE",
+      earlyRedeemAllowed: vault ? vault.earlyRedeemAllowed : true,
+      earlyRedeemPenaltyBps: vault ? vault.earlyRedeemPenaltyBps : 0,
+      autoCompoundSupported: vault ? vault.autoCompoundSupported : false,
+      apyPct: effectiveApyBps / 100,
+      principalDisplay: PrecisionMath.formatFromUnits(principalUnits, pos.decimals, true),
+      principalUsd: principalVals.usd,
+      principalIdr: principalVals.idr,
+      accruedYieldDisplay: PrecisionMath.formatFromUnits(accruedUnits, pos.decimals, true),
+      claimedYieldDisplay: PrecisionMath.formatFromUnits(claimedUnits, pos.decimals, true),
+      totalYieldEarnedDisplay: PrecisionMath.formatFromUnits(totalEarnedUnits, pos.decimals, true),
+      liveAccruingYieldUnits: liveAccruingUnits.toString(),
+      liveAccruingYieldDisplay: PrecisionMath.formatFromUnits(liveAccruingUnits, pos.decimals, true),
+      dailyEstimatedYieldUnits: dailyEstUnits.toString(),
+      dailyEstimatedYieldDisplay: PrecisionMath.formatFromUnits(dailyEstUnits, pos.decimals, true),
+      isMatured,
+      canClaim: pos.status !== "REDEEMED" && accruedUnits > 0n,
+      canRedeem: pos.status !== "REDEEMED" && principalUnits > 0n && (isMatured || Boolean(vault?.earlyRedeemAllowed))
+    };
+  }
+  getUserSummary(userId) {
+    this.ensureDefaultVaults();
+    const now = Date.now();
+    this.runDailyYieldSettlement(now);
+    const vaults = this.listPublicVaults();
+    const positions = Array.from(db.earnPositions.values()).filter((p) => p.userId === userId).sort((a, b) => b.startedAt - a.startedAt).map((p) => this.enrichPosition(p, now));
+    const activePositions = positions.filter((p) => p.status !== "REDEEMED");
+    let totalUserStakedUsd = 0;
+    let totalUserStakedIdr = 0;
+    let totalUserClaimableUsd = 0;
+    let totalUserEarnedUsd = 0;
+    let weightedApyNumerator = 0;
+    for (const p of activePositions) {
+      totalUserStakedUsd += p.principalUsd;
+      totalUserStakedIdr += p.principalIdr;
+      weightedApyNumerator += p.principalUsd * p.apyPct;
+      totalUserClaimableUsd += this.unitsToUsdIdr(BigInt(p.accruedYieldUnits), p.decimals, p.asset).usd;
+    }
+    for (const p of positions) {
+      totalUserEarnedUsd += this.unitsToUsdIdr(BigInt(p.totalYieldEarnedUnits), p.decimals, p.asset).usd;
+    }
+    const avgApyPct = totalUserStakedUsd > 0 ? Math.round(weightedApyNumerator / totalUserStakedUsd * 100) / 100 : 0;
+    const walletBalances = {};
+    for (const v of vaults.vaults) {
+      if (walletBalances[v.asset]) continue;
+      const acc = db.getAccount(userId, v.asset);
+      const avail = acc ? BigInt(acc.balanceAvailable) : 0n;
+      walletBalances[v.asset] = {
+        availableUnits: avail.toString(),
+        availableDisplay: PrecisionMath.formatFromUnits(avail, v.decimals, true),
+        decimals: v.decimals
+      };
+    }
+    const payouts = db.earnPayouts.filter((r) => r.userId === userId).sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map((r) => ({
+      ...r,
+      amountDisplay: PrecisionMath.formatFromUnits(BigInt(r.amountUnits || "0"), r.decimals, true),
+      apyPct: r.apyBps / 100
+    }));
+    return {
+      ...vaults,
+      walletBalances,
+      portfolio: {
+        activePositionsCount: activePositions.length,
+        totalStakedUsd: Math.round(totalUserStakedUsd * 100) / 100,
+        totalStakedIdr: Math.round(totalUserStakedIdr),
+        totalClaimableUsd: Math.round(totalUserClaimableUsd * 100) / 100,
+        totalYieldEarnedUsd: Math.round(totalUserEarnedUsd * 100) / 100,
+        weightedAvgApyPct: avgApyPct
+      },
+      positions,
+      payouts
+    };
+  }
+  /**
+   * Subscribes user principal into a vault using atomic double-entry custody transfer.
+   */
+  subscribeToVault(params) {
+    this.ensureDefaultVaults();
+    const { userId, vaultId, amount, autoCompound, idempotencyKey } = params;
+    const user = db.users.get(userId);
+    if (!user) throw new Error("Akun pengguna tidak ditemukan");
+    if (user.status === "frozen" || user.status === "suspended") {
+      throw new Error("Akun Anda dibatasi/dibekukan. Subscription Earn tidak diizinkan.");
+    }
+    const vault = db.earnVaults.get(vaultId);
+    if (!vault) throw new Error("Vault Earn tidak ditemukan");
+    if (vault.status !== "ACTIVE") {
+      throw new Error(`Vault ${vault.name} sedang tidak aktif (${vault.status})`);
+    }
+    const assetInfo = this.resolveAssetInfo(vault.asset, false);
+    if (assetInfo.isDelisted) {
+      throw new Error(`Aset ${vault.asset} telah di-delisting sehingga staking baru tidak diperbolehkan.`);
+    }
+    if (assetInfo.status !== "ACTIVE") {
+      throw new Error(`Aset ${vault.asset} tidak berstatus ACTIVE untuk staking`);
+    }
+    if (idempotencyKey) {
+      for (const existing of db.earnPositions.values()) {
+        if (existing.userId === userId && existing.idempotencyKey === idempotencyKey) {
+          return this.enrichPosition(existing);
+        }
+      }
+    }
+    const amountUnits = PrecisionMath.parseToUnits(String(amount).trim(), assetInfo.decimals);
+    if (amountUnits <= 0n) {
+      throw new Error("Jumlah stake harus lebih besar dari 0");
+    }
+    const minUnits = BigInt(vault.minStakeUnits || "0");
+    if (amountUnits < minUnits) {
+      throw new Error(
+        `Minimum stake untuk vault ini adalah ${PrecisionMath.formatFromUnits(minUnits, assetInfo.decimals, true)} ${vault.asset}`
+      );
+    }
+    const maxUnits = BigInt(vault.maxStakeUnits || "0");
+    if (maxUnits > 0n && amountUnits > maxUnits) {
+      throw new Error(
+        `Maksimum stake per transaksi adalah ${PrecisionMath.formatFromUnits(maxUnits, assetInfo.decimals, true)} ${vault.asset}`
+      );
+    }
+    const liveStats = this.getVaultLiveStats(vault.id);
+    const totalCapUnits = BigInt(vault.totalCapUnits || "0");
+    if (totalCapUnits > 0n && liveStats.totalStakedUnits + amountUnits > totalCapUnits) {
+      const rem = totalCapUnits > liveStats.totalStakedUnits ? totalCapUnits - liveStats.totalStakedUnits : 0n;
+      throw new Error(
+        `Kuota kapasitas vault tidak mencukupi. Sisa kapasitas: ${PrecisionMath.formatFromUnits(rem, assetInfo.decimals, true)} ${vault.asset}`
+      );
+    }
+    const userAcc = db.getAccount(userId, vault.asset);
+    const availUnits = userAcc ? BigInt(userAcc.balanceAvailable) : 0n;
+    if (!userAcc || availUnits < amountUnits) {
+      throw new Error(
+        `Saldo ${vault.asset} tersedia tidak mencukupi. Tersedia: ${PrecisionMath.formatFromUnits(availUnits, assetInfo.decimals, true)} ${vault.asset}`
+      );
+    }
+    const custodyAcc = db.createOrGetAccount(SYSTEM_EARN_CUSTODY_ID, vault.asset);
+    const positionId = `earn-pos-${crypto11.randomUUID().slice(0, 12)}`;
+    const now = Date.now();
+    const journalKey = idempotencyKey ? `earn-stake:${userId}:${idempotencyKey}` : `earn-stake:${positionId}`;
+    const { journal } = LedgerService.executeJournal({
+      idempotencyKey: journalKey,
+      txType: "EARN_STAKE",
+      referenceId: positionId,
+      description: `Earn Stake ${PrecisionMath.formatFromUnits(amountUnits, assetInfo.decimals, true)} ${vault.asset} into ${vault.name}`,
+      entries: [
+        { accountId: userAcc.id, entryType: "DEBIT", amount: amountUnits },
+        { accountId: custodyAcc.id, entryType: "CREDIT", amount: amountUnits }
+      ]
+    });
+    const position = {
+      id: positionId,
+      userId,
+      vaultId: vault.id,
+      asset: vault.asset,
+      decimals: assetInfo.decimals,
+      principalUnits: amountUnits.toString(),
+      initialPrincipalUnits: amountUnits.toString(),
+      apyBps: vault.apyBps,
+      durationDays: vault.durationDays,
+      autoCompound: vault.autoCompoundSupported ? Boolean(autoCompound) : false,
+      status: "ACTIVE",
+      accruedYieldUnits: "0",
+      claimedYieldUnits: "0",
+      totalYieldEarnedUnits: "0",
+      lastSettlementDayIndex: Math.floor(now / MS_PER_DAY),
+      lastAccruedAt: now,
+      startedAt: now,
+      maturesAt: vault.durationDays > 0 ? now + vault.durationDays * MS_PER_DAY : null,
+      stakeJournalId: journal.id,
+      idempotencyKey,
+      updatedAt: now
+    };
+    db.earnPositions.set(position.id, position);
+    db.auditLogs.push({
+      id: crypto11.randomUUID(),
+      actorId: userId,
+      action: "EARN_POSITION_CREATED",
+      resource: `earn_pos:${position.id}`,
+      details: `User ${user.email} staked ${PrecisionMath.formatFromUnits(amountUnits, assetInfo.decimals, true)} ${vault.asset} in ${vault.id} (APY ${vault.apyBps / 100}%, Journal ${journal.id})`,
+      createdAt: now
+    });
+    db.scheduleSave();
+    return this.enrichPosition(position, now);
+  }
+  /**
+   * Distributes daily UTC yield across eligible positions.
+   * Safe & idempotent: duplicate runs on the same day index never double-credit.
+   */
+  runDailyYieldSettlement(nowMs = Date.now(), options) {
+    this.ensureDefaultVaults();
+    const currentDayIndex = Math.floor(nowMs / MS_PER_DAY);
+    let settledPositions = 0;
+    let payoutsCreated = 0;
+    let autoCompoundedCount = 0;
+    for (const pos of db.earnPositions.values()) {
+      if (pos.status === "REDEEMED") continue;
+      const vault = db.earnVaults.get(pos.vaultId);
+      const effectiveApyBps = vault && vault.durationDays === 0 ? vault.apyBps : pos.apyBps;
+      let principalUnits = BigInt(pos.principalUnits || "0");
+      if (principalUnits <= 0n) continue;
+      const maturityDayIndex = pos.maturesAt !== null ? Math.floor(pos.maturesAt / MS_PER_DAY) : currentDayIndex;
+      const targetDayIndex = options?.forceCycle ? pos.lastSettlementDayIndex + 1 : Math.min(currentDayIndex, maturityDayIndex);
+      let positionUpdated = false;
+      if (targetDayIndex > pos.lastSettlementDayIndex) {
+        const startDay = pos.lastSettlementDayIndex + 1;
+        const endDay = Math.min(targetDayIndex, startDay + 365);
+        for (let dayIdx = startDay; dayIdx <= endDay; dayIdx++) {
+          const dailyYield = this.calculateDailyYieldUnits(principalUnits, effectiveApyBps);
+          if (dailyYield <= 0n) {
+            pos.lastSettlementDayIndex = dayIdx;
+            pos.lastAccruedAt = nowMs;
+            positionUpdated = true;
+            continue;
+          }
+          if (pos.autoCompound && vault?.autoCompoundSupported) {
+            const custodyAcc = db.createOrGetAccount(SYSTEM_EARN_CUSTODY_ID, pos.asset);
+            const idemKey = `earn-settle:${pos.id}:day:${dayIdx}`;
+            const alreadySettled = db.journalIdempotencyIndex.has(idemKey);
+            if (!alreadySettled) {
+              const funding = this.buildYieldFundingDebits(pos.asset, dailyYield);
+              const { journal } = LedgerService.executeJournal({
+                idempotencyKey: idemKey,
+                txType: "EARN_YIELD",
+                referenceId: pos.id,
+                description: `Earn Auto-Compound Yield Day #${dayIdx} for ${pos.id} (${pos.asset}) [${funding.fundingSource}]`,
+                entries: [
+                  ...funding.entries,
+                  { accountId: custodyAcc.id, entryType: "CREDIT", amount: dailyYield }
+                ]
+              });
+              principalUnits += dailyYield;
+              pos.principalUnits = principalUnits.toString();
+              pos.totalYieldEarnedUnits = (BigInt(pos.totalYieldEarnedUnits || "0") + dailyYield).toString();
+              db.earnPayouts.push({
+                id: `earn-pay-${crypto11.randomUUID().slice(0, 12)}`,
+                userId: pos.userId,
+                positionId: pos.id,
+                vaultId: pos.vaultId,
+                asset: pos.asset,
+                decimals: pos.decimals,
+                payoutType: "AUTO_COMPOUND",
+                amountUnits: dailyYield.toString(),
+                apyBps: effectiveApyBps,
+                settlementDayIndex: dayIdx,
+                journalId: journal.id,
+                fundingSource: funding.fundingSource,
+                feeFundedUnits: funding.feeFundedUnits.toString(),
+                treasuryFundedUnits: funding.treasuryFundedUnits.toString(),
+                createdAt: nowMs
+              });
+              payoutsCreated += 1;
+              autoCompoundedCount += 1;
+            }
+          } else {
+            const payoutKey = `earn-accrual:${pos.id}:day:${dayIdx}`;
+            const alreadyRecorded = db.earnPayouts.some(
+              (p) => p.positionId === pos.id && p.payoutType === "DAILY_SETTLEMENT" && p.settlementDayIndex === dayIdx
+            );
+            if (!alreadyRecorded) {
+              pos.accruedYieldUnits = (BigInt(pos.accruedYieldUnits || "0") + dailyYield).toString();
+              pos.totalYieldEarnedUnits = (BigInt(pos.totalYieldEarnedUnits || "0") + dailyYield).toString();
+              db.earnPayouts.push({
+                id: `earn-pay-${crypto11.randomUUID().slice(0, 12)}`,
+                userId: pos.userId,
+                positionId: pos.id,
+                vaultId: pos.vaultId,
+                asset: pos.asset,
+                decimals: pos.decimals,
+                payoutType: "DAILY_SETTLEMENT",
+                amountUnits: dailyYield.toString(),
+                apyBps: effectiveApyBps,
+                settlementDayIndex: dayIdx,
+                journalId: payoutKey,
+                fundingSource: "ACCRUAL_LEDGER",
+                feeFundedUnits: "0",
+                treasuryFundedUnits: "0",
+                createdAt: nowMs
+              });
+              payoutsCreated += 1;
+            }
+          }
+          pos.lastSettlementDayIndex = dayIdx;
+          pos.lastAccruedAt = nowMs;
+          positionUpdated = true;
+        }
+      }
+      if (pos.maturesAt !== null && nowMs >= pos.maturesAt && pos.status === "ACTIVE") {
+        pos.status = "MATURED";
+        positionUpdated = true;
+      }
+      if (positionUpdated) {
+        pos.updatedAt = nowMs;
+        db.earnPositions.set(pos.id, pos);
+        settledPositions += 1;
+      }
+    }
+    if (options?.actorId) {
+      db.auditLogs.push({
+        id: crypto11.randomUUID(),
+        actorId: options.actorId,
+        action: "EARN_YIELD_SETTLEMENT_RUN",
+        resource: "earn:yield-settlement",
+        details: `Yield settlement completed (${options.forceCycle ? "Manual Epoch" : "UTC Daily"}): ${settledPositions} positions updated, ${payoutsCreated} payouts (${autoCompoundedCount} auto-compounded).`,
+        createdAt: nowMs
+      });
+    }
+    if (settledPositions > 0 || options?.actorId) {
+      db.scheduleSave();
+    }
+    return { settledPositions, payoutsCreated, autoCompoundedCount };
+  }
+  /**
+   * Claims settled accrued yield to user's Spot account atomically.
+   */
+  claimPositionYield(params) {
+    const { userId, positionId } = params;
+    const pos = db.earnPositions.get(positionId);
+    if (!pos) throw new Error("Posisi Earn tidak ditemukan");
+    if (pos.userId !== userId) throw new Error("Anda tidak memiliki otorisasi atas posisi Earn ini");
+    if (pos.status === "REDEEMED") throw new Error("Posisi Earn ini sudah dicairkan");
+    const now = Date.now();
+    this.runDailyYieldSettlement(now);
+    const claimableUnits = BigInt(pos.accruedYieldUnits || "0");
+    if (claimableUnits <= 0n) {
+      throw new Error(
+        "Belum ada imbal hasil terselesaikan yang tersedia untuk diklaim. Distribusi imbal hasil dicatat setiap siklus harian UTC."
+      );
+    }
+    const vault = db.earnVaults.get(pos.vaultId);
+    const effectiveApyBps = vault && vault.durationDays === 0 ? vault.apyBps : pos.apyBps;
+    const userAcc = db.createOrGetAccount(userId, pos.asset);
+    const funding = this.buildYieldFundingDebits(pos.asset, claimableUnits);
+    const { journal } = LedgerService.executeJournal({
+      idempotencyKey: `earn-claim:${pos.id}:${pos.claimedYieldUnits}:${now}`,
+      txType: "EARN_YIELD",
+      referenceId: pos.id,
+      description: `Manual Yield Claim ${PrecisionMath.formatFromUnits(claimableUnits, pos.decimals, true)} ${pos.asset} from ${pos.id} [${funding.fundingSource}]`,
+      entries: [
+        ...funding.entries,
+        { accountId: userAcc.id, entryType: "CREDIT", amount: claimableUnits }
+      ]
+    });
+    pos.accruedYieldUnits = "0";
+    pos.claimedYieldUnits = (BigInt(pos.claimedYieldUnits || "0") + claimableUnits).toString();
+    pos.updatedAt = now;
+    db.earnPositions.set(pos.id, pos);
+    const payout = {
+      id: `earn-pay-${crypto11.randomUUID().slice(0, 12)}`,
+      userId,
+      positionId: pos.id,
+      vaultId: pos.vaultId,
+      asset: pos.asset,
+      decimals: pos.decimals,
+      payoutType: "MANUAL_CLAIM",
+      amountUnits: claimableUnits.toString(),
+      apyBps: effectiveApyBps,
+      journalId: journal.id,
+      fundingSource: funding.fundingSource,
+      feeFundedUnits: funding.feeFundedUnits.toString(),
+      treasuryFundedUnits: funding.treasuryFundedUnits.toString(),
+      createdAt: now
+    };
+    db.earnPayouts.push(payout);
+    db.auditLogs.push({
+      id: crypto11.randomUUID(),
+      actorId: userId,
+      action: "EARN_YIELD_CLAIMED",
+      resource: `earn_pos:${pos.id}`,
+      details: `Claimed ${PrecisionMath.formatFromUnits(claimableUnits, pos.decimals, true)} ${pos.asset} yield (${funding.fundingSource}: Fee Pool ${PrecisionMath.formatFromUnits(funding.feeFundedUnits, pos.decimals, true)}, Treasury ${PrecisionMath.formatFromUnits(funding.treasuryFundedUnits, pos.decimals, true)}, Journal ${journal.id})`,
+      createdAt: now
+    });
+    db.scheduleSave();
+    return {
+      payout,
+      position: this.enrichPosition(pos, now)
+    };
+  }
+  /**
+   * Redeems principal (partial for flexible, full for fixed/matured or early-exit).
+   */
+  redeemPosition(params) {
+    const { userId, positionId, amount, confirmEarlyRedeem } = params;
+    const pos = db.earnPositions.get(positionId);
+    if (!pos) throw new Error("Posisi Earn tidak ditemukan");
+    if (pos.userId !== userId) throw new Error("Anda tidak memiliki otorisasi atas posisi Earn ini");
+    if (pos.status === "REDEEMED") throw new Error("Posisi Earn sudah diredeem sebelumnya");
+    const now = Date.now();
+    this.runDailyYieldSettlement(now);
+    const vault = db.earnVaults.get(pos.vaultId);
+    const currentPrincipal = BigInt(pos.principalUnits || "0");
+    if (currentPrincipal <= 0n) throw new Error("Saldo pokok posisi kosong");
+    const isEarly = pos.maturesAt !== null && now < pos.maturesAt;
+    if (isEarly) {
+      if (!vault?.earlyRedeemAllowed) {
+        throw new Error(
+          `Posisi terkunci hingga jatuh tempo (${new Date(pos.maturesAt).toISOString()}) dan pencairan dini tidak diizinkan.`
+        );
+      }
+      if (!confirmEarlyRedeem) {
+        throw new Error(
+          `Konfirmasi pencairan dini diperlukan. Penalti ${((vault.earlyRedeemPenaltyBps || 0) / 100).toFixed(2)}% akan dikenakan.`
+        );
+      }
+    }
+    let redeemUnits = currentPrincipal;
+    if (amount !== void 0 && String(amount).trim() !== "") {
+      if (pos.durationDays > 0 || isEarly) {
+        throw new Error("Pencairan sebagian hanya tersedia untuk produk Flexible.");
+      }
+      redeemUnits = PrecisionMath.parseToUnits(String(amount).trim(), pos.decimals);
+      if (redeemUnits <= 0n || redeemUnits > currentPrincipal) {
+        throw new Error("Nominal pencairan tidak valid atau melebihi saldo posisi");
+      }
+      const remaining = currentPrincipal - redeemUnits;
+      const minUnits = BigInt(vault?.minStakeUnits || "0");
+      if (remaining > 0n && remaining < minUnits) {
+        throw new Error(
+          `Sisa pokok setelah pencairan sebagian harus minimal ${PrecisionMath.formatFromUnits(minUnits, pos.decimals, true)} ${pos.asset} atau cairkan penuh.`
+        );
+      }
+    }
+    const fullRedeem = redeemUnits === currentPrincipal;
+    const custodyAcc = db.createOrGetAccount(SYSTEM_EARN_CUSTODY_ID, pos.asset);
+    const userAcc = db.createOrGetAccount(userId, pos.asset);
+    const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, pos.asset);
+    const penaltyBps = isEarly ? vault?.earlyRedeemPenaltyBps || 0 : 0;
+    const penaltyUnits = penaltyBps > 0 ? PrecisionMath.calculateFee(redeemUnits, penaltyBps) : 0n;
+    const returnedPrincipalUnits = redeemUnits - penaltyUnits;
+    const entries = [
+      { accountId: custodyAcc.id, entryType: "DEBIT", amount: redeemUnits }
+    ];
+    if (returnedPrincipalUnits > 0n) {
+      entries.push({ accountId: userAcc.id, entryType: "CREDIT", amount: returnedPrincipalUnits });
+    }
+    if (penaltyUnits > 0n) {
+      entries.push({ accountId: treasuryAcc.id, entryType: "CREDIT", amount: penaltyUnits });
+    }
+    const { journal } = LedgerService.executeJournal({
+      idempotencyKey: `earn-redeem:${pos.id}:${currentPrincipal.toString()}:${redeemUnits.toString()}:${now}`,
+      txType: "EARN_REDEEM",
+      referenceId: pos.id,
+      description: `Earn Redemption ${PrecisionMath.formatFromUnits(returnedPrincipalUnits, pos.decimals, true)} ${pos.asset} from ${pos.id}${isEarly ? " (Early Redeem)" : ""}`,
+      entries
+    });
+    let settledYieldUnits = 0n;
+    if (isEarly) {
+      pos.accruedYieldUnits = "0";
+    } else if (fullRedeem && BigInt(pos.accruedYieldUnits || "0") > 0n) {
+      settledYieldUnits = BigInt(pos.accruedYieldUnits);
+      const yieldFunding = this.buildYieldFundingDebits(pos.asset, settledYieldUnits);
+      const { journal: yieldJournal } = LedgerService.executeJournal({
+        idempotencyKey: `earn-redeem-yield:${pos.id}:${now}`,
+        txType: "EARN_YIELD",
+        referenceId: pos.id,
+        description: `Final Yield Settlement on Redemption ${PrecisionMath.formatFromUnits(settledYieldUnits, pos.decimals, true)} ${pos.asset} [${yieldFunding.fundingSource}]`,
+        entries: [
+          ...yieldFunding.entries,
+          { accountId: userAcc.id, entryType: "CREDIT", amount: settledYieldUnits }
+        ]
+      });
+      pos.accruedYieldUnits = "0";
+      pos.claimedYieldUnits = (BigInt(pos.claimedYieldUnits || "0") + settledYieldUnits).toString();
+      db.earnPayouts.push({
+        id: `earn-pay-${crypto11.randomUUID().slice(0, 12)}`,
+        userId,
+        positionId: pos.id,
+        vaultId: pos.vaultId,
+        asset: pos.asset,
+        decimals: pos.decimals,
+        payoutType: "REDEMPTION_SETTLEMENT",
+        amountUnits: settledYieldUnits.toString(),
+        apyBps: vault && vault.durationDays === 0 ? vault.apyBps : pos.apyBps,
+        journalId: yieldJournal.id,
+        fundingSource: yieldFunding.fundingSource,
+        feeFundedUnits: yieldFunding.feeFundedUnits.toString(),
+        treasuryFundedUnits: yieldFunding.treasuryFundedUnits.toString(),
+        createdAt: now
+      });
+    }
+    const remainingAfter = currentPrincipal - redeemUnits;
+    pos.principalUnits = remainingAfter.toString();
+    pos.updatedAt = now;
+    if (remainingAfter === 0n) {
+      pos.status = "REDEEMED";
+      pos.redeemedAt = now;
+      pos.redeemJournalId = journal.id;
+    }
+    db.earnPositions.set(pos.id, pos);
+    db.auditLogs.push({
+      id: crypto11.randomUUID(),
+      actorId: userId,
+      action: isEarly ? "EARN_POSITION_EARLY_REDEEMED" : "EARN_POSITION_REDEEMED",
+      resource: `earn_pos:${pos.id}`,
+      details: `Redeemed ${PrecisionMath.formatFromUnits(redeemUnits, pos.decimals, true)} ${pos.asset} (Returned ${PrecisionMath.formatFromUnits(returnedPrincipalUnits, pos.decimals, true)}, Penalty ${PrecisionMath.formatFromUnits(penaltyUnits, pos.decimals, true)}, Yield ${PrecisionMath.formatFromUnits(settledYieldUnits, pos.decimals, true)}, Journal ${journal.id})`,
+      createdAt: now
+    });
+    db.scheduleSave();
+    return {
+      position: this.enrichPosition(pos, now),
+      returnedPrincipalUnits: returnedPrincipalUnits.toString(),
+      penaltyUnits: penaltyUnits.toString(),
+      settledYieldUnits: settledYieldUnits.toString(),
+      earlyRedemption: isEarly
+    };
+  }
+  toggleAutoCompound(params) {
+    const { userId, positionId, autoCompound } = params;
+    const pos = db.earnPositions.get(positionId);
+    if (!pos) throw new Error("Posisi Earn tidak ditemukan");
+    if (pos.userId !== userId) throw new Error("Anda tidak memiliki otorisasi atas posisi Earn ini");
+    if (pos.status === "REDEEMED") throw new Error("Posisi Earn sudah dicairkan");
+    const vault = db.earnVaults.get(pos.vaultId);
+    if (autoCompound && !vault?.autoCompoundSupported) {
+      throw new Error("Vault ini tidak mendukung Auto-Compound");
+    }
+    pos.autoCompound = Boolean(autoCompound);
+    pos.updatedAt = Date.now();
+    db.earnPositions.set(pos.id, pos);
+    db.scheduleSave();
+    return this.enrichPosition(pos);
+  }
+  // ===========================================================================
+  // ADMIN CONSOLE CONTROLS
+  // ===========================================================================
+  createVault(input, adminId) {
+    this.ensureDefaultVaults();
+    const assetInfo = this.resolveAssetInfo(input.asset);
+    if (assetInfo.status !== "ACTIVE") {
+      throw new Error(`Aset ${assetInfo.symbol} harus berstatus ACTIVE sebelum dibuatkan Earn Vault`);
+    }
+    const name = String(input.name || "").trim();
+    if (name.length < 3 || name.length > 96) {
+      throw new Error("Nama vault harus antara 3 hingga 96 karakter");
+    }
+    const validTypes = ["FLEXIBLE", "FIXED", "STAKING", "LAUNCHPOOL"];
+    if (!validTypes.includes(input.type)) {
+      throw new Error("Tipe vault tidak valid");
+    }
+    const durationDays = Math.max(0, Math.floor(Number(input.durationDays) || 0));
+    if (input.type === "FLEXIBLE" && durationDays !== 0) {
+      throw new Error("Vault FLEXIBLE harus berdurasi 0 hari");
+    }
+    const apyBps = Math.round(Number(input.apyPct) * 100);
+    if (!Number.isFinite(apyBps) || apyBps < 0 || apyBps > 5e4) {
+      throw new Error("APY harus antara 0% hingga 500%");
+    }
+    const minStakeUnits = PrecisionMath.parseToUnits(String(input.minStakeTokens || "0"), assetInfo.decimals);
+    const maxStakeUnits = input.maxStakeTokens ? PrecisionMath.parseToUnits(String(input.maxStakeTokens), assetInfo.decimals) : 0n;
+    const totalCapUnits = PrecisionMath.parseToUnits(String(input.totalCapTokens || "0"), assetInfo.decimals);
+    if (minStakeUnits <= 0n) throw new Error("Minimum stake harus lebih besar dari 0");
+    if (maxStakeUnits > 0n && maxStakeUnits < minStakeUnits) {
+      throw new Error("Maksimum stake per transaksi tidak boleh lebih kecil dari minimum stake");
+    }
+    if (totalCapUnits <= 0n || totalCapUnits < minStakeUnits) {
+      throw new Error("Total kapasitas vault harus >= minimum stake");
+    }
+    const penaltyBps = Math.max(0, Math.min(2500, Math.round(Number(input.earlyRedeemPenaltyPct || 0) * 100)));
+    const slug = `${assetInfo.symbol.toLowerCase()}-${durationDays}d-${crypto11.randomBytes(2).toString("hex")}`;
+    const vaultId = input.id && /^[a-zA-Z0-9_-]{3,48}$/.test(input.id.trim()) ? input.id.trim().toLowerCase() : `vault-${slug}`;
+    if (db.earnVaults.has(vaultId)) {
+      throw new Error(`Vault ID ${vaultId} sudah terdaftar`);
+    }
+    const now = Date.now();
+    const vault = {
+      id: vaultId,
+      asset: assetInfo.symbol,
+      name,
+      type: input.type,
+      durationDays,
+      apyBps,
+      minStakeUnits: minStakeUnits.toString(),
+      maxStakeUnits: maxStakeUnits.toString(),
+      totalCapUnits: totalCapUnits.toString(),
+      earlyRedeemAllowed: input.earlyRedeemAllowed !== void 0 ? Boolean(input.earlyRedeemAllowed) : true,
+      earlyRedeemPenaltyBps: durationDays === 0 ? 0 : penaltyBps,
+      autoCompoundSupported: input.autoCompoundSupported !== void 0 ? Boolean(input.autoCompoundSupported) : durationDays === 0,
+      status: "ACTIVE",
+      isFeatured: Boolean(input.isFeatured),
+      custodyNote: String(input.custodyNote || "Segregated Institutional Earn Custody").trim(),
+      createdAt: now,
+      updatedAt: now
+    };
+    db.earnVaults.set(vault.id, vault);
+    db.auditLogs.push({
+      id: crypto11.randomUUID(),
+      actorId: adminId,
+      action: "EARN_VAULT_CREATED",
+      resource: `earn_vault:${vault.id}`,
+      details: `Created Earn Vault ${vault.id} (${vault.asset}, ${vault.type}, APY ${vault.apyBps / 100}%, Duration ${vault.durationDays}d, Cap ${PrecisionMath.formatFromUnits(totalCapUnits, assetInfo.decimals, true)} ${vault.asset})`,
+      createdAt: now
+    });
+    db.scheduleSave();
+    return this.enrichVault(vault);
+  }
+  updateVault(vaultId, patch, adminId) {
+    this.ensureDefaultVaults();
+    const vault = db.earnVaults.get(vaultId);
+    if (!vault) throw new Error("Staking pool / Earn vault tidak ditemukan");
+    const assetInfo = this.resolveAssetInfo(vault.asset, true);
+    const apyVal = patch.apyPct !== void 0 ? patch.apyPct : patch.apy;
+    if (apyVal !== void 0) {
+      const nextApyBps = Math.round(Number(apyVal) * 100);
+      if (!Number.isFinite(nextApyBps) || nextApyBps < 0 || nextApyBps > 5e4) {
+        throw new Error("APY tidak valid (0% - 500%)");
+      }
+      vault.apyBps = nextApyBps;
+    }
+    if (patch.status !== void 0) {
+      if (!["ACTIVE", "PAUSED", "CLOSED"].includes(patch.status)) {
+        throw new Error("Status vault tidak valid");
+      }
+      if (patch.status === "ACTIVE" && (assetInfo.isAssetDeleted || assetInfo.isDelisted || assetInfo.status !== "ACTIVE")) {
+        throw new Error(`Vault ${vault.asset} tidak dapat diaktifkan karena aset sudah dihapus/delisted atau tidak berstatus ACTIVE.`);
+      }
+      vault.status = patch.status;
+    }
+    if (patch.totalCapTokens !== void 0 && String(patch.totalCapTokens).trim() !== "") {
+      const capUnits = PrecisionMath.parseToUnits(String(patch.totalCapTokens), assetInfo.decimals);
+      if (capUnits <= 0n) throw new Error("Total kapasitas vault harus > 0");
+      vault.totalCapUnits = capUnits.toString();
+    }
+    if (patch.minStakeTokens !== void 0 && String(patch.minStakeTokens).trim() !== "") {
+      const minUnits = PrecisionMath.parseToUnits(String(patch.minStakeTokens), assetInfo.decimals);
+      if (minUnits <= 0n) throw new Error("Minimum stake harus > 0");
+      vault.minStakeUnits = minUnits.toString();
+    }
+    if (patch.maxStakeTokens !== void 0 && String(patch.maxStakeTokens).trim() !== "") {
+      const maxUnits = PrecisionMath.parseToUnits(String(patch.maxStakeTokens), assetInfo.decimals);
+      if (maxUnits < 0n) throw new Error("Maksimum stake tidak valid");
+      if (maxUnits > 0n && maxUnits < BigInt(vault.minStakeUnits)) {
+        throw new Error("Maksimum stake per transaksi tidak boleh lebih kecil dari minimum stake");
+      }
+      vault.maxStakeUnits = maxUnits.toString();
+    }
+    if (patch.earlyRedeemAllowed !== void 0) vault.earlyRedeemAllowed = Boolean(patch.earlyRedeemAllowed);
+    if (patch.earlyRedeemPenaltyPct !== void 0) {
+      vault.earlyRedeemPenaltyBps = Math.max(0, Math.min(2500, Math.round(Number(patch.earlyRedeemPenaltyPct) * 100)));
+    }
+    if (patch.autoCompoundSupported !== void 0) vault.autoCompoundSupported = Boolean(patch.autoCompoundSupported);
+    if (patch.isFeatured !== void 0) vault.isFeatured = Boolean(patch.isFeatured);
+    if (patch.name !== void 0 && patch.name.trim().length >= 3) vault.name = patch.name.trim();
+    if (patch.custodyNote !== void 0 && patch.custodyNote.trim().length >= 3) vault.custodyNote = patch.custodyNote.trim();
+    vault.updatedAt = Date.now();
+    db.earnVaults.set(vault.id, vault);
+    db.auditLogs.push({
+      id: crypto11.randomUUID(),
+      actorId: adminId,
+      action: "EARN_POOL_UPDATED",
+      resource: `earn_vault:${vault.id}`,
+      details: `Updated Earn Vault ${vault.id}: APY ${vault.apyBps / 100}%, Status ${vault.status}, Cap ${PrecisionMath.formatFromUnits(BigInt(vault.totalCapUnits), assetInfo.decimals, true)} ${vault.asset}`,
+      createdAt: vault.updatedAt
+    });
+    db.scheduleSave();
+    return this.enrichVault(vault);
+  }
+  /**
+   * Safely refunds principal (from Earn Custody) and accrued yield (from Fee Pool / Treasury)
+   * back to user's Spot ledger account with 0% penalty when an admin force-deletes a vault/token.
+   */
+  forceRedeemPositionForVaultRemoval(pos, vault, now, reason) {
+    const principalUnits = BigInt(pos.principalUnits || "0");
+    const accruedYieldUnits = BigInt(pos.accruedYieldUnits || "0");
+    const custodyAcc = db.createOrGetAccount(SYSTEM_EARN_CUSTODY_ID, pos.asset);
+    const userAcc = db.createOrGetAccount(pos.userId, pos.asset);
+    let redeemJournalId = pos.redeemJournalId;
+    if (principalUnits > 0n) {
+      const { journal } = LedgerService.executeJournal({
+        idempotencyKey: `earn-vault-force-redeem:${vault.id}:${pos.id}:${now}`,
+        txType: "EARN_REDEEM",
+        referenceId: pos.id,
+        description: `Force Close Refund ${PrecisionMath.formatFromUnits(principalUnits, pos.decimals, true)} ${pos.asset} (${reason})`,
+        entries: [
+          { accountId: custodyAcc.id, entryType: "DEBIT", amount: principalUnits },
+          { accountId: userAcc.id, entryType: "CREDIT", amount: principalUnits }
+        ]
+      });
+      redeemJournalId = journal.id;
+    }
+    let settledYieldUnits = 0n;
+    if (accruedYieldUnits > 0n) {
+      settledYieldUnits = accruedYieldUnits;
+      const yieldFunding = this.buildYieldFundingDebits(pos.asset, settledYieldUnits);
+      const { journal: yieldJournal } = LedgerService.executeJournal({
+        idempotencyKey: `earn-vault-force-yield:${vault.id}:${pos.id}:${now}`,
+        txType: "EARN_YIELD",
+        referenceId: pos.id,
+        description: `Force Close Final Yield ${PrecisionMath.formatFromUnits(settledYieldUnits, pos.decimals, true)} ${pos.asset} [${yieldFunding.fundingSource}]`,
+        entries: [
+          ...yieldFunding.entries,
+          { accountId: userAcc.id, entryType: "CREDIT", amount: settledYieldUnits }
+        ]
+      });
+      pos.claimedYieldUnits = (BigInt(pos.claimedYieldUnits || "0") + settledYieldUnits).toString();
+      db.earnPayouts.push({
+        id: `earn-pay-${crypto11.randomUUID().slice(0, 12)}`,
+        userId: pos.userId,
+        positionId: pos.id,
+        vaultId: pos.vaultId,
+        asset: pos.asset,
+        decimals: pos.decimals,
+        payoutType: "REDEMPTION_SETTLEMENT",
+        amountUnits: settledYieldUnits.toString(),
+        apyBps: vault.durationDays === 0 ? vault.apyBps : pos.apyBps,
+        journalId: yieldJournal.id,
+        fundingSource: yieldFunding.fundingSource,
+        feeFundedUnits: yieldFunding.feeFundedUnits.toString(),
+        treasuryFundedUnits: yieldFunding.treasuryFundedUnits.toString(),
+        createdAt: now
+      });
+    }
+    pos.principalUnits = "0";
+    pos.accruedYieldUnits = "0";
+    pos.status = "REDEEMED";
+    pos.redeemedAt = now;
+    if (redeemJournalId) pos.redeemJournalId = redeemJournalId;
+    pos.updatedAt = now;
+    db.earnPositions.set(pos.id, pos);
+    return { principalUnits, settledYieldUnits };
+  }
+  buildVaultSetDependencies(targetVaults) {
+    const vaultIds = targetVaults.map((v) => v.id);
+    const vaultIdSet = new Set(vaultIds);
+    const asset = targetVaults[0]?.asset || "";
+    const decimals = asset ? this.resolveAssetInfo(asset, true).decimals : 8;
+    const activePositions = [];
+    const stakerUsers = /* @__PURE__ */ new Set();
+    let totalStakedUnits = 0n;
+    let accruedYieldUnits = 0n;
+    for (const pos of db.earnPositions.values()) {
+      if (!vaultIdSet.has(pos.vaultId) || pos.status === "REDEEMED") continue;
+      activePositions.push(pos);
+      stakerUsers.add(pos.userId);
+      totalStakedUnits += BigInt(pos.principalUnits || "0");
+      accruedYieldUnits += BigInt(pos.accruedYieldUnits || "0");
+    }
+    return {
+      activePositions,
+      dependencies: {
+        vaultIds,
+        vaultNames: targetVaults.map((v) => v.name),
+        asset,
+        decimals,
+        activePositionsCount: activePositions.length,
+        activeStakersCount: stakerUsers.size,
+        totalStakedUnits: totalStakedUnits.toString(),
+        totalStakedDisplay: PrecisionMath.formatFromUnits(totalStakedUnits, decimals, true),
+        accruedYieldUnits: accruedYieldUnits.toString(),
+        accruedYieldDisplay: PrecisionMath.formatFromUnits(accruedYieldUnits, decimals, true)
+      }
+    };
+  }
+  /**
+   * Deletes a single Staking/Earn Vault. If active positions exist, rejects with 409 EarnVaultConflictError
+   * unless `force` is true (which atomically refunds 100% principal + accrued yield before deleting).
+   */
+  deleteVault(vaultId, adminId, options) {
+    const vault = db.earnVaults.get(vaultId);
+    if (!vault) {
+      throw new Error(`Vault Earn ${vaultId} tidak ditemukan`);
+    }
+    const force = Boolean(options?.force);
+    const reason = String(options?.reason || "Dihapus melalui Admin Console").trim();
+    const { activePositions, dependencies } = this.buildVaultSetDependencies([vault]);
+    if (activePositions.length > 0 && !force) {
+      throw new EarnVaultConflictError(
+        `Vault ${vault.name} (${vault.asset}) masih memiliki ${activePositions.length} posisi staker aktif (${dependencies.totalStakedDisplay} ${vault.asset}). Aktifkan Hapus Paksa untuk mencairkan & mengembalikan saldo pengguna secara otomatis.`,
+        dependencies
+      );
+    }
+    const now = Date.now();
+    let refundedPositionsCount = 0;
+    let totalRefundedPrincipal = 0n;
+    if (activePositions.length > 0 && force) {
+      for (const pos of activePositions) {
+        const res = this.forceRedeemPositionForVaultRemoval(pos, vault, now, reason);
+        totalRefundedPrincipal += res.principalUnits;
+        refundedPositionsCount += 1;
+      }
+    }
+    db.earnVaults.delete(vault.id);
+    const refundedDisplay = PrecisionMath.formatFromUnits(totalRefundedPrincipal, dependencies.decimals, true);
+    db.auditLogs.push({
+      id: crypto11.randomUUID(),
+      actorId: adminId,
+      action: "EARN_VAULT_DELETED",
+      resource: `earn_vault:${vault.id}`,
+      details: `Deleted Earn Vault ${vault.id} (${vault.name} / ${vault.asset}) [force=${force}, refundedPositions=${refundedPositionsCount}, refundedPrincipal=${refundedDisplay} ${vault.asset}]. Reason: ${reason}`,
+      createdAt: now
+    });
+    db.saveToDisk();
+    return {
+      deletedVaultId: vault.id,
+      asset: vault.asset,
+      name: vault.name,
+      refundedPositionsCount,
+      refundedPrincipalDisplay: refundedDisplay
+    };
+  }
+  /**
+   * Deletes all Earn/Staking Vaults belonging to a specific token symbol.
+   * Used both from StakingAdminConsole (delete token vaults) and Asset Management delete synchronization.
+   */
+  deleteVaultsByAsset(symbol, adminId, options) {
+    const clean = symbol.trim().toUpperCase();
+    const matchingVaults = Array.from(db.earnVaults.values()).filter(
+      (v) => v.asset.toUpperCase() === clean
+    );
+    if (matchingVaults.length === 0) {
+      if (options?.throwIfEmpty) {
+        throw new Error(`Tidak ditemukan vault Earn/Staking untuk token ${clean}.`);
+      }
+      return {
+        asset: clean,
+        deletedCount: 0,
+        deletedVaultIds: [],
+        refundedPositionsCount: 0,
+        refundedPrincipalDisplay: "0"
+      };
+    }
+    const force = Boolean(options?.force);
+    const reason = String(options?.reason || `Penghapusan token ${clean} dari Manajemen Vault Earn & Staking`).trim();
+    const { activePositions, dependencies } = this.buildVaultSetDependencies(matchingVaults);
+    if (activePositions.length > 0 && !force) {
+      throw new EarnVaultConflictError(
+        `Token ${clean} masih memiliki ${activePositions.length} posisi staker aktif pada ${matchingVaults.length} vault (${dependencies.totalStakedDisplay} ${clean}). Aktifkan Hapus Paksa untuk mencairkan & mengembalikan saldo pengguna secara otomatis.`,
+        dependencies
+      );
+    }
+    const vaultMap = new Map(matchingVaults.map((v) => [v.id, v]));
+    const now = Date.now();
+    let refundedPositionsCount = 0;
+    let totalRefundedPrincipal = 0n;
+    if (activePositions.length > 0 && force) {
+      for (const pos of activePositions) {
+        const v = vaultMap.get(pos.vaultId);
+        const res = this.forceRedeemPositionForVaultRemoval(pos, v, now, reason);
+        totalRefundedPrincipal += res.principalUnits;
+        refundedPositionsCount += 1;
+      }
+    }
+    const deletedVaultIds = [];
+    for (const v of matchingVaults) {
+      db.earnVaults.delete(v.id);
+      deletedVaultIds.push(v.id);
+    }
+    const refundedDisplay = PrecisionMath.formatFromUnits(totalRefundedPrincipal, dependencies.decimals, true);
+    db.auditLogs.push({
+      id: crypto11.randomUUID(),
+      actorId: adminId,
+      action: "EARN_TOKEN_VAULTS_DELETED",
+      resource: `earn_token:${clean}`,
+      details: `Purged ${deletedVaultIds.length} Earn vault(s) for token ${clean} [${deletedVaultIds.join(", ")}] (force=${force}, refundedPositions=${refundedPositionsCount}, refundedPrincipal=${refundedDisplay} ${clean}). Reason: ${reason}`,
+      createdAt: now
+    });
+    db.saveToDisk();
+    return {
+      asset: clean,
+      deletedCount: deletedVaultIds.length,
+      deletedVaultIds,
+      refundedPositionsCount,
+      refundedPrincipalDisplay: refundedDisplay
+    };
+  }
+  /**
+   * Pauses all ACTIVE Earn vaults for a token when its market pair is delisted.
+   */
+  pauseVaultsForAsset(symbol, adminId, reason) {
+    const clean = symbol.trim().toUpperCase();
+    const now = Date.now();
+    let pausedCount = 0;
+    for (const vault of db.earnVaults.values()) {
+      if (vault.asset.toUpperCase() === clean && vault.status === "ACTIVE") {
+        vault.status = "PAUSED";
+        vault.updatedAt = now;
+        db.earnVaults.set(vault.id, vault);
+        pausedCount += 1;
+      }
+    }
+    if (pausedCount > 0) {
+      db.auditLogs.push({
+        id: crypto11.randomUUID(),
+        actorId: adminId,
+        action: "EARN_VAULTS_AUTO_PAUSED",
+        resource: `earn_token:${clean}`,
+        details: `Auto-paused ${pausedCount} Earn vault(s) for ${clean}. Reason: ${reason}`,
+        createdAt: now
+      });
+      db.saveToDisk();
+    }
+    return pausedCount;
+  }
+  /**
+   * Removes all Earn vaults whose underlying token has been deleted from Asset Management or delisted.
+   */
+  cleanupOrphanedVaults(adminId, options) {
+    const orphanedVaults = Array.from(db.earnVaults.values()).filter((v) => {
+      const info = this.resolveAssetInfo(v.asset, true);
+      return info.isAssetDeleted || info.isDelisted || info.status === "RETIRED";
+    });
+    if (orphanedVaults.length === 0) {
+      return {
+        deletedCount: 0,
+        deletedVaultIds: [],
+        affectedAssets: [],
+        refundedPositionsCount: 0
+      };
+    }
+    const force = Boolean(options?.force);
+    const { activePositions, dependencies } = this.buildVaultSetDependencies(orphanedVaults);
+    if (activePositions.length > 0 && !force) {
+      throw new EarnVaultConflictError(
+        `Terdapat ${activePositions.length} posisi staker aktif pada vault aset terhapus/delisted. Aktifkan Hapus Paksa untuk mencairkan saldo staker sebelum menghapus vault.`,
+        {
+          ...dependencies,
+          asset: Array.from(new Set(orphanedVaults.map((v) => v.asset))).join(", ")
+        }
+      );
+    }
+    const vaultMap = new Map(orphanedVaults.map((v) => [v.id, v]));
+    const now = Date.now();
+    let refundedPositionsCount = 0;
+    if (activePositions.length > 0 && force) {
+      for (const pos of activePositions) {
+        const v = vaultMap.get(pos.vaultId);
+        this.forceRedeemPositionForVaultRemoval(
+          pos,
+          v,
+          now,
+          `Pembersihan vault token terhapus/delisted (${v.asset})`
+        );
+        refundedPositionsCount += 1;
+      }
+    }
+    const deletedVaultIds = [];
+    const affectedAssets = /* @__PURE__ */ new Set();
+    for (const v of orphanedVaults) {
+      db.earnVaults.delete(v.id);
+      deletedVaultIds.push(v.id);
+      affectedAssets.add(v.asset);
+    }
+    db.auditLogs.push({
+      id: crypto11.randomUUID(),
+      actorId: adminId,
+      action: "EARN_ORPHANED_VAULTS_CLEANED",
+      resource: "earn:cleanup-orphaned",
+      details: `Cleaned up ${deletedVaultIds.length} orphaned/delisted Earn vault(s) across [${Array.from(affectedAssets).join(", ")}] (force=${force}, refundedPositions=${refundedPositionsCount}).`,
+      createdAt: now
+    });
+    db.saveToDisk();
+    return {
+      deletedCount: deletedVaultIds.length,
+      deletedVaultIds,
+      affectedAssets: Array.from(affectedAssets),
+      refundedPositionsCount
+    };
+  }
+  listActiveAssetsForEarn() {
+    return Array.from(db.assets.values()).filter((a) => a.status === "ACTIVE" && !this.isSymbolDelisted(a.symbol)).sort((a, b) => a.symbol.localeCompare(b.symbol)).map((a) => ({
+      symbol: a.symbol,
+      name: a.name,
+      decimals: a.decimals,
+      network: a.network,
+      logoUrl: a.logoUrl
+    }));
+  }
+  listAllPositions(limit = 100) {
+    const now = Date.now();
+    return Array.from(db.earnPositions.values()).sort((a, b) => b.startedAt - a.startedAt).slice(0, limit).map((pos) => {
+      const user = db.users.get(pos.userId);
+      return {
+        ...this.enrichPosition(pos, now),
+        userEmail: user?.email || pos.userId
+      };
+    });
+  }
+  listAdminPayouts(limit = 120) {
+    return [...db.earnPayouts].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit).map((row) => {
+      const user = db.users.get(row.userId);
+      const vault = db.earnVaults.get(row.vaultId);
+      return {
+        ...row,
+        amountDisplay: PrecisionMath.formatFromUnits(BigInt(row.amountUnits || "0"), row.decimals, true),
+        apyPct: row.apyBps / 100,
+        userEmail: user?.email || row.userId,
+        vaultName: vault?.name || row.vaultId
+      };
+    });
+  }
+  adminUnlockPosition(positionId, adminId, reason) {
+    const pos = db.earnPositions.get(positionId);
+    if (!pos) throw new Error("Posisi staking tidak ditemukan");
+    if (pos.status === "REDEEMED") throw new Error("Posisi sudah dicairkan sebelumnya");
+    const now = Date.now();
+    this.runDailyYieldSettlement(now);
+    pos.status = "MATURED";
+    pos.maturesAt = now;
+    pos.updatedAt = now;
+    db.earnPositions.set(pos.id, pos);
+    db.auditLogs.push({
+      id: crypto11.randomUUID(),
+      actorId: adminId,
+      action: "EARN_POSITION_UNLOCKED",
+      resource: `earn_pos:${pos.id}`,
+      details: `Admin unlocked fixed lockup for position ${pos.id} (${pos.asset}). Reason: ${String(reason || "Operational compliance unlock").trim()}`,
+      createdAt: now
+    });
+    db.scheduleSave();
+    const user = db.users.get(pos.userId);
+    return {
+      ...this.enrichPosition(pos, now),
+      userEmail: user?.email || pos.userId
+    };
+  }
+  /**
+   * Cryptographically verifies that SYSTEM_EARN_CUSTODY_ID ledger balances
+   * strictly equal the sum of active EarnPosition principals per asset.
+   */
+  getCustodySolvencyReport() {
+    const assetsSet = /* @__PURE__ */ new Set();
+    for (const v of db.earnVaults.values()) assetsSet.add(v.asset);
+    for (const p of db.earnPositions.values()) assetsSet.add(p.asset);
+    const rows = [];
+    let isFullySolvent = true;
+    for (const sym of Array.from(assetsSet).sort()) {
+      const assetInfo = this.resolveAssetInfo(sym, true);
+      const custodyAcc = db.getAccount(SYSTEM_EARN_CUSTODY_ID, sym);
+      const custodyUnits = custodyAcc ? BigInt(custodyAcc.balanceAvailable) + BigInt(custodyAcc.balanceLocked) : 0n;
+      let activePrincipalUnits = 0n;
+      let accruedLiabilityUnits = 0n;
+      for (const pos of db.earnPositions.values()) {
+        if (pos.asset !== sym || pos.status === "REDEEMED") continue;
+        activePrincipalUnits += BigInt(pos.principalUnits || "0");
+        accruedLiabilityUnits += BigInt(pos.accruedYieldUnits || "0");
+      }
+      const deltaUnits = custodyUnits - activePrincipalUnits;
+      const isBalanced = deltaUnits === 0n;
+      if (!isBalanced) isFullySolvent = false;
+      rows.push({
+        asset: sym,
+        decimals: assetInfo.decimals,
+        custodyLedgerUnits: custodyUnits.toString(),
+        custodyLedgerDisplay: PrecisionMath.formatFromUnits(custodyUnits, assetInfo.decimals, true),
+        activePrincipalUnits: activePrincipalUnits.toString(),
+        activePrincipalDisplay: PrecisionMath.formatFromUnits(activePrincipalUnits, assetInfo.decimals, true),
+        deltaUnits: deltaUnits.toString(),
+        accruedLiabilityUnits: accruedLiabilityUnits.toString(),
+        accruedLiabilityDisplay: PrecisionMath.formatFromUnits(accruedLiabilityUnits, assetInfo.decimals, true),
+        isBalanced
+      });
+    }
+    return {
+      isFullySolvent,
+      checkedAt: Date.now(),
+      assets: rows
+    };
+  }
+  resolveCurrencyDecimals(symbol) {
+    const upper = symbol.trim().toUpperCase();
+    for (const ast of db.assets.values()) {
+      if (ast.symbol.toUpperCase() === upper) return ast.decimals;
+    }
+    if (upper === "IDR") return 2;
+    if (upper === "USDT" || upper === "USDC") return 6;
+    return 8;
+  }
+  /**
+   * Computes complete live Exchange Fee Revenue across all user & MM transactions
+   * reconciled against Staking Earn yield claims & Treasury reserves.
+   */
+  getExchangeFeeAndEarnTreasuryStats() {
+    const now = Date.now();
+    const oneDayAgo = now - MS_PER_DAY;
+    const fxRateIdr = Math.max(1, fxConversionService.getCurrentRate().rate || 16350);
+    const resolveQuoteForPair = (pairId) => {
+      const pair = db.tradingPairs.get(pairId);
+      if (pair) {
+        return {
+          baseCurrency: pair.baseCurrency,
+          quoteCurrency: pair.quoteCurrency,
+          quoteDecimals: pair.quoteDecimals ?? this.resolveCurrencyDecimals(pair.quoteCurrency)
+        };
+      }
+      const parts = pairId.split("-");
+      const baseCurrency = parts[0] || pairId;
+      const quoteCurrency = parts[1] || "IDR";
+      return {
+        baseCurrency,
+        quoteCurrency,
+        quoteDecimals: this.resolveCurrencyDecimals(quoteCurrency)
+      };
+    };
+    const isDirectUser = (userId) => {
+      if (!userId || userId.startsWith("sys-")) return false;
+      const u = db.users.get(userId);
+      if (!u) return true;
+      const role = String(u.role || "USER").toUpperCase();
+      return role === "USER" || role === "COMPLIANCE";
+    };
+    const entriesByJournal = /* @__PURE__ */ new Map();
+    for (const entry of db.ledgerEntries) {
+      let arr = entriesByJournal.get(entry.journalId);
+      if (!arr) {
+        arr = [];
+        entriesByJournal.set(entry.journalId, arr);
+      }
+      arr.push(entry);
+    }
+    const currencyStats = /* @__PURE__ */ new Map();
+    const ensureCurr = (curr) => {
+      const key = curr.trim().toUpperCase();
+      let rec = currencyStats.get(key);
+      if (!rec) {
+        rec = {
+          feeEarnedUnits: 0n,
+          feeEarned24hUnits: 0n,
+          spotMakerUnits: 0n,
+          spotTakerUnits: 0n,
+          futuresUnits: 0n,
+          userDirectUnits: 0n,
+          mmBotUnits: 0n,
+          sweptUnits: 0n,
+          stakingClaimedUnits: 0n,
+          stakingClaimed24hUnits: 0n,
+          stakingFeeFundedUnits: 0n,
+          stakingTreasuryFundedUnits: 0n,
+          stakingPendingUnits: 0n
+        };
+        currencyStats.set(key, rec);
+      }
+      return rec;
+    };
+    for (const c of ["IDR", "USDT", "BTC", "ETH", "SOL"]) ensureCurr(c);
+    for (const v of db.earnVaults.values()) ensureCurr(v.asset);
+    for (const p of db.tradingPairs.values()) {
+      ensureCurr(p.quoteCurrency);
+    }
+    const pairStats = /* @__PURE__ */ new Map();
+    let totalTradesCount = 0;
+    let trades24hCount = 0;
+    for (const trade of db.trades) {
+      totalTradesCount += 1;
+      const is24h = trade.createdAt >= oneDayAgo;
+      if (is24h) trades24hCount += 1;
+      const meta = resolveQuoteForPair(trade.pairId);
+      const makerFee = BigInt(trade.makerFee || "0");
+      const takerFee = BigInt(trade.takerFee || "0");
+      const tradeTotal = makerFee + takerFee;
+      const makerUserDirect = isDirectUser(trade.makerUserId);
+      const takerUserDirect = isDirectUser(trade.takerUserId);
+      const userPortion = (makerUserDirect ? makerFee : 0n) + (takerUserDirect ? takerFee : 0n);
+      const mmPortion = tradeTotal - userPortion;
+      const cRec = ensureCurr(meta.quoteCurrency);
+      cRec.feeEarnedUnits += tradeTotal;
+      cRec.spotMakerUnits += makerFee;
+      cRec.spotTakerUnits += takerFee;
+      cRec.userDirectUnits += userPortion;
+      cRec.mmBotUnits += mmPortion;
+      if (is24h) cRec.feeEarned24hUnits += tradeTotal;
+      let pRec = pairStats.get(trade.pairId);
+      if (!pRec) {
+        pRec = {
+          pairId: trade.pairId,
+          baseCurrency: meta.baseCurrency,
+          quoteCurrency: meta.quoteCurrency,
+          quoteDecimals: meta.quoteDecimals,
+          tradeCount: 0,
+          trades24hCount: 0,
+          makerFeesUnits: 0n,
+          takerFeesUnits: 0n,
+          totalFeesUnits: 0n,
+          userFeesUnits: 0n
+        };
+        pairStats.set(trade.pairId, pRec);
+      }
+      pRec.tradeCount += 1;
+      if (is24h) pRec.trades24hCount += 1;
+      pRec.makerFeesUnits += makerFee;
+      pRec.takerFeesUnits += takerFee;
+      pRec.totalFeesUnits += tradeTotal;
+      pRec.userFeesUnits += userPortion;
+    }
+    for (const journal of db.journalTransactions.values()) {
+      if (journal.txType !== "FUTURES_FEE" && journal.txType !== "FEE_TREASURY_SWEEP") continue;
+      const entries = entriesByJournal.get(journal.id) || [];
+      if (journal.txType === "FUTURES_FEE") {
+        let debitedUserId = "";
+        for (const e of entries) {
+          if (e.entryType === "DEBIT") {
+            const debAcc = db.ledgerAccounts.get(e.accountId);
+            if (debAcc) debitedUserId = debAcc.userId;
+          }
+        }
+        const userDirect = isDirectUser(debitedUserId);
+        for (const e of entries) {
+          if (e.entryType !== "CREDIT") continue;
+          const acc = db.ledgerAccounts.get(e.accountId);
+          if (!acc || acc.userId !== SYSTEM_FEE_ID) continue;
+          const amt = BigInt(e.amount || "0");
+          const cRec = ensureCurr(acc.currency);
+          cRec.feeEarnedUnits += amt;
+          cRec.futuresUnits += amt;
+          if (journal.createdAt >= oneDayAgo) cRec.feeEarned24hUnits += amt;
+          if (userDirect) cRec.userDirectUnits += amt;
+          else cRec.mmBotUnits += amt;
+        }
+      } else if (journal.txType === "FEE_TREASURY_SWEEP") {
+        for (const e of entries) {
+          if (e.entryType !== "CREDIT") continue;
+          const acc = db.ledgerAccounts.get(e.accountId);
+          if (!acc || acc.userId !== SYSTEM_TREASURY_ID) continue;
+          const amt = BigInt(e.amount || "0");
+          const cRec = ensureCurr(acc.currency);
+          cRec.sweptUnits += amt;
+        }
+      }
+    }
+    const claimedPayouts = [];
+    for (const p of db.earnPayouts) {
+      if (p.payoutType === "DAILY_SETTLEMENT") continue;
+      claimedPayouts.push(p);
+      const amt = BigInt(p.amountUnits || "0");
+      const feeFunded = p.feeFundedUnits ? BigInt(p.feeFundedUnits) : p.fundingSource === "EXCHANGE_FEE_POOL" ? amt : 0n;
+      const treasuryFunded = p.treasuryFundedUnits ? BigInt(p.treasuryFundedUnits) : amt > feeFunded ? amt - feeFunded : 0n;
+      const cRec = ensureCurr(p.asset);
+      cRec.stakingClaimedUnits += amt;
+      cRec.stakingFeeFundedUnits += feeFunded;
+      cRec.stakingTreasuryFundedUnits += treasuryFunded;
+      if (p.createdAt >= oneDayAgo) cRec.stakingClaimed24hUnits += amt;
+    }
+    for (const pos of db.earnPositions.values()) {
+      if (pos.status === "REDEEMED") continue;
+      const pending = BigInt(pos.accruedYieldUnits || "0");
+      if (pending > 0n) {
+        ensureCurr(pos.asset).stakingPendingUnits += pending;
+      }
+    }
+    for (const acc of db.ledgerAccounts.values()) {
+      if (acc.userId === SYSTEM_FEE_ID || acc.userId === SYSTEM_TREASURY_ID) {
+        ensureCurr(acc.currency);
+      }
+    }
+    let totalExchangeFeesIdr = 0;
+    let totalExchangeFeesUsd = 0;
+    let fees24hIdr = 0;
+    let fees24hUsd = 0;
+    let spotMakerFeesIdr = 0;
+    let spotTakerFeesIdr = 0;
+    let futuresFeesIdr = 0;
+    let userDirectFeesIdr = 0;
+    let mmBotFeesIdr = 0;
+    let feeCollectorLiveIdr = 0;
+    let feeCollectorLiveUsd = 0;
+    let treasuryReserveLiveIdr = 0;
+    let treasuryReserveLiveUsd = 0;
+    let totalSweptToTreasuryIdr = 0;
+    let stakingClaimedAllTimeIdr = 0;
+    let stakingClaimedAllTimeUsd = 0;
+    let stakingClaimed24hIdr = 0;
+    let stakingFeePoolFundedIdr = 0;
+    let stakingTreasuryFundedIdr = 0;
+    let stakingPendingClaimableIdr = 0;
+    let stakingPendingClaimableUsd = 0;
+    const byCurrency = Array.from(currencyStats.entries()).map(([currency, rec]) => {
+      const decimals = this.resolveCurrencyDecimals(currency);
+      const feeAcc = db.getAccount(SYSTEM_FEE_ID, currency);
+      const treasuryAcc = db.getAccount(SYSTEM_TREASURY_ID, currency);
+      const feeCollectorBal = feeAcc ? BigInt(feeAcc.balanceAvailable || "0") + BigInt(feeAcc.balanceLocked || "0") : 0n;
+      const treasuryReserveBal = treasuryAcc ? BigInt(treasuryAcc.balanceAvailable || "0") + BigInt(treasuryAcc.balanceLocked || "0") : 0n;
+      const netFeeSurplusUnits = rec.feeEarnedUnits - rec.stakingClaimedUnits;
+      const earnedVal = this.unitsToUsdIdr(rec.feeEarnedUnits, decimals, currency);
+      const earned24hVal = this.unitsToUsdIdr(rec.feeEarned24hUnits, decimals, currency);
+      const makerVal = this.unitsToUsdIdr(rec.spotMakerUnits, decimals, currency);
+      const takerVal = this.unitsToUsdIdr(rec.spotTakerUnits, decimals, currency);
+      const futuresVal = this.unitsToUsdIdr(rec.futuresUnits, decimals, currency);
+      const userVal = this.unitsToUsdIdr(rec.userDirectUnits, decimals, currency);
+      const mmVal = this.unitsToUsdIdr(rec.mmBotUnits, decimals, currency);
+      const sweptVal = this.unitsToUsdIdr(rec.sweptUnits, decimals, currency);
+      const feeCollVal = feeCollectorBal > 0n ? this.unitsToUsdIdr(feeCollectorBal, decimals, currency) : { usd: 0, idr: 0 };
+      const treasuryVal = treasuryReserveBal > 0n ? this.unitsToUsdIdr(treasuryReserveBal, decimals, currency) : { usd: 0, idr: 0 };
+      const claimedVal = this.unitsToUsdIdr(rec.stakingClaimedUnits, decimals, currency);
+      const claimed24hVal = this.unitsToUsdIdr(rec.stakingClaimed24hUnits, decimals, currency);
+      const feeFundedVal = this.unitsToUsdIdr(rec.stakingFeeFundedUnits, decimals, currency);
+      const treasuryFundedVal = this.unitsToUsdIdr(rec.stakingTreasuryFundedUnits, decimals, currency);
+      const pendingVal = this.unitsToUsdIdr(rec.stakingPendingUnits, decimals, currency);
+      totalExchangeFeesIdr += earnedVal.idr;
+      totalExchangeFeesUsd += earnedVal.usd;
+      fees24hIdr += earned24hVal.idr;
+      fees24hUsd += earned24hVal.usd;
+      spotMakerFeesIdr += makerVal.idr;
+      spotTakerFeesIdr += takerVal.idr;
+      futuresFeesIdr += futuresVal.idr;
+      userDirectFeesIdr += userVal.idr;
+      mmBotFeesIdr += mmVal.idr;
+      feeCollectorLiveIdr += feeCollVal.idr;
+      feeCollectorLiveUsd += feeCollVal.usd;
+      treasuryReserveLiveIdr += treasuryVal.idr;
+      treasuryReserveLiveUsd += treasuryVal.usd;
+      totalSweptToTreasuryIdr += sweptVal.idr;
+      stakingClaimedAllTimeIdr += claimedVal.idr;
+      stakingClaimedAllTimeUsd += claimedVal.usd;
+      stakingClaimed24hIdr += claimed24hVal.idr;
+      stakingFeePoolFundedIdr += feeFundedVal.idr;
+      stakingTreasuryFundedIdr += treasuryFundedVal.idr;
+      stakingPendingClaimableIdr += pendingVal.idr;
+      stakingPendingClaimableUsd += pendingVal.usd;
+      return {
+        currency,
+        decimals,
+        feeEarnedAllTimeUnits: rec.feeEarnedUnits.toString(),
+        feeEarnedAllTimeDisplay: PrecisionMath.formatFromUnits(rec.feeEarnedUnits, decimals, true),
+        feeCollectorBalanceUnits: feeCollectorBal.toString(),
+        feeCollectorBalanceDisplay: PrecisionMath.formatFromUnits(feeCollectorBal, decimals, true),
+        treasuryReserveBalanceUnits: treasuryReserveBal.toString(),
+        treasuryReserveBalanceDisplay: PrecisionMath.formatFromUnits(treasuryReserveBal, decimals, true),
+        sweptToTreasuryUnits: rec.sweptUnits.toString(),
+        sweptToTreasuryDisplay: PrecisionMath.formatFromUnits(rec.sweptUnits, decimals, true),
+        stakingClaimedUnits: rec.stakingClaimedUnits.toString(),
+        stakingClaimedDisplay: PrecisionMath.formatFromUnits(rec.stakingClaimedUnits, decimals, true),
+        stakingFeeFundedUnits: rec.stakingFeeFundedUnits.toString(),
+        stakingPendingUnits: rec.stakingPendingUnits.toString(),
+        stakingPendingDisplay: PrecisionMath.formatFromUnits(rec.stakingPendingUnits, decimals, true),
+        netFeeSurplusUnits: netFeeSurplusUnits.toString(),
+        netFeeSurplusDisplay: netFeeSurplusUnits < 0n ? `-${PrecisionMath.formatFromUnits(-netFeeSurplusUnits, decimals, true)}` : PrecisionMath.formatFromUnits(netFeeSurplusUnits, decimals, true),
+        feeEarnedIdr: earnedVal.idr,
+        stakingClaimedIdr: claimedVal.idr,
+        feeCollectorLiveIdr: feeCollVal.idr,
+        treasuryReserveLiveIdr: treasuryVal.idr
+      };
+    }).filter(
+      (row) => ["IDR", "USDT", "BTC", "ETH", "SOL"].includes(row.currency) || row.feeEarnedAllTimeUnits !== "0" || row.feeCollectorBalanceUnits !== "0" || row.treasuryReserveBalanceUnits !== "0" || row.stakingClaimedUnits !== "0" || row.stakingPendingUnits !== "0"
+    ).sort((a, b) => b.feeEarnedIdr - a.feeEarnedIdr || b.treasuryReserveLiveIdr - a.treasuryReserveLiveIdr);
+    const byPairRaw = Array.from(pairStats.values()).map((p) => {
+      const val = this.unitsToUsdIdr(p.totalFeesUnits, p.quoteDecimals, p.quoteCurrency);
+      return {
+        pairId: p.pairId,
+        baseCurrency: p.baseCurrency,
+        quoteCurrency: p.quoteCurrency,
+        quoteDecimals: p.quoteDecimals,
+        tradeCount: p.tradeCount,
+        trades24hCount: p.trades24hCount,
+        makerFeesUnits: p.makerFeesUnits.toString(),
+        takerFeesUnits: p.takerFeesUnits.toString(),
+        totalFeesUnits: p.totalFeesUnits.toString(),
+        totalFeesDisplay: PrecisionMath.formatFromUnits(p.totalFeesUnits, p.quoteDecimals, true),
+        userFeesUnits: p.userFeesUnits.toString(),
+        userFeesDisplay: PrecisionMath.formatFromUnits(p.userFeesUnits, p.quoteDecimals, true),
+        totalFeesIdr: val.idr,
+        totalFeesUsd: val.usd,
+        sharePct: totalExchangeFeesIdr > 0 ? Math.round(val.idr / totalExchangeFeesIdr * 1e4) / 100 : 0
+      };
+    });
+    byPairRaw.sort((a, b) => b.totalFeesIdr - a.totalFeesIdr || b.tradeCount - a.tradeCount);
+    const recentStakingClaims = [...claimedPayouts].sort((a, b) => b.createdAt - a.createdAt).slice(0, 30).map((p) => {
+      const user = db.users.get(p.userId);
+      const vault = db.earnVaults.get(p.vaultId);
+      const amt = BigInt(p.amountUnits || "0");
+      const val = this.unitsToUsdIdr(amt, p.decimals, p.asset);
+      const feeFunded = p.feeFundedUnits ? p.feeFundedUnits : p.fundingSource === "EXCHANGE_FEE_POOL" ? amt.toString() : "0";
+      const treasuryFunded = p.treasuryFundedUnits ? p.treasuryFundedUnits : (amt - BigInt(feeFunded)).toString();
+      return {
+        id: p.id,
+        userId: p.userId,
+        userEmail: user?.email || p.userId,
+        positionId: p.positionId,
+        vaultId: p.vaultId,
+        vaultName: vault?.name || p.vaultId,
+        asset: p.asset,
+        decimals: p.decimals,
+        payoutType: p.payoutType,
+        amountUnits: p.amountUnits,
+        amountDisplay: PrecisionMath.formatFromUnits(amt, p.decimals, true),
+        amountIdr: val.idr,
+        fundingSource: p.fundingSource || "TREASURY_RESERVE",
+        feeFundedUnits: feeFunded,
+        treasuryFundedUnits: treasuryFunded,
+        journalId: p.journalId,
+        createdAt: p.createdAt
+      };
+    });
+    const netTreasuryFeePoolIdr = totalExchangeFeesIdr - stakingClaimedAllTimeIdr;
+    const netTreasuryFeePoolUsd = Math.round((totalExchangeFeesUsd - stakingClaimedAllTimeUsd) * 100) / 100;
+    const spotFeesIdr = spotMakerFeesIdr + spotTakerFeesIdr;
+    let feeCoverageRatioPct = 0;
+    if (stakingClaimedAllTimeIdr > 0) {
+      feeCoverageRatioPct = Math.round(totalExchangeFeesIdr / stakingClaimedAllTimeIdr * 1e4) / 100;
+    } else if (stakingPendingClaimableIdr > 0) {
+      feeCoverageRatioPct = Math.round(totalExchangeFeesIdr / stakingPendingClaimableIdr * 1e4) / 100;
+    } else if (totalExchangeFeesIdr > 0) {
+      feeCoverageRatioPct = 100;
+    }
+    return {
+      generatedAt: now,
+      fxRateIdr,
+      summary: {
+        totalExchangeFeesIdr,
+        totalExchangeFeesUsd: Math.round(totalExchangeFeesUsd * 100) / 100,
+        fees24hIdr,
+        fees24hUsd: Math.round(fees24hUsd * 100) / 100,
+        spotFeesIdr,
+        spotMakerFeesIdr,
+        spotTakerFeesIdr,
+        futuresFeesIdr,
+        userDirectFeesIdr,
+        mmBotFeesIdr,
+        totalTradesCount,
+        trades24hCount,
+        feeCollectorLiveIdr,
+        feeCollectorLiveUsd: Math.round(feeCollectorLiveUsd * 100) / 100,
+        treasuryReserveLiveIdr,
+        treasuryReserveLiveUsd: Math.round(treasuryReserveLiveUsd * 100) / 100,
+        totalSweptToTreasuryIdr,
+        stakingClaimedAllTimeIdr,
+        stakingClaimedAllTimeUsd: Math.round(stakingClaimedAllTimeUsd * 100) / 100,
+        stakingClaimed24hIdr,
+        stakingFeePoolFundedIdr,
+        stakingTreasuryFundedIdr,
+        stakingPendingClaimableIdr,
+        stakingPendingClaimableUsd: Math.round(stakingPendingClaimableUsd * 100) / 100,
+        netTreasuryFeePoolIdr,
+        netTreasuryFeePoolUsd,
+        feeCoverageRatioPct
+      },
+      byCurrency,
+      byPair: byPairRaw,
+      recentStakingClaims
+    };
+  }
+  /**
+   * Atomically sweeps available balances from SYSTEM_FEE_ID into SYSTEM_TREASURY_ID
+   * via Double-Entry LedgerService (txType: 'FEE_TREASURY_SWEEP').
+   */
+  sweepCollectedFeesToTreasury(adminId) {
+    const now = Date.now();
+    const sweptCurrencies = [];
+    let totalSweptIdr = 0;
+    for (const acc of db.ledgerAccounts.values()) {
+      if (acc.userId !== SYSTEM_FEE_ID) continue;
+      const avail = BigInt(acc.balanceAvailable || "0");
+      if (avail <= 0n) continue;
+      const decimals = this.resolveCurrencyDecimals(acc.currency);
+      const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, acc.currency);
+      const display = PrecisionMath.formatFromUnits(avail, decimals, true);
+      const { journal } = LedgerService.executeJournal({
+        idempotencyKey: `fee-sweep:${acc.currency}:${avail.toString()}:${now}`,
+        txType: "FEE_TREASURY_SWEEP",
+        referenceId: `sweep-${acc.currency}`,
+        description: `Sweep Exchange Fee Collector ${display} ${acc.currency} -> Treasury Reserve`,
+        entries: [
+          { accountId: acc.id, entryType: "DEBIT", amount: avail },
+          { accountId: treasuryAcc.id, entryType: "CREDIT", amount: avail }
+        ]
+      });
+      const val = this.unitsToUsdIdr(avail, decimals, acc.currency);
+      totalSweptIdr += val.idr;
+      sweptCurrencies.push({
+        currency: acc.currency,
+        decimals,
+        amountUnits: avail.toString(),
+        amountDisplay: display,
+        journalId: journal.id,
+        idrValue: val.idr
+      });
+    }
+    if (sweptCurrencies.length === 0) {
+      throw new Error("Tidak ada saldo fee pada akun Fee Collector (SYS_FEES) yang tersedia untuk disweep ke Treasury.");
+    }
+    const summaryText = sweptCurrencies.map((s) => `${s.amountDisplay} ${s.currency}`).join(", ");
+    db.auditLogs.push({
+      id: crypto11.randomUUID(),
+      actorId: adminId,
+      action: "EXCHANGE_FEE_TREASURY_SWEEP",
+      resource: "ledger:fee-treasury-sweep",
+      details: `Admin swept accumulated Exchange Fees to Treasury Reserve: ${summaryText} (Total Rp ${totalSweptIdr.toLocaleString("id-ID")})`,
+      createdAt: now
+    });
+    db.saveToDisk();
+    return {
+      sweptCurrencies,
+      totalSweptIdr,
+      message: `Berhasil sweep ${summaryText} dari Exchange Fee Collector ke Treasury Reserve.`
+    };
+  }
+  startScheduler() {
+    if (this.schedulerTimer) return;
+    try {
+      this.runDailyYieldSettlement(Date.now());
+    } catch (err) {
+      console.warn("[EarnService] Initial daily yield settlement warning:", err?.message);
+    }
+    this.schedulerTimer = setInterval(() => {
+      try {
+        this.runDailyYieldSettlement(Date.now());
+      } catch (err) {
+        console.warn("[EarnService] Scheduled yield settlement error:", err?.message);
+      }
+    }, 6e4);
+    this.schedulerTimer.unref?.();
+  }
+  stopScheduler() {
+    if (this.schedulerTimer) {
+      clearInterval(this.schedulerTimer);
+      this.schedulerTimer = null;
+    }
+  }
+};
+var earnService = new EarnService();
+
 // server/services/MarketLifecycleScheduler.ts
 function ensureScheduledPairEntry(listing) {
   if (listing.status !== "SCHEDULED") return null;
@@ -8225,7 +13394,7 @@ function scheduleDelistMarket(pairId, delistScheduledAt, actorId, actorEmail, re
   pair.delistReason = cleanReason;
   db.tradingPairs.set(pair.id, pair);
   db.auditLogs.push({
-    id: crypto11.randomUUID(),
+    id: crypto12.randomUUID(),
     actorId,
     action: "MARKET_DELIST_SCHEDULED",
     resource: `pair:${pair.id}`,
@@ -8251,7 +13420,7 @@ function cancelScheduledDelistMarket(pairId, actorId, actorEmail) {
   pair.delistReason = void 0;
   db.tradingPairs.set(pair.id, pair);
   db.auditLogs.push({
-    id: crypto11.randomUUID(),
+    id: crypto12.randomUUID(),
     actorId,
     action: "MARKET_DELIST_CANCELLED",
     resource: `pair:${pair.id}`,
@@ -8275,10 +13444,23 @@ function executeDelistMarket(pairId, actorId, actorEmail, reason) {
   );
   for (const order of openOrdersOnPair) {
     try {
-      matchingEngine.cancelOrder(order.id, pairId, order.userId);
+      matchingEngine.cancelOrder(order.id, order.userId, pairId, "ADMIN");
       cancelledOrdersCount += 1;
     } catch (err) {
-      console.warn(`[MarketLifecycle] Failed to cancel order ${order.id} during delisting of ${pairId}:`, err?.message || err);
+      try {
+        const lockedAmt = BigInt(order.lockedAmount || "0");
+        const unlockCurr = order.side === "BUY" ? pair.quoteCurrency : pair.baseCurrency;
+        order.status = "CANCELLED";
+        order.lockedAmount = "0";
+        order.updatedAt = now;
+        db.orders.set(order.id, order);
+        if (lockedAmt > 0n) {
+          LedgerService.unlockBalanceUpToLocked(order.userId, unlockCurr, lockedAmt);
+        }
+        cancelledOrdersCount += 1;
+      } catch (fallbackErr) {
+        console.warn(`[MarketLifecycle] Failed to cancel order ${order.id} during delisting of ${pairId}:`, err?.message || err);
+      }
     }
   }
   let stoppedBotsCount = 0;
@@ -8307,8 +13489,18 @@ function executeDelistMarket(pairId, actorId, actorEmail, reason) {
     market.updatedAt = now;
     db.markets.set(market.id, market);
   }
+  const hasRemainingNonDelistedPair = Array.from(db.tradingPairs.values()).some(
+    (p) => p.baseCurrency.toUpperCase() === pair.baseCurrency.toUpperCase() && !p.isDelisted
+  );
+  if (!hasRemainingNonDelistedPair) {
+    earnService.pauseVaultsForAsset(
+      pair.baseCurrency,
+      actorId,
+      `Market ${pair.id} di-delisting`
+    );
+  }
   db.auditLogs.push({
-    id: crypto11.randomUUID(),
+    id: crypto12.randomUUID(),
     actorId,
     action: "MARKET_DELISTED",
     resource: `pair:${pair.id}`,
@@ -8353,7 +13545,7 @@ function relistMarket(pairId, actorId, actorEmail) {
     db.markets.set(market.id, market);
   }
   db.auditLogs.push({
-    id: crypto11.randomUUID(),
+    id: crypto12.randomUUID(),
     actorId,
     action: "MARKET_RELISTED",
     resource: `pair:${pair.id}`,
@@ -8381,6 +13573,7 @@ var MarketLifecycleScheduler = class {
         console.error("[MarketLifecycleScheduler] Tick error:", err?.message || err);
       });
     }, 3e3);
+    this.timer.unref?.();
     console.log("[DIMONEX] MarketLifecycleScheduler started (3s interval for scheduled listings & delistings)");
   }
   stop() {
@@ -8446,11 +13639,11 @@ var marketLifecycleScheduler = new MarketLifecycleScheduler();
 // server/services/PriceThresholdService.ts
 init_database();
 init_PrecisionMath();
-import crypto14 from "crypto";
+import crypto15 from "crypto";
 
 // server/services/BotWorkerManager.ts
 init_database();
-import crypto13 from "crypto";
+import crypto14 from "crypto";
 init_PrecisionMath();
 
 // server/services/bots/PriceFollowerBot.ts
@@ -11230,7 +16423,7 @@ var AdvancedMarketMakerBotExecutor = class {
 
 // server/services/bots/VolumeSpreadBot.ts
 init_database();
-import crypto12 from "crypto";
+import crypto13 from "crypto";
 init_PrecisionMath();
 function randomBigIntInclusive(min, max) {
   if (max <= min) return min;
@@ -11240,7 +16433,7 @@ function randomBigIntInclusive(min, max) {
   const bytesNeeded = Math.ceil(bitsNeeded / 8);
   const mask = (1n << BigInt(bitsNeeded)) - 1n;
   for (let attempt = 0; attempt < 64; attempt++) {
-    const buf2 = crypto12.randomBytes(bytesNeeded);
+    const buf2 = crypto13.randomBytes(bytesNeeded);
     let val2 = 0n;
     for (let i = 0; i < buf2.length; i++) {
       val2 = val2 << 8n | BigInt(buf2[i]);
@@ -11250,7 +16443,7 @@ function randomBigIntInclusive(min, max) {
       return min + val2;
     }
   }
-  const buf = crypto12.randomBytes(bytesNeeded + 4);
+  const buf = crypto13.randomBytes(bytesNeeded + 4);
   let val = 0n;
   for (let i = 0; i < buf.length; i++) {
     val = val << 8n | BigInt(buf[i]);
@@ -11311,7 +16504,7 @@ var VolumeSpreadBotExecutor = class {
       case "SELL_EATS_BUY":
         return "SELL";
       case "RANDOM":
-        return crypto12.randomInt(0, 2) === 0 ? "BUY" : "SELL";
+        return crypto13.randomInt(0, 2) === 0 ? "BUY" : "SELL";
       case "ALTERNATE":
       default:
         return cfg.lastSideExecuted === "BUY" ? "SELL" : "BUY";
@@ -11507,7 +16700,7 @@ var VolumeSpreadBotExecutor = class {
         };
       }
     }
-    const seq = crypto12.randomUUID().slice(0, 8);
+    const seq = crypto13.randomUUID().slice(0, 8);
     const makerRes = matchingEngine.placeOrder({
       userId: makerUserId,
       pairId: bot.pairId,
@@ -11618,7 +16811,7 @@ var VolumeSpreadBotExecutor = class {
       };
     }
     const takerQty = leg.qtyUnits && leg.qtyUnits < makerRemaining ? leg.qtyUnits : makerRemaining;
-    const seq = crypto12.randomUUID().slice(0, 8);
+    const seq = crypto13.randomUUID().slice(0, 8);
     const takerRes = matchingEngine.placeOrder({
       userId: leg.takerUserId,
       pairId: bot.pairId,
@@ -11744,19 +16937,30 @@ var VolumeSpreadBotExecutor = class {
 var BotWorkerManager = class {
   constructor() {
     this.workers = /* @__PURE__ */ new Map();
-    setTimeout(() => {
+    this.shuttingDown = false;
+    this.rehydrateTimer = null;
+    this.pendingStartTimers = /* @__PURE__ */ new Set();
+    this.rehydrateTimer = setTimeout(() => {
+      this.rehydrateTimer = null;
       this.rehydrateRunningBots();
     }, 2500);
+    this.rehydrateTimer.unref?.();
   }
   rehydrateRunningBots() {
+    if (this.shuttingDown) return;
     let idx = 0;
     for (const [id, bot] of db.botInstances.entries()) {
       if (bot.status === "RUNNING") {
         const offsetMs = idx * 150;
         idx++;
-        setTimeout(() => {
-          this.startWorker(id);
+        const t = setTimeout(() => {
+          this.pendingStartTimers.delete(t);
+          if (!this.shuttingDown) {
+            this.startWorker(id);
+          }
         }, offsetMs);
+        t.unref?.();
+        this.pendingStartTimers.add(t);
       }
     }
   }
@@ -12085,7 +17289,7 @@ var BotWorkerManager = class {
       this.addLog(bot, "Peringatan: Worker sudah berjalan untuk bot ini. Menggunakan lease aktif.", "INFO");
       return true;
     }
-    const leaseId = crypto13.randomUUID();
+    const leaseId = crypto14.randomUUID();
     const runtime = {
       botId,
       leaseId,
@@ -12210,7 +17414,7 @@ var BotWorkerManager = class {
       }
     }
     db.auditLogs.push({
-      id: crypto13.randomUUID(),
+      id: crypto14.randomUUID(),
       actorId: "RISK_CONTROLLER",
       action: "EMERGENCY_KILL_SWITCH_TRIGGERED",
       resource: "ALL_BOTS",
@@ -12223,7 +17427,7 @@ var BotWorkerManager = class {
   resetEmergencyKillSwitch() {
     db.riskControls.isKillSwitchActive = false;
     db.auditLogs.push({
-      id: crypto13.randomUUID(),
+      id: crypto14.randomUUID(),
       actorId: "ADMIN",
       action: "EMERGENCY_KILL_SWITCH_RESET",
       resource: "ALL_BOTS",
@@ -12242,7 +17446,7 @@ var BotWorkerManager = class {
     const botName = bot.name;
     const stopResult = this.stopWorker(botId, true);
     db.auditLogs.push({
-      id: crypto13.randomUUID(),
+      id: crypto14.randomUUID(),
       actorId: actorEmail || "MM_OPERATOR",
       action: "BOT_INSTANCE_DELETED",
       resource: botId,
@@ -12609,7 +17813,7 @@ var BotWorkerManager = class {
     if (!cfg) return;
     const minDelayMs = Math.max(1, cfg.min_delay || 2) * 1e3;
     const maxDelayMs = Math.max(minDelayMs, (cfg.max_delay || 5) * 1e3);
-    const delayMs = minDelayMs + crypto13.randomInt(0, Math.max(1, maxDelayMs - minDelayMs + 1));
+    const delayMs = minDelayMs + crypto14.randomInt(0, Math.max(1, maxDelayMs - minDelayMs + 1));
     runtime.timer = setTimeout(() => {
       this.executeVolumeSpreadTick(runtime);
     }, delayMs);
@@ -12891,6 +18095,23 @@ var BotWorkerManager = class {
       this.scheduleAdvancedMMTick(runtime);
     }, intervalMs);
   }
+  shutdownAll() {
+    this.shuttingDown = true;
+    if (this.rehydrateTimer) {
+      clearTimeout(this.rehydrateTimer);
+      this.rehydrateTimer = null;
+    }
+    for (const t of this.pendingStartTimers) {
+      clearTimeout(t);
+    }
+    this.pendingStartTimers.clear();
+    for (const runtime of this.workers.values()) {
+      runtime.isRunning = false;
+      if (runtime.timer) clearTimeout(runtime.timer);
+      if (runtime.crossTimer) clearTimeout(runtime.crossTimer);
+    }
+    this.workers.clear();
+  }
 };
 var botWorkerManager = new BotWorkerManager();
 
@@ -12912,6 +18133,7 @@ var PriceThresholdService = class {
     this.timer = setInterval(() => {
       this.evaluateAll();
     }, 1e3);
+    this.timer.unref?.();
     console.log("[DIMONEX PriceThresholdService] Monitor threshold harga MM aktif (interval 1000ms).");
   }
   stop() {
@@ -12938,7 +18160,7 @@ var PriceThresholdService = class {
     }
     const now = Date.now();
     const trigger = {
-      id: `pt-${crypto14.randomUUID().slice(0, 8)}`,
+      id: `pt-${crypto15.randomUUID().slice(0, 8)}`,
       name: (input.name || `${input.pairId} ${input.condition}`).trim(),
       pairId: pair.id,
       environment: input.environment || "DEMO",
@@ -12964,7 +18186,7 @@ var PriceThresholdService = class {
     };
     db.priceThresholdTriggers.set(trigger.id, trigger);
     db.auditLogs.push({
-      id: crypto14.randomUUID(),
+      id: crypto15.randomUUID(),
       actorId: trigger.createdBy,
       action: "PRICE_THRESHOLD_CREATED",
       resource: trigger.id,
@@ -13049,7 +18271,7 @@ var PriceThresholdService = class {
       adjustmentSummary = this.executeLadderAction(trigger, BigInt(liveUnits), true);
     }
     const event = {
-      id: `pte-${crypto14.randomUUID().slice(0, 8)}`,
+      id: `pte-${crypto15.randomUUID().slice(0, 8)}`,
       triggerId: trigger.id,
       triggerName: trigger.name,
       pairId: trigger.pairId,
@@ -13132,7 +18354,7 @@ var PriceThresholdService = class {
     }
     db.priceThresholdTriggers.set(trigger.id, trigger);
     const event = {
-      id: `pte-${crypto14.randomUUID().slice(0, 8)}`,
+      id: `pte-${crypto15.randomUUID().slice(0, 8)}`,
       triggerId: trigger.id,
       triggerName: trigger.name,
       pairId: trigger.pairId,
@@ -13151,7 +18373,7 @@ var PriceThresholdService = class {
     };
     this.recordEvent(event);
     db.auditLogs.push({
-      id: crypto14.randomUUID(),
+      id: crypto15.randomUUID(),
       actorId: "PRICE_THRESHOLD_ENGINE",
       action: "PRICE_THRESHOLD_TRIGGERED",
       resource: trigger.id,
@@ -13346,7 +18568,28 @@ var priceThresholdService = new PriceThresholdService();
 
 // server/routes/trading.ts
 var tradingRouter = Router3();
-tradingRouter.get("/pairs", (req, res) => {
+var spotOrderRateLimiter = createRateLimiter({
+  prefix: "spot-order",
+  limit: 120,
+  windowMs: 1e4,
+  keyByUser: true
+});
+var cachedPairsPayload = null;
+tradingRouter.get("/pairs", async (_req, res) => {
+  const latestTrade = db.trades.length > 0 ? db.trades[db.trades.length - 1] : null;
+  const sig = `${db.tradingPairs.size}:${db.markets.size}:${db.listingRequests.size}:${db.assets.size}:${db.trades.length}:${latestTrade?.id || ""}`;
+  const now = Date.now();
+  if (cachedPairsPayload && cachedPairsPayload.sig === sig && now < cachedPairsPayload.expiresAt) {
+    return res.json(cachedPairsPayload.data);
+  }
+  const redisKey = `dimonex:pairs:${sig}`;
+  if (redisClient.isConnected()) {
+    const cachedRedis = await redisClient.cacheGetJson(redisKey);
+    if (cachedRedis) {
+      cachedPairsPayload = { data: cachedRedis, sig, expiresAt: now + 1500 };
+      return res.json(cachedRedis);
+    }
+  }
   for (const market of db.markets.values()) {
     if (market.status === "ACTIVE" && !db.tradingPairs.has(market.id)) {
       const baseAsset = db.assets.get(market.baseAssetId);
@@ -13417,35 +18660,62 @@ tradingRouter.get("/pairs", (req, res) => {
       delistReason: pair.delistReason
     };
   });
+  cachedPairsPayload = {
+    data: enrichedPairs,
+    sig,
+    expiresAt: now + 1500
+  };
+  void redisClient.cacheSetJson(redisKey, enrichedPairs, 1500);
   res.json(enrichedPairs);
 });
 tradingRouter.get("/ticker/:pairId", (req, res) => {
-  db.recalculatePair24hStats(req.params.pairId);
   const pair = db.tradingPairs.get(req.params.pairId);
   if (!pair) return res.status(404).json({ error: "Pair tidak ditemukan" });
   res.json(pair);
 });
-tradingRouter.get("/depth/:pairId", (req, res) => {
+tradingRouter.get("/depth/:pairId", async (req, res) => {
   try {
-    const book = matchingEngine.getOrderBook(req.params.pairId);
+    const pairId = req.params.pairId;
+    const depthCacheKey = `depth:${pairId}`;
+    if (redisClient.isConnected()) {
+      const cached = await redisClient.cacheGetJson(depthCacheKey);
+      if (cached) {
+        return res.json(cached);
+      }
+    }
+    const book = matchingEngine.getOrderBook(pairId);
     const depth = book.getDepth(100);
+    if (redisClient.isConnected()) {
+      void redisClient.cacheSetJson(depthCacheKey, depth, 250);
+    }
     res.json(depth);
   } catch (err) {
     res.status(404).json({ error: err.message });
   }
 });
 tradingRouter.get("/trades/:pairId", (req, res) => {
-  const pairTrades = db.trades.filter((t) => t.pairId === req.params.pairId).slice(-50).reverse();
+  const pairId = req.params.pairId;
+  const pairTrades = [];
+  for (let i = db.trades.length - 1; i >= 0; i--) {
+    const t = db.trades[i];
+    if (t && t.pairId === pairId) {
+      pairTrades.push(t);
+      if (pairTrades.length >= 50) break;
+    }
+  }
   res.json(pairTrades);
 });
 tradingRouter.get("/candles/:pairId", (req, res) => {
   try {
     const pairId = req.params.pairId;
     const resOrTf = req.query.timeframe || req.query.resolution || "15m";
-    const limit = req.query.limit ? parseInt(req.query.limit, 10) : req.query.countback ? parseInt(req.query.countback, 10) : 300;
-    const fromSec = req.query.from ? parseInt(req.query.from, 10) : void 0;
-    const rawTo = req.query.to || req.query.before;
-    const toSec = rawTo ? parseInt(rawTo, 10) : void 0;
+    const rawLimit = req.query.limit ? Number(req.query.limit) : req.query.countback ? Number(req.query.countback) : 300;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(1e3, Math.trunc(rawLimit))) : 300;
+    const rawFrom = req.query.from !== void 0 ? Number(req.query.from) : void 0;
+    const fromSec = rawFrom !== void 0 && Number.isFinite(rawFrom) ? Math.trunc(rawFrom) : void 0;
+    const rawToVal = req.query.to ?? req.query.before;
+    const rawTo = rawToVal !== void 0 ? Number(rawToVal) : void 0;
+    const toSec = rawTo !== void 0 && Number.isFinite(rawTo) ? Math.trunc(rawTo) : void 0;
     const candles = klineService.getBars(pairId, resOrTf, fromSec, toSec, limit);
     if (req.query.format === "udf") {
       if (!candles || candles.length === 0) {
@@ -13560,9 +18830,12 @@ tradingRouter.get("/history", (req, res) => {
       return res.json({ s: "no_data" });
     }
     const resolution = req.query.resolution || "15";
-    const fromSec = req.query.from ? parseInt(req.query.from, 10) : void 0;
-    const toSec = req.query.to ? parseInt(req.query.to, 10) : void 0;
-    const countback = req.query.countback ? parseInt(req.query.countback, 10) : 300;
+    const rawFrom = req.query.from !== void 0 ? Number(req.query.from) : void 0;
+    const fromSec = rawFrom !== void 0 && Number.isFinite(rawFrom) ? Math.trunc(rawFrom) : void 0;
+    const rawTo = req.query.to !== void 0 ? Number(req.query.to) : void 0;
+    const toSec = rawTo !== void 0 && Number.isFinite(rawTo) ? Math.trunc(rawTo) : void 0;
+    const rawCountback = req.query.countback !== void 0 ? Number(req.query.countback) : 300;
+    const countback = Number.isFinite(rawCountback) ? Math.max(1, Math.min(1e3, Math.trunc(rawCountback))) : 300;
     const candles = klineService.getBars(pair.id, resolution, fromSec, toSec, countback);
     if (!candles || candles.length === 0) {
       return res.json({ s: "no_data" });
@@ -13580,12 +18853,48 @@ tradingRouter.get("/history", (req, res) => {
     res.status(500).json({ s: "error", errmsg: err.message });
   }
 });
-tradingRouter.post("/order", requireAuth, (req, res) => {
+tradingRouter.post("/order", requireAuth, spotOrderRateLimiter, async (req, res) => {
   try {
     const user = req.user;
     const { pairId, side, orderType, timeInForce, price, quantity, clientOrderId } = req.body;
     if (!pairId || !side || !orderType || !quantity) {
       return res.status(400).json({ error: "Parameter order tidak lengkap" });
+    }
+    if (side !== "BUY" && side !== "SELL") {
+      return res.status(400).json({ error: "Parameter side harus BUY atau SELL" });
+    }
+    if (orderType !== "LIMIT" && orderType !== "MARKET") {
+      return res.status(400).json({ error: "Parameter orderType harus LIMIT atau MARKET" });
+    }
+    const tif = timeInForce === void 0 ? "GTC" : timeInForce;
+    if (tif !== "GTC" && tif !== "IOC") {
+      return res.status(400).json({ error: "Parameter timeInForce harus GTC atau IOC" });
+    }
+    const qtyStr = String(quantity).trim();
+    if (!/^\d+$/.test(qtyStr) || BigInt(qtyStr) <= 0n) {
+      return res.status(400).json({ error: "Parameter quantity harus berupa string integer unit positif yang valid" });
+    }
+    let priceStr;
+    if (orderType === "LIMIT") {
+      priceStr = price !== void 0 && price !== null ? String(price).trim() : "";
+      if (!/^\d+$/.test(priceStr) || BigInt(priceStr) <= 0n) {
+        return res.status(400).json({ error: "Order LIMIT memerlukan parameter price berupa integer unit positif yang valid" });
+      }
+    } else if (price !== void 0 && price !== null && String(price).trim() !== "") {
+      const pCheck = String(price).trim();
+      if (!/^\d+$/.test(pCheck)) {
+        return res.status(400).json({ error: "Format price tidak valid" });
+      }
+      priceStr = pCheck;
+    }
+    const idempRaw = req.headers["x-idempotency-key"] || (typeof clientOrderId === "string" ? clientOrderId.trim() : "");
+    if (idempRaw) {
+      const acquired = await redisClient.acquireIdempotencyLock(`order:${user.id}:${pairId}:${idempRaw}`, 5e3);
+      if (!acquired) {
+        return res.status(409).json({
+          error: "Order duplikat terdeteksi dalam jeda singkat (idempotency protection)."
+        });
+      }
     }
     const targetPair = db.tradingPairs.get(pairId);
     if (targetPair?.isDelisted) {
@@ -13600,14 +18909,18 @@ tradingRouter.post("/order", requireAuth, (req, res) => {
     }
     const result = matchingEngine.placeOrder({
       userId: user.id,
-      pairId,
+      pairId: String(pairId),
       side,
       orderType,
-      timeInForce: timeInForce || "GTC",
-      price: price ? String(price) : void 0,
-      quantity: String(quantity),
-      clientOrderId
+      timeInForce: tif,
+      price: priceStr,
+      quantity: qtyStr,
+      clientOrderId: typeof clientOrderId === "string" ? clientOrderId : void 0
     });
+    void redisClient.cacheDel(`depth:${pairId}`);
+    if (result.trades.length > 0) {
+      cachedPairsPayload = null;
+    }
     for (const trade of result.trades) {
       marketWsService.broadcastTrade(trade);
     }
@@ -13634,6 +18947,7 @@ function performCancelOrder(orderId, user, pairId) {
     throw new Error("orderId tidak ditemukan atau pairId tidak tersedia");
   }
   const cancelledOrder = matchingEngine.cancelOrder(orderId, user.id, resolvedPairId, user.role);
+  void redisClient.cacheDel(`depth:${resolvedPairId}`);
   marketWsService.broadcastOrderUpdate(cancelledOrder);
   marketWsService.broadcastDepth(resolvedPairId);
   db.scheduleSave();
@@ -13675,17 +18989,17 @@ tradingRouter.get("/orders/open", requireAuth, (req, res) => {
   const user = req.user;
   const role = (user.role || "").toUpperCase();
   const isMMOrAdmin = role === "MM" || role === "ADMIN" || role === "SUPERADMIN";
-  const userOpenOrders = Array.from(db.orders.values()).filter((o) => {
-    const isOwner = o.userId === user.id;
-    const isMMBotOrder = isMMOrAdmin && (o.clientOrderId?.startsWith("bot-") || o.clientOrderId?.includes("-ord-") || o.clientOrderId?.includes("-vol-"));
-    return (isOwner || isMMBotOrder) && (o.status === "NEW" || o.status === "PARTIALLY_FILLED");
-  }).sort((a, b) => b.createdAt - a.createdAt);
-  res.json(userOpenOrders);
+  const limit = Math.min(500, Math.max(20, parseInt(String(req.query.limit || "200"), 10) || 200));
+  const userOpenOrders = db.getUserOpenOrders(user.id, isMMOrAdmin);
+  userOpenOrders.sort((a, b) => b.createdAt - a.createdAt);
+  res.json(userOpenOrders.length > limit ? userOpenOrders.slice(0, limit) : userOpenOrders);
 });
 tradingRouter.get("/orders/history", requireAuth, (req, res) => {
   const user = req.user;
-  const userOrders = Array.from(db.orders.values()).filter((o) => o.userId === user.id).sort((a, b) => b.createdAt - a.createdAt).slice(0, 100);
-  res.json(userOrders);
+  const limit = Math.min(200, Math.max(10, parseInt(String(req.query.limit || "100"), 10) || 100));
+  const userOrders = db.getUserOrders(user.id);
+  userOrders.sort((a, b) => b.createdAt - a.createdAt);
+  res.json(userOrders.slice(0, limit));
 });
 tradingRouter.get("/reference-price/:pairId", async (req, res) => {
   try {
@@ -13837,10 +19151,939 @@ tradingRouter.delete("/price-alerts/:id", requireAuth, (req, res) => {
 
 // server/routes/wallet.ts
 import { Router as Router4 } from "express";
-import crypto15 from "crypto";
+import crypto16 from "crypto";
 init_database();
 init_PrecisionMath();
+
+// server/services/pnl/PnLService.ts
+init_database();
+init_PrecisionMath();
+init_PriceAggregatorService();
+init_FxConversionService();
+function getJakartaDateKey(ts) {
+  return new Date(ts).toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
+}
+function getJakartaTimeStr(ts) {
+  return new Date(ts).toLocaleTimeString("id-ID", {
+    timeZone: "Asia/Jakarta",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+function roundPricePrecision(val) {
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  if (val >= 1e3) return Number(val.toFixed(2));
+  if (val >= 1) return Number(val.toFixed(4));
+  if (val >= 1e-4) return Number(val.toFixed(6));
+  return Number(val.toFixed(8));
+}
+function roundUsdtPrecision(val) {
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  if (val >= 100) return Number(val.toFixed(2));
+  if (val >= 1) return Number(val.toFixed(4));
+  if (val >= 1e-4) return Number(val.toFixed(6));
+  return Number(val.toFixed(8));
+}
+function safeBigInt2(val) {
+  if (typeof val === "bigint") return val;
+  if (typeof val === "number") return Number.isFinite(val) ? BigInt(Math.trunc(val)) : 0n;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return 0n;
+    try {
+      return BigInt(trimmed);
+    } catch {
+      return 0n;
+    }
+  }
+  return 0n;
+}
+function getCurrencyDecimalsServer(currency) {
+  const clean = currency.toUpperCase();
+  if (clean === "IDR") return 2;
+  if (clean === "USDT" || clean === "USDC") return 6;
+  for (const asset of db.assets.values()) {
+    if (asset.symbol.toUpperCase() === clean) return asset.decimals;
+  }
+  for (const pair of db.tradingPairs.values()) {
+    if (pair.baseCurrency.toUpperCase() === clean) return pair.baseDecimals;
+    if (pair.quoteCurrency.toUpperCase() === clean) return pair.quoteDecimals;
+  }
+  return 8;
+}
+var PnLService = class {
+  constructor() {
+    this.schedulerInterval = null;
+    this.lastKnownJakartaDate = getJakartaDateKey(Date.now());
+    this.pendingTradeUsers = /* @__PURE__ */ new Set();
+    this.tradeDebounceTimer = null;
+    this.lastSnapshotSignature = "";
+    this.lastSnapshotCompletedAt = 0;
+  }
+  startScheduler() {
+    if (this.schedulerInterval) return;
+    try {
+      this.snapshotAllActiveUsers();
+    } catch (err) {
+      console.warn("[PnLService] Initial snapshot pass skipped:", err?.message || err);
+    }
+    this.schedulerInterval = setInterval(() => {
+      try {
+        const currentDateKey = getJakartaDateKey(Date.now());
+        if (currentDateKey !== this.lastKnownJakartaDate) {
+          console.log(
+            `[PnLService] Pergantian hari WIB terdeteksi (${this.lastKnownJakartaDate} -> ${currentDateKey}). Menyimpan & memfinalisasi kalender harian...`
+          );
+          this.lastKnownJakartaDate = currentDateKey;
+          this.lastSnapshotSignature = "";
+        }
+        this.snapshotAllActiveUsers();
+      } catch (err) {
+        console.warn("[PnLService] Scheduler error:", err?.message || err);
+      }
+    }, 6e4);
+    if (typeof this.schedulerInterval.unref === "function") {
+      this.schedulerInterval.unref();
+    }
+  }
+  stopScheduler() {
+    if (this.schedulerInterval) {
+      clearInterval(this.schedulerInterval);
+      this.schedulerInterval = null;
+    }
+    if (this.tradeDebounceTimer) {
+      clearTimeout(this.tradeDebounceTimer);
+      this.tradeDebounceTimer = null;
+    }
+  }
+  recordTradeActivity(trade) {
+    if (!trade) return;
+    if (trade.makerUserId && !trade.makerUserId.startsWith("sys-")) {
+      this.pendingTradeUsers.add(trade.makerUserId);
+    }
+    if (trade.takerUserId && !trade.takerUserId.startsWith("sys-")) {
+      this.pendingTradeUsers.add(trade.takerUserId);
+    }
+    if (this.pendingTradeUsers.size === 0 || this.tradeDebounceTimer) return;
+    this.tradeDebounceTimer = setTimeout(() => {
+      this.tradeDebounceTimer = null;
+      const userIds = Array.from(this.pendingTradeUsers);
+      this.pendingTradeUsers.clear();
+      for (const userId of userIds) {
+        try {
+          this.getUserPnLAnalytics(userId, void 0, "IDR");
+        } catch {
+        }
+      }
+    }, 3e3);
+    if (typeof this.tradeDebounceTimer.unref === "function") {
+      this.tradeDebounceTimer.unref();
+    }
+  }
+  snapshotAllActiveUsers() {
+    const now = Date.now();
+    const todayKey = getJakartaDateKey(now);
+    const activeUserIds = /* @__PURE__ */ new Set();
+    let lastRealTradeId = "";
+    for (const t of db.trades) {
+      if (!t || !t.id || t.id.startsWith("hist-seed-") || t.id.startsWith("usr-seed-")) continue;
+      lastRealTradeId = t.id;
+      if (t.makerUserId && !t.makerUserId.startsWith("sys-") && db.users.has(t.makerUserId)) {
+        activeUserIds.add(t.makerUserId);
+      }
+      if (t.takerUserId && !t.takerUserId.startsWith("sys-") && db.users.has(t.takerUserId)) {
+        activeUserIds.add(t.takerUserId);
+      }
+    }
+    let closedFuturesCount = 0;
+    for (const p of db.futuresPositions.values()) {
+      if (p.status === "CLOSED" || p.status === "LIQUIDATED") {
+        closedFuturesCount++;
+        if (p.userId && !p.userId.startsWith("sys-") && db.users.has(p.userId)) {
+          activeUserIds.add(p.userId);
+        }
+      }
+    }
+    let filledCopyCount = 0;
+    for (const m of db.copyMirroredOrders) {
+      if (m.status === "FILLED") {
+        filledCopyCount++;
+        if (m.followerUserId && !m.followerUserId.startsWith("sys-") && db.users.has(m.followerUserId)) {
+          activeUserIds.add(m.followerUserId);
+        }
+      }
+    }
+    const signature = `${db.trades.length}:${lastRealTradeId}:${closedFuturesCount}:${filledCopyCount}:${todayKey}:${activeUserIds.size}`;
+    if (signature === this.lastSnapshotSignature && now - this.lastSnapshotCompletedAt < 3e5) {
+      return;
+    }
+    let snapshotsUpdated = 0;
+    for (const userId of activeUserIds) {
+      this.getUserPnLAnalytics(userId, void 0, "IDR");
+      snapshotsUpdated++;
+    }
+    this.lastSnapshotSignature = signature;
+    this.lastSnapshotCompletedAt = now;
+    if (snapshotsUpdated > 0) {
+      db.scheduleSave();
+    }
+  }
+  getLiveUsdtIdrRate() {
+    const usdtPair = db.tradingPairs.get("USDT-IDR");
+    if (usdtPair && !usdtPair.isDelisted && safeBigInt2(usdtPair.lastPrice) > 0n) {
+      const qDec = typeof usdtPair.quoteDecimals === "number" ? usdtPair.quoteDecimals : 2;
+      const rate = Number(safeBigInt2(usdtPair.lastPrice)) / 10 ** qDec;
+      if (Number.isFinite(rate) && rate > 0) return rate;
+    }
+    const fx = fxConversionService.getCurrentRate();
+    if (fx && Number.isFinite(fx.rate) && fx.rate > 0) {
+      return fx.rate;
+    }
+    return 16450;
+  }
+  resolveRealAssetPrice(symbol, usdtRate) {
+    const clean = symbol.toUpperCase();
+    if (clean === "IDR") {
+      return { priceIdr: 1, priceUsdt: 1 / (usdtRate || 16450), source: "PAIR_IDR" };
+    }
+    if (clean === "USDT") {
+      return { priceIdr: usdtRate, priceUsdt: 1, source: "PAIR_IDR" };
+    }
+    const idrPair = db.tradingPairs.get(`${clean}-IDR`);
+    const usdtPair = db.tradingPairs.get(`${clean}-USDT`);
+    const hasValidIdrPair = Boolean(
+      idrPair && !idrPair.isDelisted && safeBigInt2(idrPair.lastPrice) > 0n
+    );
+    const hasValidUsdtPair = Boolean(
+      usdtPair && !usdtPair.isDelisted && safeBigInt2(usdtPair.lastPrice) > 0n
+    );
+    if (hasValidIdrPair && idrPair) {
+      const qDec = typeof idrPair.quoteDecimals === "number" ? idrPair.quoteDecimals : 2;
+      const priceIdr = Number(safeBigInt2(idrPair.lastPrice)) / 10 ** qDec;
+      let priceUsdt = priceIdr / (usdtRate || 16450);
+      if (hasValidUsdtPair && usdtPair) {
+        const uDec = typeof usdtPair.quoteDecimals === "number" ? usdtPair.quoteDecimals : 6;
+        const directUsdt = Number(safeBigInt2(usdtPair.lastPrice)) / 10 ** uDec;
+        if (directUsdt > 0) {
+          priceUsdt = directUsdt;
+        }
+      }
+      return { priceIdr, priceUsdt, source: "PAIR_IDR" };
+    }
+    if (hasValidUsdtPair && usdtPair) {
+      const uDec = typeof usdtPair.quoteDecimals === "number" ? usdtPair.quoteDecimals : 6;
+      const priceUsdt = Number(safeBigInt2(usdtPair.lastPrice)) / 10 ** uDec;
+      return {
+        priceIdr: priceUsdt * usdtRate,
+        priceUsdt,
+        source: "PAIR_USDT"
+      };
+    }
+    const extSnap = priceAggregatorService.getSymbolSnapshot(`${clean}USDT`);
+    if (extSnap && extSnap.price > 0) {
+      return {
+        priceIdr: extSnap.price * usdtRate,
+        priceUsdt: extSnap.price,
+        source: "EXTERNAL_WS"
+      };
+    }
+    return { priceIdr: 0, priceUsdt: 0, source: "NONE" };
+  }
+  /**
+   * Build an immutable chronological Spot execution timeline for a user by unifying:
+   * 1. Live `db.trades` + cross-check with `db.journalTransactions` (`TRADE_SETTLEMENT`)
+   * 2. Permanently persisted `db.dailyPnlSnapshots` `SPOT` trade entries (surviving db.trades pruning)
+   */
+  buildImmutableSpotExecutions(userId, usdtRate) {
+    const byTradeId = /* @__PURE__ */ new Map();
+    const settlementJournalIds = /* @__PURE__ */ new Set();
+    for (const j of db.journalTransactions.values()) {
+      if (j.txType === "TRADE_SETTLEMENT" && j.referenceId) {
+        settlementJournalIds.add(j.referenceId);
+      }
+    }
+    for (const t of db.trades) {
+      if (t.id.startsWith("hist-seed-") || t.id.startsWith("usr-seed-")) continue;
+      if (t.makerUserId !== userId && t.takerUserId !== userId) continue;
+      const isUserBuyer = t.takerUserId === userId && t.takerSide === "BUY" || t.makerUserId === userId && t.takerSide === "SELL";
+      const isTaker = t.takerUserId === userId;
+      const pair = db.tradingPairs.get(t.pairId);
+      const quoteCurr = (pair?.quoteCurrency || (t.pairId.endsWith("-USDT") ? "USDT" : "IDR")).toUpperCase();
+      const baseCurr = (pair?.baseCurrency || t.pairId.split("-")[0]).toUpperCase();
+      const baseDec = pair?.baseDecimals ?? getCurrencyDecimalsServer(baseCurr);
+      const quoteDec = pair?.quoteDecimals ?? (quoteCurr === "IDR" ? 2 : 6);
+      const priceUnits = safeBigInt2(t.price);
+      const qtyUnits = safeBigInt2(t.quantity);
+      const quoteVolUnits = safeBigInt2(t.quoteVolume);
+      const feeUnits = isTaker ? safeBigInt2(t.takerFee) : safeBigInt2(t.makerFee);
+      if (qtyUnits <= 0n || priceUnits <= 0n) continue;
+      const execPricePair = Number(priceUnits) / 10 ** quoteDec;
+      const qtyNum = Number(qtyUnits) / 10 ** baseDec;
+      const quoteVolNum = quoteVolUnits > 0n ? Number(quoteVolUnits) / 10 ** quoteDec : qtyNum * execPricePair;
+      const feeNum = Number(feeUnits) / 10 ** quoteDec;
+      const feeIdr = quoteCurr === "IDR" ? feeNum : feeNum * usdtRate;
+      const feeUsdt = quoteCurr === "USDT" ? feeNum : feeNum / (usdtRate || 16450);
+      byTradeId.set(t.id, {
+        id: t.id,
+        pairId: t.pairId,
+        baseCurr,
+        quoteCurr,
+        baseDec,
+        quoteDec,
+        side: isUserBuyer ? "BUY" : "SELL",
+        priceUnits,
+        qtyUnits,
+        quoteVolUnits,
+        execPricePair,
+        qtyNum,
+        quoteVolNum,
+        feeIdr,
+        feeUsdt,
+        createdAt: t.createdAt,
+        ledgerVerified: settlementJournalIds.has(t.id)
+      });
+    }
+    for (const snap of db.dailyPnlSnapshots.values()) {
+      if (snap.userId !== userId || !Array.isArray(snap.trades)) continue;
+      for (const tx of snap.trades) {
+        if (!tx || !tx.id) continue;
+        if (tx.id.startsWith("hist-seed-") || tx.id.startsWith("usr-seed-")) continue;
+        if (tx.source && tx.source !== "SPOT") continue;
+        if (tx.id.startsWith("fut-") || tx.id.startsWith("copy-")) continue;
+        if (byTradeId.has(tx.id)) continue;
+        const pair = db.tradingPairs.get(tx.pairId);
+        const quoteCurr = (pair?.quoteCurrency || (tx.pairId.endsWith("-USDT") ? "USDT" : "IDR")).toUpperCase();
+        const baseCurr = (pair?.baseCurrency || tx.pairId.split("-")[0]).toUpperCase();
+        const baseDec = pair?.baseDecimals ?? getCurrencyDecimalsServer(baseCurr);
+        const quoteDec = pair?.quoteDecimals ?? (quoteCurr === "IDR" ? 2 : 6);
+        const priceUnits = safeBigInt2(tx.rawPrice);
+        const qtyUnits = safeBigInt2(tx.rawQuantity);
+        const quoteVolUnits = safeBigInt2(tx.rawQuoteVolume);
+        if (priceUnits <= 0n || qtyUnits <= 0n) continue;
+        const execPricePair = Number(priceUnits) / 10 ** quoteDec;
+        const qtyNum = Number(qtyUnits) / 10 ** baseDec;
+        const quoteVolNum = quoteVolUnits > 0n ? Number(quoteVolUnits) / 10 ** quoteDec : qtyNum * execPricePair;
+        byTradeId.set(tx.id, {
+          id: tx.id,
+          pairId: tx.pairId,
+          baseCurr,
+          quoteCurr,
+          baseDec,
+          quoteDec,
+          side: tx.side === "SELL" ? "SELL" : "BUY",
+          priceUnits,
+          qtyUnits,
+          quoteVolUnits,
+          execPricePair,
+          qtyNum,
+          quoteVolNum,
+          feeIdr: Number(tx.feeIdr || 0),
+          feeUsdt: Number(tx.feeUsdt || 0),
+          createdAt: tx.timestamp || snap.timestamp,
+          ledgerVerified: true
+        });
+      }
+    }
+    return Array.from(byTradeId.values()).sort((a, b) => {
+      if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+      return a.id.localeCompare(b.id);
+    });
+  }
+  getUserPnLAnalytics(userId, requestedMonth, _requestedCurrency = "IDR") {
+    const now = Date.now();
+    const todayKey = getJakartaDateKey(now);
+    const monthKey = requestedMonth || todayKey.slice(0, 7);
+    const usdtRate = this.getLiveUsdtIdrRate();
+    const unifiedSpotExecutions = this.buildImmutableSpotExecutions(userId, usdtRate);
+    const closedFutures = Array.from(db.futuresPositions.values()).filter(
+      (p) => p.userId === userId && (p.status === "CLOSED" || p.status === "LIQUIDATED") && (p.closedAt || p.updatedAt || p.openedAt)
+    ).sort(
+      (a, b) => (a.closedAt || a.updatedAt || a.openedAt || 0) - (b.closedAt || b.updatedAt || b.openedAt || 0)
+    );
+    const userCopyTrades = db.copyMirroredOrders.filter((m) => m.followerUserId === userId && m.status === "FILLED").slice().sort((a, b) => a.createdAt - b.createdAt);
+    const inventoryMap = /* @__PURE__ */ new Map();
+    const liveDailyMap = /* @__PURE__ */ new Map();
+    const ensureLiveBucket = (dateKey, ts) => {
+      let bucket = liveDailyMap.get(dateKey);
+      if (!bucket) {
+        bucket = {
+          id: `${userId}:${dateKey}`,
+          userId,
+          date: dateKey,
+          timestamp: ts,
+          pnlIdr: 0,
+          pnlUsdt: 0,
+          unrealizedPnlIdr: 0,
+          unrealizedPnlUsdt: 0,
+          netPnlIdr: 0,
+          netPnlUsdt: 0,
+          portfolioValueIdr: 0,
+          portfolioValueUsdt: 0,
+          volumeIdr: 0,
+          volumeUsdt: 0,
+          feesIdr: 0,
+          feesUsdt: 0,
+          tradesCount: 0,
+          winCount: 0,
+          lossCount: 0,
+          returnPct: 0,
+          trades: [],
+          finalized: dateKey < todayKey,
+          updatedAt: now
+        };
+        liveDailyMap.set(dateKey, bucket);
+      }
+      return bucket;
+    };
+    for (const ex of unifiedSpotExecutions) {
+      const execPriceIdr = ex.quoteCurr === "IDR" ? ex.execPricePair : ex.execPricePair * usdtRate;
+      const execPriceUsdt = ex.quoteCurr === "USDT" ? ex.execPricePair : ex.execPricePair / (usdtRate || 16450);
+      const valIdr = ex.quoteCurr === "IDR" ? ex.quoteVolNum : ex.quoteVolNum * usdtRate;
+      const valUsdt = ex.quoteCurr === "USDT" ? ex.quoteVolNum : ex.quoteVolNum / (usdtRate || 16450);
+      let tradePnlIdr = 0;
+      let tradePnlUsdt = 0;
+      let inv = inventoryMap.get(ex.baseCurr);
+      if (!inv) {
+        inv = {
+          lots: [],
+          totalBoughtQty: 0,
+          totalSoldQty: 0,
+          lastBuyPriceIdr: 0,
+          lastBuyPriceUsdt: 0,
+          lastBuyTimestamp: null
+        };
+        inventoryMap.set(ex.baseCurr, inv);
+      }
+      if (ex.side === "BUY") {
+        inv.lots.push({
+          tradeId: ex.id,
+          pairId: ex.pairId,
+          qty: ex.qtyNum,
+          execPriceIdr,
+          execPriceUsdt,
+          feeIdr: ex.feeIdr,
+          feeUsdt: ex.feeUsdt,
+          timestamp: ex.createdAt
+        });
+        inv.totalBoughtQty += ex.qtyNum;
+        inv.lastBuyPriceIdr = execPriceIdr;
+        inv.lastBuyPriceUsdt = execPriceUsdt;
+        inv.lastBuyTimestamp = ex.createdAt;
+      } else {
+        inv.totalSoldQty += ex.qtyNum;
+        let remToSell = ex.qtyNum;
+        let matchedPrincipalIdr = 0;
+        let matchedPrincipalUsdt = 0;
+        let matchedEntryFeesIdr = 0;
+        let matchedEntryFeesUsdt = 0;
+        let matchedQty = 0;
+        while (remToSell > 1e-12 && inv.lots.length > 0) {
+          const head = inv.lots[0];
+          const takeQty = Math.min(remToSell, head.qty);
+          const ratio = head.qty > 0 ? takeQty / head.qty : 0;
+          matchedPrincipalIdr += takeQty * head.execPriceIdr;
+          matchedPrincipalUsdt += takeQty * head.execPriceUsdt;
+          matchedEntryFeesIdr += head.feeIdr * ratio;
+          matchedEntryFeesUsdt += head.feeUsdt * ratio;
+          matchedQty += takeQty;
+          head.qty -= takeQty;
+          head.feeIdr -= head.feeIdr * ratio;
+          head.feeUsdt -= head.feeUsdt * ratio;
+          remToSell -= takeQty;
+          if (head.qty <= 1e-12) {
+            inv.lots.shift();
+          }
+        }
+        if (matchedQty > 1e-12) {
+          const backedRatio = ex.qtyNum > 0 ? Math.min(1, matchedQty / ex.qtyNum) : 0;
+          tradePnlIdr = valIdr * backedRatio - ex.feeIdr - matchedPrincipalIdr - matchedEntryFeesIdr;
+          tradePnlUsdt = valUsdt * backedRatio - ex.feeUsdt - matchedPrincipalUsdt - matchedEntryFeesUsdt;
+        } else {
+          tradePnlIdr = -ex.feeIdr;
+          tradePnlUsdt = -ex.feeUsdt;
+        }
+      }
+      const dateKey = getJakartaDateKey(ex.createdAt);
+      const bucket = ensureLiveBucket(dateKey, ex.createdAt);
+      bucket.pnlIdr += tradePnlIdr;
+      bucket.pnlUsdt += tradePnlUsdt;
+      bucket.volumeIdr += valIdr;
+      bucket.volumeUsdt += valUsdt;
+      bucket.feesIdr += ex.feeIdr;
+      bucket.feesUsdt += ex.feeUsdt;
+      bucket.tradesCount += 1;
+      if (ex.side === "SELL") {
+        if (tradePnlIdr > 0) bucket.winCount += 1;
+        else if (tradePnlIdr < 0) bucket.lossCount += 1;
+      }
+      const formattedPrice = ex.quoteCurr === "IDR" ? PrecisionMath.formatIDRDisplay(ex.priceUnits) : `${PrecisionMath.formatFromUnits(ex.priceUnits, ex.quoteDec, true)} USDT`;
+      const formattedQty = `${PrecisionMath.formatFromUnits(ex.qtyUnits, ex.baseDec, true)} ${ex.baseCurr}`;
+      const formattedQuoteVol = ex.quoteCurr === "IDR" ? PrecisionMath.formatIDRDisplay(ex.quoteVolUnits) : `${PrecisionMath.formatFromUnits(ex.quoteVolUnits, ex.quoteDec, true)} USDT`;
+      const snapTrade = {
+        id: ex.id,
+        pairId: ex.pairId,
+        side: ex.side,
+        price: formattedPrice,
+        rawPrice: ex.priceUnits.toString(),
+        quantity: formattedQty,
+        rawQuantity: ex.qtyUnits.toString(),
+        quoteVolume: formattedQuoteVol,
+        rawQuoteVolume: ex.quoteVolUnits.toString(),
+        pnlIdr: Math.round(tradePnlIdr),
+        pnlUsdt: Number(tradePnlUsdt.toFixed(4)),
+        feeIdr: Math.round(ex.feeIdr),
+        feeUsdt: Number(ex.feeUsdt.toFixed(4)),
+        time: getJakartaTimeStr(ex.createdAt),
+        timestamp: ex.createdAt,
+        source: "SPOT"
+      };
+      bucket.trades.push(snapTrade);
+    }
+    for (const fp of closedFutures) {
+      const ts = fp.closedAt || fp.updatedAt || fp.openedAt || now;
+      const dateKey = getJakartaDateKey(ts);
+      const bucket = ensureLiveBucket(dateKey, ts);
+      const qCurr = (fp.quoteCurrency || "USDT").toUpperCase();
+      const qDec = typeof fp.quoteDecimals === "number" ? fp.quoteDecimals : qCurr === "IDR" ? 2 : 6;
+      const bDec = typeof fp.baseDecimals === "number" ? fp.baseDecimals : getCurrencyDecimalsServer(fp.baseCurrency || "BTC");
+      const realizedQuoteNum = Number(safeBigInt2(fp.realizedPnlUnits)) / 10 ** qDec;
+      const feeQuoteNum = Number(safeBigInt2(fp.openFeeUnits) + safeBigInt2(fp.closeFeeUnits)) / 10 ** qDec;
+      const realizedIdr = qCurr === "IDR" ? realizedQuoteNum : realizedQuoteNum * usdtRate;
+      const realizedUsdt = qCurr === "USDT" ? realizedQuoteNum : realizedQuoteNum / (usdtRate || 16450);
+      const feeIdr = qCurr === "IDR" ? feeQuoteNum : feeQuoteNum * usdtRate;
+      const feeUsdt = qCurr === "USDT" ? feeQuoteNum : feeQuoteNum / (usdtRate || 16450);
+      bucket.pnlIdr += realizedIdr;
+      bucket.pnlUsdt += realizedUsdt;
+      bucket.feesIdr += feeIdr;
+      bucket.feesUsdt += feeUsdt;
+      bucket.tradesCount += 1;
+      if (realizedIdr > 0) bucket.winCount += 1;
+      else if (realizedIdr < 0) bucket.lossCount += 1;
+      const closePriceRaw = fp.markPriceUnits || fp.entryPriceUnits || "0";
+      const sizeRaw = fp.sizeUnits || "0";
+      const formattedClosePrice = qCurr === "IDR" ? PrecisionMath.formatIDRDisplay(safeBigInt2(closePriceRaw)) : `${PrecisionMath.formatFromUnits(safeBigInt2(closePriceRaw), qDec, true)} USDT`;
+      bucket.trades.push({
+        id: `fut-${fp.id}`,
+        pairId: fp.pairId,
+        side: fp.side === "LONG" ? "BUY" : "SELL",
+        price: formattedClosePrice,
+        rawPrice: closePriceRaw,
+        quantity: `${PrecisionMath.formatFromUnits(safeBigInt2(sizeRaw), bDec, true)} ${fp.baseCurrency || ""}`,
+        rawQuantity: sizeRaw,
+        quoteVolume: qCurr === "IDR" ? PrecisionMath.formatIDRDisplay(safeBigInt2(fp.realizedPnlUnits)) : `${realizedUsdt >= 0 ? "+" : ""}${realizedUsdt.toFixed(2)} USDT`,
+        rawQuoteVolume: fp.realizedPnlUnits || "0",
+        pnlIdr: Math.round(realizedIdr),
+        pnlUsdt: Number(realizedUsdt.toFixed(4)),
+        feeIdr: Math.round(feeIdr),
+        feeUsdt: Number(feeUsdt.toFixed(4)),
+        time: getJakartaTimeStr(ts),
+        timestamp: ts,
+        source: "FUTURES"
+      });
+    }
+    for (const cm of userCopyTrades) {
+      const pair = db.tradingPairs.get(cm.pairId);
+      const quoteCurr = pair?.quoteCurrency || (cm.pairId.endsWith("-USDT") ? "USDT" : "IDR");
+      const baseCurr = pair?.baseCurrency || cm.pairId.split("-")[0];
+      const baseDec = pair?.baseDecimals ?? getCurrencyDecimalsServer(baseCurr);
+      const quoteDec = pair?.quoteDecimals ?? (quoteCurr === "IDR" ? 2 : 6);
+      const pnlUnitsNum = Number(safeBigInt2(cm.realizedPnlUnits)) / 10 ** quoteDec;
+      const quoteVolNum = Number(safeBigInt2(cm.quoteVolumeUnits)) / 10 ** quoteDec;
+      const feeNum = Number(safeBigInt2(cm.feeUnits)) / 10 ** quoteDec;
+      const pnlIdr = quoteCurr === "IDR" ? pnlUnitsNum : pnlUnitsNum * usdtRate;
+      const pnlUsdt = quoteCurr === "USDT" ? pnlUnitsNum : pnlUnitsNum / (usdtRate || 16450);
+      const valIdr = quoteCurr === "IDR" ? quoteVolNum : quoteVolNum * usdtRate;
+      const valUsdt = quoteCurr === "USDT" ? quoteVolNum : quoteVolNum / (usdtRate || 16450);
+      const feeIdr = quoteCurr === "IDR" ? feeNum : feeNum * usdtRate;
+      const feeUsdt = quoteCurr === "USDT" ? feeNum : feeNum / (usdtRate || 16450);
+      const dateKey = getJakartaDateKey(cm.createdAt);
+      const bucket = ensureLiveBucket(dateKey, cm.createdAt);
+      bucket.pnlIdr += pnlIdr;
+      bucket.pnlUsdt += pnlUsdt;
+      bucket.volumeIdr += valIdr;
+      bucket.volumeUsdt += valUsdt;
+      bucket.feesIdr += feeIdr;
+      bucket.feesUsdt += feeUsdt;
+      bucket.tradesCount += 1;
+      if (cm.side === "SELL") {
+        if (pnlIdr > 0) bucket.winCount += 1;
+        else if (pnlIdr < 0) bucket.lossCount += 1;
+      }
+      const execPriceBig = safeBigInt2(cm.executionPriceUnits);
+      const execQtyBig = safeBigInt2(cm.executedQtyUnits);
+      const quoteVolBig = safeBigInt2(cm.quoteVolumeUnits);
+      bucket.trades.push({
+        id: `copy-${cm.id}`,
+        pairId: cm.pairId,
+        side: cm.side,
+        price: quoteCurr === "IDR" ? PrecisionMath.formatIDRDisplay(execPriceBig) : `${PrecisionMath.formatFromUnits(execPriceBig, quoteDec, true)} USDT`,
+        rawPrice: cm.executionPriceUnits || "0",
+        quantity: `${PrecisionMath.formatFromUnits(execQtyBig, baseDec, true)} ${baseCurr}`,
+        rawQuantity: cm.executedQtyUnits || "0",
+        quoteVolume: quoteCurr === "IDR" ? PrecisionMath.formatIDRDisplay(quoteVolBig) : `${PrecisionMath.formatFromUnits(quoteVolBig, quoteDec, true)} USDT`,
+        rawQuoteVolume: cm.quoteVolumeUnits || "0",
+        pnlIdr: Math.round(pnlIdr),
+        pnlUsdt: Number(pnlUsdt.toFixed(4)),
+        feeIdr: Math.round(feeIdr),
+        feeUsdt: Number(feeUsdt.toFixed(4)),
+        time: getJakartaTimeStr(cm.createdAt),
+        timestamp: cm.createdAt,
+        source: "COPY"
+      });
+    }
+    const userAccounts = db.getUserAccounts(userId);
+    let totalUnrealizedPnlIdr = 0;
+    let totalUnrealizedPnlUsdt = 0;
+    let totalPortfolioEstIdr = 0;
+    const assetBreakdown = [];
+    for (const acc of userAccounts) {
+      const cleanCurr = acc.currency.toUpperCase();
+      const totalUnits = safeBigInt2(acc.balanceAvailable) + safeBigInt2(acc.balanceLocked);
+      const dec = getCurrencyDecimalsServer(cleanCurr);
+      const holding = Number(totalUnits) / 10 ** dec;
+      if (cleanCurr === "IDR") {
+        totalPortfolioEstIdr += holding;
+        continue;
+      }
+      const inv = inventoryMap.get(cleanCurr);
+      const hasActivity = holding > 0 || inv && (inv.totalBoughtQty > 0 || inv.totalSoldQty > 0);
+      if (!hasActivity) continue;
+      const resolved = this.resolveRealAssetPrice(cleanCurr, usdtRate);
+      const curPriceIdr = resolved.priceIdr;
+      const curPriceUsdt = resolved.priceUsdt;
+      const assetValIdr = holding * curPriceIdr;
+      totalPortfolioEstIdr += assetValIdr;
+      let openTrackedQty = 0;
+      let weightedExecIdr = 0;
+      let weightedExecUsdt = 0;
+      if (inv && inv.lots.length > 0) {
+        for (const lot of inv.lots) {
+          openTrackedQty += lot.qty;
+          weightedExecIdr += lot.qty * lot.execPriceIdr;
+          weightedExecUsdt += lot.qty * lot.execPriceUsdt;
+        }
+      }
+      const hasCostBasis = Boolean(openTrackedQty > 1e-12 && weightedExecIdr > 0);
+      let avgBuyIdr = 0;
+      let avgBuyUsdt = 0;
+      let unPnlIdr = 0;
+      let unPnlUsdt = 0;
+      let returnPct = 0;
+      const trackedQty = Math.min(holding, openTrackedQty);
+      if (hasCostBasis) {
+        avgBuyIdr = weightedExecIdr / openTrackedQty;
+        avgBuyUsdt = weightedExecUsdt / openTrackedQty;
+        if (trackedQty > 0 && curPriceIdr > 0) {
+          unPnlIdr = (curPriceIdr - avgBuyIdr) * trackedQty;
+          unPnlUsdt = (curPriceUsdt - avgBuyUsdt) * trackedQty;
+          returnPct = avgBuyIdr > 0 ? (curPriceIdr - avgBuyIdr) / avgBuyIdr * 100 : 0;
+        }
+      }
+      totalUnrealizedPnlIdr += unPnlIdr;
+      totalUnrealizedPnlUsdt += unPnlUsdt;
+      const recentFills = inv ? inv.lots.slice(-5).reverse().map((l) => ({
+        tradeId: l.tradeId,
+        pairId: l.pairId,
+        qty: Number(l.qty.toFixed(dec > 6 ? 6 : dec)),
+        priceIdr: roundPricePrecision(l.execPriceIdr),
+        priceUsdt: roundUsdtPrecision(l.execPriceUsdt),
+        timestamp: l.timestamp
+      })) : [];
+      assetBreakdown.push({
+        symbol: cleanCurr,
+        holding: Number(holding.toFixed(dec > 6 ? 6 : dec)),
+        trackedQty: Number(trackedQty.toFixed(dec > 6 ? 6 : dec)),
+        openLotsCount: inv ? inv.lots.length : 0,
+        avgBuyPriceIdr: roundPricePrecision(avgBuyIdr),
+        currentPriceIdr: roundPricePrecision(curPriceIdr),
+        avgBuyPriceUsdt: roundUsdtPrecision(avgBuyUsdt),
+        currentPriceUsdt: roundUsdtPrecision(curPriceUsdt),
+        lastBuyPriceIdr: roundPricePrecision(inv?.lastBuyPriceIdr || 0),
+        lastBuyPriceUsdt: roundUsdtPrecision(inv?.lastBuyPriceUsdt || 0),
+        lastBuyTimestamp: inv?.lastBuyTimestamp ?? null,
+        unrealizedPnlIdr: Math.round(unPnlIdr),
+        unrealizedPnlUsdt: Number(unPnlUsdt.toFixed(4)),
+        returnPct: Number(returnPct.toFixed(2)),
+        totalBought: Number((inv?.totalBoughtQty || 0).toFixed(dec > 6 ? 6 : dec)),
+        totalSold: Number((inv?.totalSoldQty || 0).toFixed(dec > 6 ? 6 : dec)),
+        hasCostBasis,
+        priceSource: resolved.source,
+        recentFills
+      });
+    }
+    let copyAllocatedValIdr = 0;
+    for (const rel of db.copyRelationships.values()) {
+      if (rel.followerUserId === userId && rel.status !== "STOPPED") {
+        if (rel.allocationCurrency === "IDR") {
+          copyAllocatedValIdr += Number(safeBigInt2(rel.availableSleeveUnits)) / 100;
+        } else {
+          copyAllocatedValIdr += Number(safeBigInt2(rel.availableSleeveUnits)) / 1e6 * usdtRate;
+        }
+        for (const [sym, unitsStr] of Object.entries(rel.heldBaseBySymbol || {})) {
+          const dec = getCurrencyDecimalsServer(sym);
+          const qty = Number(safeBigInt2(unitsStr)) / 10 ** dec;
+          const p = this.resolveRealAssetPrice(sym, usdtRate);
+          copyAllocatedValIdr += qty * p.priceIdr;
+        }
+      }
+    }
+    totalPortfolioEstIdr += copyAllocatedValIdr;
+    const baseVal = totalPortfolioEstIdr > 0 ? totalPortfolioEstIdr : 0;
+    const mergedDailyMap = /* @__PURE__ */ new Map();
+    for (const snap of db.dailyPnlSnapshots.values()) {
+      if (snap.userId === userId) {
+        mergedDailyMap.set(snap.date, {
+          ...snap,
+          trades: Array.isArray(snap.trades) ? [...snap.trades] : []
+        });
+      }
+    }
+    let snapshotDirty = false;
+    for (const [dateKey, liveBucket] of liveDailyMap.entries()) {
+      const existingSnap = mergedDailyMap.get(dateKey);
+      const computedReturnPct = baseVal > 0 ? Number((liveBucket.pnlIdr / baseVal * 100).toFixed(2)) : 0;
+      const normalizedLive = {
+        ...liveBucket,
+        pnlIdr: Math.round(liveBucket.pnlIdr),
+        pnlUsdt: Number(liveBucket.pnlUsdt.toFixed(4)),
+        unrealizedPnlIdr: dateKey === todayKey ? Math.round(totalUnrealizedPnlIdr) : 0,
+        unrealizedPnlUsdt: dateKey === todayKey ? Number(totalUnrealizedPnlUsdt.toFixed(4)) : 0,
+        netPnlIdr: Math.round(
+          liveBucket.pnlIdr + (dateKey === todayKey ? totalUnrealizedPnlIdr : 0)
+        ),
+        netPnlUsdt: Number(
+          (liveBucket.pnlUsdt + (dateKey === todayKey ? totalUnrealizedPnlUsdt : 0)).toFixed(4)
+        ),
+        portfolioValueIdr: Math.round(totalPortfolioEstIdr),
+        portfolioValueUsdt: Number((totalPortfolioEstIdr / (usdtRate || 16450)).toFixed(2)),
+        volumeIdr: Math.round(liveBucket.volumeIdr),
+        volumeUsdt: Number(liveBucket.volumeUsdt.toFixed(4)),
+        feesIdr: Math.round(liveBucket.feesIdr),
+        feesUsdt: Number(liveBucket.feesUsdt.toFixed(4)),
+        returnPct: computedReturnPct,
+        finalized: dateKey < todayKey,
+        updatedAt: now
+      };
+      const shouldPreserveSavedHistory = Boolean(existingSnap) && dateKey < todayKey && existingSnap.finalized && existingSnap.tradesCount > normalizedLive.tradesCount;
+      if (!shouldPreserveSavedHistory) {
+        mergedDailyMap.set(dateKey, normalizedLive);
+        const snapKey = `${userId}:${dateKey}`;
+        const prev = db.dailyPnlSnapshots.get(snapKey);
+        if (!prev || prev.tradesCount !== normalizedLive.tradesCount || prev.pnlIdr !== normalizedLive.pnlIdr || prev.finalized !== normalizedLive.finalized || dateKey === todayKey) {
+          db.dailyPnlSnapshots.set(snapKey, normalizedLive);
+          snapshotDirty = true;
+        }
+      }
+    }
+    for (const [dateKey, snap] of mergedDailyMap.entries()) {
+      if (dateKey < todayKey && !snap.finalized) {
+        snap.finalized = true;
+        snap.updatedAt = now;
+        db.dailyPnlSnapshots.set(`${userId}:${dateKey}`, snap);
+        snapshotDirty = true;
+      }
+    }
+    if (!mergedDailyMap.has(todayKey) && (mergedDailyMap.size > 0 || totalPortfolioEstIdr > 0)) {
+      const todaySnap = {
+        id: `${userId}:${todayKey}`,
+        userId,
+        date: todayKey,
+        timestamp: now,
+        pnlIdr: 0,
+        pnlUsdt: 0,
+        unrealizedPnlIdr: Math.round(totalUnrealizedPnlIdr),
+        unrealizedPnlUsdt: Number(totalUnrealizedPnlUsdt.toFixed(4)),
+        netPnlIdr: Math.round(totalUnrealizedPnlIdr),
+        netPnlUsdt: Number(totalUnrealizedPnlUsdt.toFixed(4)),
+        portfolioValueIdr: Math.round(totalPortfolioEstIdr),
+        portfolioValueUsdt: Number((totalPortfolioEstIdr / (usdtRate || 16450)).toFixed(2)),
+        volumeIdr: 0,
+        volumeUsdt: 0,
+        feesIdr: 0,
+        feesUsdt: 0,
+        tradesCount: 0,
+        winCount: 0,
+        lossCount: 0,
+        returnPct: 0,
+        trades: [],
+        finalized: false,
+        updatedAt: now
+      };
+      mergedDailyMap.set(todayKey, todaySnap);
+      db.dailyPnlSnapshots.set(`${userId}:${todayKey}`, todaySnap);
+      snapshotDirty = true;
+    }
+    if (snapshotDirty) {
+      db.scheduleSave();
+    }
+    const sortedDays = Array.from(mergedDailyMap.values()).sort(
+      (a, b) => a.date.localeCompare(b.date)
+    );
+    let totalRealizedPnlIdr = 0;
+    let totalRealizedPnlUsdt = 0;
+    let grossProfitIdr = 0;
+    let grossLossIdr = 0;
+    let totalTradesCount = 0;
+    let totalWinsCount = 0;
+    let totalLossCount = 0;
+    let totalVolumeIdr = 0;
+    let totalVolumeUsdt = 0;
+    let totalFeesIdr = 0;
+    let totalFeesUsdt = 0;
+    let winningDaysCount = 0;
+    let losingDaysCount = 0;
+    let breakevenDaysCount = 0;
+    let bestDay = null;
+    let worstDay = null;
+    let cumIdr = 0;
+    let cumUsdt = 0;
+    const cumulativeSeries = sortedDays.map((d) => {
+      totalRealizedPnlIdr += d.pnlIdr;
+      totalRealizedPnlUsdt += d.pnlUsdt;
+      totalTradesCount += d.tradesCount;
+      totalWinsCount += d.winCount;
+      totalLossCount += d.lossCount;
+      totalVolumeIdr += d.volumeIdr;
+      totalVolumeUsdt += d.volumeUsdt;
+      totalFeesIdr += d.feesIdr;
+      totalFeesUsdt += d.feesUsdt;
+      for (const tx of d.trades) {
+        if (tx.pnlIdr > 0) grossProfitIdr += tx.pnlIdr;
+        else if (tx.pnlIdr < 0) grossLossIdr += Math.abs(tx.pnlIdr);
+      }
+      if (d.tradesCount > 0) {
+        if (d.pnlIdr > 0) winningDaysCount++;
+        else if (d.pnlIdr < 0) losingDaysCount++;
+        else breakevenDaysCount++;
+        if (!bestDay || d.pnlIdr > bestDay.pnlIdr) bestDay = d;
+        if (!worstDay || d.pnlIdr < worstDay.pnlIdr) worstDay = d;
+      }
+      cumIdr += d.pnlIdr;
+      cumUsdt += d.pnlUsdt;
+      return {
+        date: d.date,
+        timestamp: d.timestamp,
+        dailyPnlIdr: d.pnlIdr,
+        dailyPnlUsdt: Number(d.pnlUsdt.toFixed(2)),
+        cumulativePnlIdr: Math.round(cumIdr),
+        cumulativePnlUsdt: Number(cumUsdt.toFixed(2)),
+        returnPct: d.returnPct
+      };
+    });
+    const activeDaysCount = sortedDays.filter((d) => d.tradesCount > 0).length;
+    const todayBucket = mergedDailyMap.get(todayKey);
+    const todayPnlIdr = todayBucket ? todayBucket.pnlIdr : 0;
+    const todayPnlUsdt = todayBucket ? todayBucket.pnlUsdt : 0;
+    const todayPnlPercent = todayBucket ? todayBucket.returnPct : 0;
+    const winRateDaysPct = activeDaysCount > 0 ? Number((winningDaysCount / activeDaysCount * 100).toFixed(1)) : 0;
+    const sellOutcomes = totalWinsCount + totalLossCount;
+    const winRateTradesPct = sellOutcomes > 0 ? Number((totalWinsCount / sellOutcomes * 100).toFixed(1)) : 0;
+    const profitFactor = grossLossIdr > 0 ? Number((grossProfitIdr / grossLossIdr).toFixed(2)) : grossProfitIdr > 0 ? 9.99 : 0;
+    const netPnlIdr = Math.round(totalRealizedPnlIdr + totalUnrealizedPnlIdr);
+    const netPnlUsdt = Number((totalRealizedPnlUsdt + totalUnrealizedPnlUsdt).toFixed(2));
+    const calendarData = {};
+    for (const [k, v] of mergedDailyMap.entries()) {
+      calendarData[k] = v;
+    }
+    return {
+      summary: {
+        totalRealizedPnlIdr: Math.round(totalRealizedPnlIdr),
+        totalRealizedPnlUsdt: Number(totalRealizedPnlUsdt.toFixed(2)),
+        totalUnrealizedPnlIdr: Math.round(totalUnrealizedPnlIdr),
+        totalUnrealizedPnlUsdt: Number(totalUnrealizedPnlUsdt.toFixed(2)),
+        netPnlIdr,
+        netPnlUsdt,
+        todayPnlIdr,
+        todayPnlUsdt,
+        todayPnlPercent,
+        winRateDaysPct,
+        winRateTradesPct,
+        profitFactor,
+        totalTradingDays: activeDaysCount,
+        winningDaysCount,
+        losingDaysCount,
+        breakevenDaysCount,
+        totalTrades: totalTradesCount,
+        totalVolumeIdr: Math.round(totalVolumeIdr),
+        totalVolumeUsdt: Number(totalVolumeUsdt.toFixed(2)),
+        totalFeesIdr: Math.round(totalFeesIdr),
+        totalFeesUsdt: Number(totalFeesUsdt.toFixed(2)),
+        bestDay: bestDay ? {
+          date: bestDay.date,
+          pnlIdr: bestDay.pnlIdr,
+          pnlUsdt: Number(bestDay.pnlUsdt.toFixed(2)),
+          returnPct: bestDay.returnPct
+        } : null,
+        worstDay: worstDay ? {
+          date: worstDay.date,
+          pnlIdr: worstDay.pnlIdr,
+          pnlUsdt: Number(worstDay.pnlUsdt.toFixed(2)),
+          returnPct: worstDay.returnPct
+        } : null,
+        totalPortfolioEstIdr: Math.round(totalPortfolioEstIdr),
+        usdtRate: Math.round(usdtRate),
+        persistedDaysCount: sortedDays.length
+      },
+      cumulativeSeries,
+      calendarData,
+      assetBreakdown,
+      requestedMonth: monthKey,
+      timezone: "Asia/Jakarta (WIB)"
+    };
+  }
+};
+var pnlService = new PnLService();
+
+// server/routes/wallet.ts
 var walletRouter = Router4();
+var withdrawRateLimiter = createRateLimiter({
+  prefix: "wallet-withdraw",
+  limit: 10,
+  windowMs: 6e4,
+  keyByUser: true
+});
+function isSimulatedDepositAllowed() {
+  if (process.env.ALLOW_SIMULATED_DEPOSITS === "true") return true;
+  if (process.env.ALLOW_SIMULATED_DEPOSITS === "false") return false;
+  return process.env.NODE_ENV !== "production";
+}
+function computeAuthoritativeLockedByCurrency(userId) {
+  const locked = {};
+  const add = (curr, amtStr) => {
+    if (!curr || !amtStr) return;
+    const val = BigInt(amtStr || "0");
+    if (val > 0n) {
+      locked[curr] = (locked[curr] || 0n) + val;
+    }
+  };
+  for (const o of db.orders.values()) {
+    if (o.userId === userId && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")) {
+      add(o.lockedCurrency, o.lockedAmount);
+    }
+  }
+  for (const pos of db.futuresPositions.values()) {
+    if (pos.userId === userId && pos.status === "OPEN") {
+      add(pos.quoteCurrency || "USDT", pos.marginLockedUnits);
+    }
+  }
+  for (const fo of db.futuresOrders.values()) {
+    if (fo.userId === userId && fo.status === "OPEN") {
+      add(fo.quoteCurrency || "USDT", fo.marginRequiredUnits);
+      add(fo.quoteCurrency || "USDT", fo.feeReservedUnits);
+    }
+  }
+  for (const ftx of db.fiatTransactions.values()) {
+    if (ftx.userId === userId && ftx.type === "WITHDRAW" && ftx.status === "PENDING") {
+      add("IDR", ftx.amount);
+    }
+  }
+  for (const ctx of db.cryptoTransactions.values()) {
+    if (ctx.userId === userId && ctx.type === "WITHDRAW" && ctx.status === "PENDING") {
+      add(ctx.currency, ctx.amount);
+    }
+  }
+  return locked;
+}
 walletRouter.get("/balances", requireAuth, (req, res) => {
   const user = req.user;
   const accounts = db.getUserAccounts(user.id);
@@ -13848,7 +20091,7 @@ walletRouter.get("/balances", requireAuth, (req, res) => {
     const availBig = BigInt(acc.balanceAvailable);
     const lockedBig = BigInt(acc.balanceLocked);
     const totalBig = availBig + lockedBig;
-    const decimals = acc.currency === "IDR" ? 2 : acc.currency === "USDT" ? 6 : 8;
+    const decimals = getCurrencyDecimals2(acc.currency);
     const humanAvail = PrecisionMath.formatFromUnits(availBig, decimals);
     const humanLocked = PrecisionMath.formatFromUnits(lockedBig, decimals);
     const humanTotal = PrecisionMath.formatFromUnits(totalBig, decimals);
@@ -13903,20 +20146,25 @@ walletRouter.post("/idr/deposit-va", requireAuth, (req, res) => {
 });
 walletRouter.post("/idr/simulate-deposit-payment", requireAuth, (req, res) => {
   try {
+    if (!isSimulatedDepositAllowed()) {
+      return res.status(403).json({
+        error: "Simulasi deposit dinonaktifkan pada mode produksi. Gunakan transfer Virtual Account resmi."
+      });
+    }
     const user = req.user;
     const { bankCode, amount } = req.body;
     const amountUnits = PrecisionMath.parseToUnits(amount, 2);
     if (amountUnits <= 0n) {
       return res.status(400).json({ error: "Nominal deposit harus lebih dari 0" });
     }
-    const txId = crypto15.randomUUID();
+    const txId = crypto16.randomUUID();
     const idempotencyKey = `dep-idr-${txId}`;
     LedgerService.deposit(user.id, "IDR", amountUnits, txId, idempotencyKey);
     const fiatTx = {
       id: txId,
       userId: user.id,
       type: "DEPOSIT",
-      method: `${bankCode.toUpperCase()}_VA`,
+      method: `${String(bankCode || "VA").toUpperCase()}_VA`,
       amount: amountUnits.toString(),
       status: "COMPLETED",
       accountNumber: `VA-${bankCode}-${user.id.slice(0, 6)}`,
@@ -13925,6 +20173,7 @@ walletRouter.post("/idr/simulate-deposit-payment", requireAuth, (req, res) => {
       createdAt: Date.now()
     };
     db.fiatTransactions.set(fiatTx.id, fiatTx);
+    db.scheduleSave();
     res.json({
       success: true,
       message: `Deposit ${PrecisionMath.formatIDRDisplay(amountUnits)} via ${bankCode} berhasil masuk ke saldo IDR Anda!`,
@@ -13934,12 +20183,24 @@ walletRouter.post("/idr/simulate-deposit-payment", requireAuth, (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
-walletRouter.post("/idr/withdraw", requireAuth, (req, res) => {
+walletRouter.post("/idr/withdraw", requireAuth, withdrawRateLimiter, async (req, res) => {
   try {
     const user = req.user;
     const { bankName, accountNumber, accountHolderName, amount } = req.body;
     if (!bankName || !accountNumber || !accountHolderName || !amount) {
       return res.status(400).json({ error: "Seluruh data penarikan wajib diisi lengkap" });
+    }
+    const idempHeader = String(req.headers["x-idempotency-key"] || "").trim();
+    if (idempHeader) {
+      for (const existing of db.fiatTransactions.values()) {
+        if (existing.userId === user.id && existing.type === "WITHDRAW" && existing.idempotencyKey === idempHeader) {
+          return res.status(409).json({ error: "Permintaan penarikan duplikat terdeteksi.", transaction: existing });
+        }
+      }
+      const ok = await redisClient.acquireIdempotencyLock(`wd-idr:${user.id}:${idempHeader}`, 3e4);
+      if (!ok) {
+        return res.status(409).json({ error: "Permintaan penarikan duplikat terdeteksi." });
+      }
     }
     const kyc = db.kyc.get(user.id);
     if (!kyc || kyc.status !== "approved") {
@@ -13953,35 +20214,50 @@ walletRouter.post("/idr/withdraw", requireAuth, (req, res) => {
       });
     }
     const amountUnits = PrecisionMath.parseToUnits(amount, 2);
+    if (amountUnits <= 0n) {
+      return res.status(400).json({ error: "Nominal penarikan harus lebih dari 0" });
+    }
     const userAcc = db.createOrGetAccount(user.id, "IDR");
     const avail = BigInt(userAcc.balanceAvailable);
     if (avail < amountUnits) {
       return res.status(400).json({ error: "Saldo IDR yang tersedia tidak mencukupi" });
     }
     LedgerService.lockBalance(user.id, "IDR", amountUnits);
-    const txId = crypto15.randomUUID();
-    const idempotencyKey = `wd-idr-${txId}`;
+    const txId = crypto16.randomUUID();
+    const idempotencyKey = idempHeader || `wd-idr-${txId}`;
     const isLarge = amountUnits > 1000000000n;
-    const status = isLarge ? "PENDING" : "COMPLETED";
-    if (!isLarge) {
-      const locked = BigInt(userAcc.balanceLocked);
-      userAcc.balanceLocked = (locked - amountUnits).toString();
-      userAcc.version += 1;
-      userAcc.updatedAt = Date.now();
-    }
-    const fiatTx = {
+    let fiatTx = {
       id: txId,
       userId: user.id,
       type: "WITHDRAW",
       method: "BANK_TRANSFER",
       amount: amountUnits.toString(),
-      status,
+      status: isLarge ? "PENDING" : "PROCESSING",
       accountNumber,
       accountHolderName: kyc.fullName,
       idempotencyKey,
       createdAt: Date.now()
     };
-    db.fiatTransactions.set(fiatTx.id, fiatTx);
+    try {
+      db.fiatTransactions.set(fiatTx.id, fiatTx);
+      if (!isLarge) {
+        LedgerService.settleLockedWithdrawal({
+          userId: user.id,
+          currency: "IDR",
+          amountUnits,
+          referenceId: txId,
+          idempotencyKey: `wd-settle-${txId}`,
+          description: `Instant IDR withdrawal to ${bankName} (${accountNumber})`
+        });
+        fiatTx.status = "COMPLETED";
+        db.fiatTransactions.set(fiatTx.id, fiatTx);
+      }
+      db.scheduleSave();
+    } catch (innerErr) {
+      db.fiatTransactions.delete(fiatTx.id);
+      LedgerService.unlockBalanceUpToLocked(user.id, "IDR", amountUnits);
+      throw innerErr;
+    }
     res.json({
       success: true,
       message: isLarge ? "Permintaan penarikan nominal besar telah masuk antrean persetujuan tim kepatuhan DIMONEX" : "Penarikan IDR berhasil diproses ke rekening bank Anda",
@@ -14150,7 +20426,7 @@ function getCurrencyNetworks(currency) {
 }
 function generateDeterministicCryptoAddress(userId, currency, network) {
   const clean = currency.toUpperCase();
-  const userHash = crypto15.createHash("sha256").update(userId + clean + (network || "")).digest("hex");
+  const userHash = crypto16.createHash("sha256").update(userId + clean + (network || "")).digest("hex");
   if (clean === "BTC") {
     return { address: `bc1q${userHash.slice(0, 38)}`, chain: "Bitcoin Native SegWit" };
   }
@@ -14202,6 +20478,11 @@ walletRouter.get("/crypto/deposit-address/:currency", requireAuth, (req, res) =>
 });
 walletRouter.post("/crypto/simulate-deposit-block", requireAuth, (req, res) => {
   try {
+    if (!isSimulatedDepositAllowed()) {
+      return res.status(403).json({
+        error: "Simulasi deposit blockchain dinonaktifkan pada mode produksi."
+      });
+    }
     const user = req.user;
     const { currency, amount, network } = req.body;
     if (!currency || !amount) {
@@ -14213,8 +20494,8 @@ walletRouter.post("/crypto/simulate-deposit-block", requireAuth, (req, res) => {
     if (amountUnits <= 0n) {
       return res.status(400).json({ error: "Nominal deposit harus lebih dari 0" });
     }
-    const txHash = "0x" + crypto15.randomBytes(32).toString("hex");
-    const txId = crypto15.randomUUID();
+    const txHash = "0x" + crypto16.randomBytes(32).toString("hex");
+    const txId = crypto16.randomUUID();
     LedgerService.deposit(user.id, cleanCurr, amountUnits, txId, `dep-crypto-${txId}`);
     const { address, chain } = generateDeterministicCryptoAddress(user.id, cleanCurr, network);
     const cryptoTx = {
@@ -14232,6 +20513,7 @@ walletRouter.post("/crypto/simulate-deposit-block", requireAuth, (req, res) => {
       createdAt: Date.now()
     };
     db.cryptoTransactions.set(cryptoTx.id, cryptoTx);
+    db.scheduleSave();
     res.json({
       success: true,
       message: `Deposit ${amount} ${cleanCurr} berhasil dikonfirmasi di blockchain (12/12 blok)!`,
@@ -14241,12 +20523,24 @@ walletRouter.post("/crypto/simulate-deposit-block", requireAuth, (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
-walletRouter.post("/crypto/withdraw", requireAuth, (req, res) => {
+walletRouter.post("/crypto/withdraw", requireAuth, withdrawRateLimiter, async (req, res) => {
   try {
     const user = req.user;
     const { currency, address, amount, network } = req.body;
     if (!currency || !address || !amount) {
       return res.status(400).json({ error: "Mata uang, alamat penarikan, dan nominal wajib diisi" });
+    }
+    const idempHeader = String(req.headers["x-idempotency-key"] || "").trim();
+    if (idempHeader) {
+      for (const existing of db.cryptoTransactions.values()) {
+        if (existing.userId === user.id && existing.type === "WITHDRAW" && existing.idempotencyKey === idempHeader) {
+          return res.status(409).json({ error: "Permintaan penarikan duplikat terdeteksi.", transaction: existing });
+        }
+      }
+      const ok = await redisClient.acquireIdempotencyLock(`wd-crypto:${user.id}:${idempHeader}`, 3e4);
+      if (!ok) {
+        return res.status(409).json({ error: "Permintaan penarikan duplikat terdeteksi." });
+      }
     }
     const cleanCurr = currency.toUpperCase();
     const decimals = getCurrencyDecimals2(cleanCurr);
@@ -14260,24 +20554,32 @@ walletRouter.post("/crypto/withdraw", requireAuth, (req, res) => {
       return res.status(400).json({ error: `Saldo ${cleanCurr} tidak mencukupi untuk penarikan ini` });
     }
     LedgerService.lockBalance(user.id, cleanCurr, amountUnits);
-    const txId = crypto15.randomUUID();
-    const { chain } = generateDeterministicCryptoAddress(user.id, cleanCurr, network);
-    const cryptoTx = {
-      id: txId,
-      userId: user.id,
-      type: "WITHDRAW",
-      currency: cleanCurr,
-      chain,
-      address,
-      amount: amountUnits.toString(),
-      txHash: "0x" + crypto15.randomBytes(32).toString("hex"),
-      status: "PENDING",
-      // Cold wallet approval queue
-      confirmations: 0,
-      requiredConfirmations: 12,
-      createdAt: Date.now()
-    };
-    db.cryptoTransactions.set(cryptoTx.id, cryptoTx);
+    let cryptoTx;
+    try {
+      const txId = crypto16.randomUUID();
+      const { chain } = generateDeterministicCryptoAddress(user.id, cleanCurr, network);
+      cryptoTx = {
+        id: txId,
+        userId: user.id,
+        type: "WITHDRAW",
+        currency: cleanCurr,
+        chain,
+        address,
+        amount: amountUnits.toString(),
+        txHash: "0x" + crypto16.randomBytes(32).toString("hex"),
+        status: "PENDING",
+        // Cold wallet approval queue
+        confirmations: 0,
+        requiredConfirmations: 12,
+        idempotencyKey: idempHeader || `wd-crypto-${txId}`,
+        createdAt: Date.now()
+      };
+      db.cryptoTransactions.set(cryptoTx.id, cryptoTx);
+      db.scheduleSave();
+    } catch (innerErr) {
+      LedgerService.unlockBalanceUpToLocked(user.id, cleanCurr, amountUnits);
+      throw innerErr;
+    }
     res.json({
       success: true,
       message: `Permintaan penarikan ${amount} ${cleanCurr} telah masuk antrean persetujuan penarikan cold wallet`,
@@ -14330,19 +20632,7 @@ walletRouter.get("/diagnostics", requireAuth, (req, res) => {
     const userBots = Array.from(db.botInstances.values()).filter(
       (b) => b.ownerUserId === user.id || b.accountId === user.id
     );
-    const engineLockedPerCurrency = {
-      IDR: 0n,
-      BTC: 0n,
-      ETH: 0n,
-      USDT: 0n,
-      SOL: 0n
-    };
-    userOpenOrders.forEach((o) => {
-      const curr = o.lockedCurrency;
-      if (curr && engineLockedPerCurrency[curr] !== void 0) {
-        engineLockedPerCurrency[curr] += BigInt(o.lockedAmount || "0");
-      }
-    });
+    const engineLockedPerCurrency = computeAuthoritativeLockedByCurrency(user.id);
     let totalDriftCount = 0;
     const currencyDiagnostics = currencies.map((curr) => {
       const acc = accounts.find((a) => a.currency === curr) || db.createOrGetAccount(user.id, curr);
@@ -14414,44 +20704,38 @@ walletRouter.get("/diagnostics", requireAuth, (req, res) => {
 walletRouter.post("/diagnostics/reconcile", requireAuth, (req, res) => {
   try {
     const user = req.user;
-    const currencies = ["IDR", "BTC", "ETH", "USDT", "SOL"];
     const accounts = db.getUserAccounts(user.id);
-    const userOpenOrders = Array.from(db.orders.values()).filter(
-      (o) => o.userId === user.id && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")
-    );
-    const engineLockedPerCurrency = {
-      IDR: 0n,
-      BTC: 0n,
-      ETH: 0n,
-      USDT: 0n,
-      SOL: 0n
-    };
-    userOpenOrders.forEach((o) => {
-      const curr = o.lockedCurrency;
-      if (curr && engineLockedPerCurrency[curr] !== void 0) {
-        engineLockedPerCurrency[curr] += BigInt(o.lockedAmount || "0");
-      }
-    });
+    const trueLockedByCurrency = computeAuthoritativeLockedByCurrency(user.id);
     let reconciledCount = 0;
-    currencies.forEach((curr) => {
-      const acc = accounts.find((a) => a.currency === curr);
-      if (!acc) return;
+    for (const acc of accounts) {
       const currentLocked = BigInt(acc.balanceLocked);
-      const trueEngineLocked = engineLockedPerCurrency[curr] || 0n;
-      if (currentLocked !== trueEngineLocked) {
-        const drift = currentLocked - trueEngineLocked;
-        const currentAvail = BigInt(acc.balanceAvailable);
+      const currentAvail = BigInt(acc.balanceAvailable);
+      const trueLocked = trueLockedByCurrency[acc.currency] || 0n;
+      if (currentLocked !== trueLocked) {
+        const drift = currentLocked - trueLocked;
+        if (currentAvail + drift < 0n) {
+          continue;
+        }
         acc.balanceAvailable = (currentAvail + drift).toString();
-        acc.balanceLocked = trueEngineLocked.toString();
+        acc.balanceLocked = trueLocked.toString();
         acc.version += 1;
         acc.updatedAt = Date.now();
+        db.ledgerAccounts.set(acc.id, acc);
+        db.auditLogs.push({
+          id: crypto16.randomUUID(),
+          actorId: user.id,
+          action: "LEDGER_RECONCILED",
+          resource: `account:${acc.id}`,
+          details: `Reconciled ${acc.currency} locked balance from ${currentLocked} to ${trueLocked} (drift=${drift}).`,
+          createdAt: Date.now()
+        });
         reconciledCount++;
       }
-    });
+    }
     db.scheduleSave();
     res.json({
       success: true,
-      message: reconciledCount > 0 ? `Berhasil merekonsiliasi ${reconciledCount} akun mata uang dengan buku order engine.` : "Seluruh saldo ledger sudah 100% sinkron dengan buku order engine.",
+      message: reconciledCount > 0 ? `Berhasil merekonsiliasi ${reconciledCount} akun mata uang (Spot + Futures + Pending Withdrawals).` : "Seluruh saldo ledger sudah 100% sinkron dengan posisi aktif bursa.",
       reconciledCount
     });
   } catch (err) {
@@ -14461,350 +20745,51 @@ walletRouter.post("/diagnostics/reconcile", requireAuth, (req, res) => {
 walletRouter.get("/pnl-analytics", requireAuth, (req, res) => {
   try {
     const user = req.user;
-    const requestedMonth = req.query.month || (/* @__PURE__ */ new Date()).toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" }).slice(0, 7);
-    const requestedCurrency = (req.query.currency || "IDR").toUpperCase();
-    let userTrades = db.trades.filter((t) => t.makerUserId === user.id || t.takerUserId === user.id);
-    if (userTrades.length === 0) {
-      const now = Date.now();
-      const testCounterparty = "usr-admin-0000-0000-000000000001";
-      const samplePairs = [
-        { id: "BTC-IDR", baseDec: 8, basePrice: 145000000000n, qtyBase: 12000000n },
-        // 0.12 BTC
-        { id: "ETH-IDR", baseDec: 8, basePrice: 4850000000n, qtyBase: 100000000n },
-        // 1.00 ETH
-        { id: "USDT-IDR", baseDec: 6, basePrice: 1645000n, qtyBase: 250000000n },
-        // 250 USDT
-        { id: "SOL-IDR", baseDec: 8, basePrice: 285000000n, qtyBase: 400000000n }
-        // 4.0 SOL
-      ];
-      for (let dayOffset = 25; dayOffset >= 0; dayOffset--) {
-        const dayBase = now - dayOffset * 864e5;
-        if (dayOffset === 18 || dayOffset === 11 || dayOffset === 4) continue;
-        const numTrades = 2 + dayOffset % 2;
-        const isProfitDay = dayOffset % 4 !== 3;
-        for (let tIdx = 0; tIdx < numTrades; tIdx++) {
-          const p = samplePairs[(dayOffset + tIdx) % samplePairs.length];
-          const tradeTime = dayBase + tIdx * 9e6 + 18e6;
-          const varBps = isProfitDay ? BigInt(18 + (dayOffset * 7 + tIdx * 11) % 40) : -BigInt(14 + (dayOffset * 5 + tIdx * 9) % 30);
-          const execPrice = p.basePrice + p.basePrice * varBps / 10000n;
-          const qty = p.qtyBase + BigInt((dayOffset * 4 + tIdx * 5) % 35) * p.qtyBase / 100n;
-          const quoteVol = PrecisionMath.calculateQuoteAmount(qty, p.baseDec, execPrice);
-          const makerFee = PrecisionMath.calculateFee(quoteVol, 10);
-          const takerFee = PrecisionMath.calculateFee(quoteVol, 20);
-          const isBuy = tIdx % 2 === 0;
-          const seededTrade = {
-            id: `usr-seed-${user.id.slice(0, 8)}-${dayOffset}-${tIdx}-${crypto15.randomUUID().slice(0, 6)}`,
-            pairId: p.id,
-            makerOrderId: `usr-ord-m-${dayOffset}-${tIdx}`,
-            takerOrderId: `usr-ord-t-${dayOffset}-${tIdx}`,
-            makerUserId: isBuy ? testCounterparty : user.id,
-            takerUserId: isBuy ? user.id : testCounterparty,
-            price: execPrice.toString(),
-            quantity: qty.toString(),
-            quoteVolume: quoteVol.toString(),
-            makerFee: makerFee.toString(),
-            takerFee: takerFee.toString(),
-            takerSide: isBuy ? "BUY" : "SELL",
-            createdAt: tradeTime
-          };
-          db.trades.push(seededTrade);
-        }
-      }
-      db.scheduleSave();
-      userTrades = db.trades.filter((t) => t.makerUserId === user.id || t.takerUserId === user.id);
-    }
-    userTrades.sort((a, b) => a.createdAt - b.createdAt);
-    const usdtPair = db.tradingPairs.get("USDT-IDR");
-    const usdtRate = usdtPair && BigInt(usdtPair.lastPrice) > 0n ? Number(BigInt(usdtPair.lastPrice)) / 100 : 16450;
-    const positions = /* @__PURE__ */ new Map();
-    const dailyMap = /* @__PURE__ */ new Map();
-    let totalRealizedPnlIdr = 0;
-    let totalRealizedPnlUsdt = 0;
-    let grossProfitIdr = 0;
-    let grossLossIdr = 0;
-    let totalTradesCount = 0;
-    let totalWinsCount = 0;
-    let totalLossCount = 0;
-    let totalVolumeIdr = 0;
-    let totalVolumeUsdt = 0;
-    let totalFeesIdr = 0;
-    let totalFeesUsdt = 0;
-    for (const t of userTrades) {
-      const isUserBuyer = t.takerUserId === user.id && t.takerSide === "BUY" || t.makerUserId === user.id && t.takerSide === "SELL";
-      const isTaker = t.takerUserId === user.id;
-      const pair = db.tradingPairs.get(t.pairId);
-      const quoteCurr = pair?.quoteCurrency || (t.pairId.endsWith("-USDT") ? "USDT" : "IDR");
-      const baseCurr = pair?.baseCurrency || t.pairId.split("-")[0];
-      const baseDec = pair?.baseDecimals || 8;
-      const quoteDec = pair?.quoteDecimals || (quoteCurr === "IDR" ? 2 : 6);
-      const priceUnits = BigInt(t.price);
-      const qtyUnits = BigInt(t.quantity);
-      const quoteVolUnits = BigInt(t.quoteVolume);
-      const feeUnits = isTaker ? BigInt(t.takerFee) : BigInt(t.makerFee);
-      const qtyNum = Number(qtyUnits) / 10 ** baseDec;
-      const quoteVolNum = Number(quoteVolUnits) / 10 ** quoteDec;
-      const feeNum = Number(feeUnits) / 10 ** quoteDec;
-      const valIdr = quoteCurr === "IDR" ? quoteVolNum : quoteVolNum * usdtRate;
-      const valUsdt = quoteCurr === "USDT" ? quoteVolNum : quoteVolNum / usdtRate;
-      const feeIdr = quoteCurr === "IDR" ? feeNum : feeNum * usdtRate;
-      const feeUsdt = quoteCurr === "USDT" ? feeNum : feeNum / usdtRate;
-      let tradePnlIdr = 0;
-      let tradePnlUsdt = 0;
-      const pos = positions.get(baseCurr) || { qty: 0, costIdr: 0, costUsdt: 0, totalBoughtQty: 0, totalSoldQty: 0 };
-      if (isUserBuyer) {
-        pos.qty += qtyNum;
-        pos.totalBoughtQty += qtyNum;
-        pos.costIdr += valIdr + feeIdr;
-        pos.costUsdt += valUsdt + feeUsdt;
-        positions.set(baseCurr, pos);
-      } else {
-        pos.totalSoldQty += qtyNum;
-        if (pos.qty > 0) {
-          const ratio = Math.min(1, qtyNum / pos.qty);
-          const soldCostIdr = pos.costIdr * ratio;
-          const soldCostUsdt = pos.costUsdt * ratio;
-          tradePnlIdr = valIdr - feeIdr - soldCostIdr;
-          tradePnlUsdt = valUsdt - feeUsdt - soldCostUsdt;
-          pos.qty = Math.max(0, pos.qty - qtyNum);
-          pos.costIdr = Math.max(0, pos.costIdr - soldCostIdr);
-          pos.costUsdt = Math.max(0, pos.costUsdt - soldCostUsdt);
-          positions.set(baseCurr, pos);
-        } else {
-          const benchmarkCostIdr = valIdr * 0.982;
-          const benchmarkCostUsdt = valUsdt * 0.982;
-          tradePnlIdr = valIdr - feeIdr - benchmarkCostIdr;
-          tradePnlUsdt = valUsdt - feeUsdt - benchmarkCostUsdt;
-        }
-        totalRealizedPnlIdr += tradePnlIdr;
-        totalRealizedPnlUsdt += tradePnlUsdt;
-        if (tradePnlIdr > 0) {
-          grossProfitIdr += tradePnlIdr;
-          totalWinsCount++;
-        } else if (tradePnlIdr < 0) {
-          grossLossIdr += Math.abs(tradePnlIdr);
-          totalLossCount++;
-        }
-      }
-      totalTradesCount++;
-      totalVolumeIdr += valIdr;
-      totalVolumeUsdt += valUsdt;
-      totalFeesIdr += feeIdr;
-      totalFeesUsdt += feeUsdt;
-      const dateKey = new Date(t.createdAt).toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
-      let bucket = dailyMap.get(dateKey);
-      if (!bucket) {
-        bucket = {
-          date: dateKey,
-          timestamp: t.createdAt,
-          pnlIdr: 0,
-          pnlUsdt: 0,
-          volumeIdr: 0,
-          volumeUsdt: 0,
-          feesIdr: 0,
-          feesUsdt: 0,
-          tradesCount: 0,
-          winCount: 0,
-          lossCount: 0,
-          returnPct: 0,
-          trades: []
-        };
-        dailyMap.set(dateKey, bucket);
-      }
-      bucket.pnlIdr += tradePnlIdr;
-      bucket.pnlUsdt += tradePnlUsdt;
-      bucket.volumeIdr += valIdr;
-      bucket.volumeUsdt += valUsdt;
-      bucket.feesIdr += feeIdr;
-      bucket.feesUsdt += feeUsdt;
-      bucket.tradesCount++;
-      if (tradePnlIdr > 0) bucket.winCount++;
-      if (tradePnlIdr < 0) bucket.lossCount++;
-      const formattedPrice = quoteCurr === "IDR" ? PrecisionMath.formatIDRDisplay(priceUnits) : `${PrecisionMath.formatFromUnits(priceUnits, quoteDec)} USDT`;
-      const formattedQty = `${PrecisionMath.formatFromUnits(qtyUnits, baseDec)} ${baseCurr}`;
-      const formattedQuoteVol = quoteCurr === "IDR" ? PrecisionMath.formatIDRDisplay(quoteVolUnits) : `${PrecisionMath.formatFromUnits(quoteVolUnits, quoteDec)} USDT`;
-      bucket.trades.push({
-        id: t.id,
-        pairId: t.pairId,
-        side: isUserBuyer ? "BUY" : "SELL",
-        price: formattedPrice,
-        rawPrice: t.price,
-        quantity: formattedQty,
-        rawQuantity: t.quantity,
-        quoteVolume: formattedQuoteVol,
-        rawQuoteVolume: t.quoteVolume,
-        pnlIdr: Math.round(tradePnlIdr),
-        pnlUsdt: Number(tradePnlUsdt.toFixed(2)),
-        feeIdr: Math.round(feeIdr),
-        feeUsdt: Number(feeUsdt.toFixed(2)),
-        time: new Date(t.createdAt).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }),
-        timestamp: t.createdAt
-      });
-    }
-    const userAccounts = db.getUserAccounts(user.id);
-    let totalUnrealizedPnlIdr = 0;
-    let totalUnrealizedPnlUsdt = 0;
-    let totalPortfolioEstIdr = 0;
-    const assetBreakdown = [];
-    userAccounts.forEach((acc) => {
-      const cleanCurr = acc.currency.toUpperCase();
-      const availUnits = BigInt(acc.balanceAvailable);
-      const lockedUnits = BigInt(acc.balanceLocked);
-      const totalUnits = availUnits + lockedUnits;
-      const dec = getCurrencyDecimals2(cleanCurr);
-      const holding = Number(totalUnits) / 10 ** dec;
-      if (cleanCurr === "IDR") {
-        totalPortfolioEstIdr += holding;
-        return;
-      }
-      const pair = db.tradingPairs.get(`${cleanCurr}-IDR`);
-      let curPriceIdr = 0;
-      if (pair && BigInt(pair.lastPrice) > 0n) {
-        curPriceIdr = Number(BigInt(pair.lastPrice)) / 100;
-      } else {
-        const benchmarks = {
-          BTC: 145e7,
-          ETH: 485e5,
-          SOL: 285e4,
-          USDT: 16450,
-          TON: 85e3,
-          DOGE: 5500
-        };
-        curPriceIdr = benchmarks[cleanCurr] || 5e4;
-      }
-      const curPriceUsdt = curPriceIdr / usdtRate;
-      const assetValIdr = holding * curPriceIdr;
-      totalPortfolioEstIdr += assetValIdr;
-      const pos = positions.get(cleanCurr);
-      const avgCostIdr = pos && pos.qty > 0 ? pos.costIdr / pos.qty : curPriceIdr * 0.98;
-      const avgCostUsdt = pos && pos.qty > 0 ? pos.costUsdt / pos.qty : curPriceUsdt * 0.98;
-      const unPnlIdr = holding > 0 ? (curPriceIdr - avgCostIdr) * holding : 0;
-      const unPnlUsdt = holding > 0 ? (curPriceUsdt - avgCostUsdt) * holding : 0;
-      const returnPct = avgCostIdr > 0 ? (curPriceIdr - avgCostIdr) / avgCostIdr * 100 : 0;
-      totalUnrealizedPnlIdr += unPnlIdr;
-      totalUnrealizedPnlUsdt += unPnlUsdt;
-      if (holding > 0 || pos && (pos.totalBoughtQty > 0 || pos.totalSoldQty > 0)) {
-        assetBreakdown.push({
-          symbol: cleanCurr,
-          holding: Number(holding.toFixed(dec > 4 ? 6 : dec)),
-          avgBuyPriceIdr: Math.round(avgCostIdr),
-          currentPriceIdr: Math.round(curPriceIdr),
-          avgBuyPriceUsdt: Number(avgCostUsdt.toFixed(2)),
-          currentPriceUsdt: Number(curPriceUsdt.toFixed(2)),
-          unrealizedPnlIdr: Math.round(unPnlIdr),
-          unrealizedPnlUsdt: Number(unPnlUsdt.toFixed(2)),
-          returnPct: Number(returnPct.toFixed(2)),
-          totalBought: Number((pos?.totalBoughtQty || 0).toFixed(4)),
-          totalSold: Number((pos?.totalSoldQty || 0).toFixed(4))
-        });
-      }
-    });
-    const baseVal = totalPortfolioEstIdr > 0 ? totalPortfolioEstIdr : 1e8;
-    dailyMap.forEach((b) => {
-      b.returnPct = Number((b.pnlIdr / baseVal * 100).toFixed(2));
-      b.pnlIdr = Math.round(b.pnlIdr);
-      b.pnlUsdt = Number(b.pnlUsdt.toFixed(2));
-      b.volumeIdr = Math.round(b.volumeIdr);
-      b.volumeUsdt = Number(b.volumeUsdt.toFixed(2));
-      b.feesIdr = Math.round(b.feesIdr);
-      b.feesUsdt = Number(b.feesUsdt.toFixed(2));
-    });
-    const sortedDays = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
-    let cumIdr = 0;
-    let cumUsdt = 0;
-    const cumulativeSeries = sortedDays.map((d) => {
-      cumIdr += d.pnlIdr;
-      cumUsdt += d.pnlUsdt;
-      return {
-        date: d.date,
-        timestamp: d.timestamp,
-        dailyPnlIdr: d.pnlIdr,
-        dailyPnlUsdt: d.pnlUsdt,
-        cumulativePnlIdr: cumIdr,
-        cumulativePnlUsdt: Number(cumUsdt.toFixed(2)),
-        returnPct: d.returnPct
-      };
-    });
-    let bestDay = null;
-    let worstDay = null;
-    let winningDaysCount = 0;
-    let losingDaysCount = 0;
-    let breakevenDaysCount = 0;
-    sortedDays.forEach((d) => {
-      if (d.pnlIdr > 0) winningDaysCount++;
-      else if (d.pnlIdr < 0) losingDaysCount++;
-      else breakevenDaysCount++;
-      if (!bestDay || d.pnlIdr > bestDay.pnlIdr) bestDay = d;
-      if (!worstDay || d.pnlIdr < worstDay.pnlIdr) worstDay = d;
-    });
-    const todayKey = (/* @__PURE__ */ new Date()).toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
-    const todayBucket = dailyMap.get(todayKey);
-    const todayPnlIdr = todayBucket ? todayBucket.pnlIdr : 0;
-    const todayPnlUsdt = todayBucket ? todayBucket.pnlUsdt : 0;
-    const todayPnlPercent = todayBucket ? todayBucket.returnPct : 0;
-    const totalDays = sortedDays.length || 1;
-    const winRateDaysPct = Number((winningDaysCount / totalDays * 100).toFixed(1));
-    const winRateTradesPct = totalTradesCount > 0 ? Number((totalWinsCount / totalTradesCount * 100).toFixed(1)) : 0;
-    const profitFactor = grossLossIdr > 0 ? Number((grossProfitIdr / grossLossIdr).toFixed(2)) : grossProfitIdr > 0 ? 9.99 : 1;
-    const netPnlIdr = Math.round(totalRealizedPnlIdr + totalUnrealizedPnlIdr);
-    const netPnlUsdt = Number((totalRealizedPnlUsdt + totalUnrealizedPnlUsdt).toFixed(2));
-    const calendarData = {};
-    dailyMap.forEach((val, key) => {
-      calendarData[key] = val;
-    });
-    res.json({
-      summary: {
-        totalRealizedPnlIdr: Math.round(totalRealizedPnlIdr),
-        totalRealizedPnlUsdt: Number(totalRealizedPnlUsdt.toFixed(2)),
-        totalUnrealizedPnlIdr: Math.round(totalUnrealizedPnlIdr),
-        totalUnrealizedPnlUsdt: Number(totalUnrealizedPnlUsdt.toFixed(2)),
-        netPnlIdr,
-        netPnlUsdt,
-        todayPnlIdr,
-        todayPnlUsdt,
-        todayPnlPercent,
-        winRateDaysPct,
-        winRateTradesPct,
-        profitFactor,
-        totalTradingDays: sortedDays.length,
-        winningDaysCount,
-        losingDaysCount,
-        breakevenDaysCount,
-        totalTrades: totalTradesCount,
-        totalVolumeIdr: Math.round(totalVolumeIdr),
-        totalVolumeUsdt: Number(totalVolumeUsdt.toFixed(2)),
-        totalFeesIdr: Math.round(totalFeesIdr),
-        totalFeesUsdt: Number(totalFeesUsdt.toFixed(2)),
-        bestDay: bestDay ? { date: bestDay.date, pnlIdr: bestDay.pnlIdr, pnlUsdt: bestDay.pnlUsdt, returnPct: bestDay.returnPct } : null,
-        worstDay: worstDay ? { date: worstDay.date, pnlIdr: worstDay.pnlIdr, pnlUsdt: worstDay.pnlUsdt, returnPct: worstDay.returnPct } : null,
-        totalPortfolioEstIdr: Math.round(totalPortfolioEstIdr),
-        usdtRate: Math.round(usdtRate)
-      },
-      cumulativeSeries,
-      calendarData,
-      assetBreakdown,
-      requestedMonth,
-      timezone: "Asia/Jakarta (WIB)"
-    });
+    const requestedMonth = typeof req.query.month === "string" && /^\d{4}-\d{2}$/.test(req.query.month) ? req.query.month : void 0;
+    const requestedCurrency = String(req.query.currency || "IDR").toUpperCase() === "USDT" ? "USDT" : "IDR";
+    const analytics = pnlService.getUserPnLAnalytics(user.id, requestedMonth, requestedCurrency);
+    res.json(analytics);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: err?.message || "Gagal memuat analitik PnL" });
   }
 });
 
 // server/routes/apiKeys.ts
 import { Router as Router5 } from "express";
-import crypto16 from "crypto";
+import crypto17 from "crypto";
 init_database();
 var apiKeyRouter = Router5();
-var requireHmacAuth = (req, res, next) => {
+function getApiKeyCipherKey() {
+  const master = (process.env.API_KEY_ENCRYPTION_KEY || "").trim() || getSessionSigningKey();
+  return crypto17.createHash("sha256").update(`dimonex-apikey-v1:${master}`).digest();
+}
+function encryptApiSecret(plaintext) {
+  const iv = crypto17.randomBytes(12);
+  const cipher = crypto17.createCipheriv("aes-256-gcm", getApiKeyCipherKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
+}
+function decryptApiSecret(stored) {
+  if (!stored.startsWith("enc:v1:")) return stored;
+  const parts = stored.split(":");
+  if (parts.length !== 5) throw new Error("Corrupt encrypted API key");
+  const [, , ivHex, tagHex, ctHex] = parts;
+  const decipher = crypto17.createDecipheriv("aes-256-gcm", getApiKeyCipherKey(), Buffer.from(ivHex, "hex"));
+  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
+  return Buffer.concat([decipher.update(Buffer.from(ctHex, "hex")), decipher.final()]).toString("utf8");
+}
+var requireHmacAuth = async (req, res, next) => {
   const apiKey = req.headers["x-dimonex-apikey"];
   const signature = req.headers["x-dimonex-signature"];
   const timestamp = req.headers["x-dimonex-timestamp"];
+  const nonce = req.headers["x-dimonex-nonce"];
   if (!apiKey || !signature || !timestamp) {
     return res.status(401).json({ error: "Header autentikasi HMAC tidak lengkap (X-DIMONEX-APIKEY, X-DIMONEX-SIGNATURE, X-DIMONEX-TIMESTAMP)" });
   }
   const now = Date.now();
   const requestTime = parseInt(timestamp, 10);
-  if (isNaN(requestTime) || Math.abs(now - requestTime) > 3e4) {
+  if (!Number.isFinite(requestTime) || Math.abs(now - requestTime) > 3e4) {
     return res.status(401).json({ error: "Permintaan kedaluwarsa atau perbedaan waktu jam (timestamp drift > 30s)" });
   }
   let foundKey;
@@ -14824,11 +20809,24 @@ var requireHmacAuth = (req, res, next) => {
       return res.status(403).json({ error: `Alamat IP ${clientIp} tidak terdaftar di IP whitelist kunci ini` });
     }
   }
-  const bodyStr = req.body ? JSON.stringify(req.body) : "";
-  const message = `${req.method}${req.originalUrl}${timestamp}${bodyStr}`;
-  const computedSig = crypto16.createHmac("sha256", foundKey.secretHash).update(message).digest("hex");
-  if (computedSig !== signature) {
+  let secretPlain = "";
+  try {
+    secretPlain = decryptApiSecret(foundKey.secretHash);
+  } catch {
+    return res.status(401).json({ error: "API Key tidak dapat didekripsi" });
+  }
+  const rawBody = typeof req.rawBody === "string" ? req.rawBody : req.body && Object.keys(req.body).length > 0 ? JSON.stringify(req.body) : "";
+  const message = nonce ? `${req.method}${req.originalUrl}${timestamp}${nonce}${rawBody}` : `${req.method}${req.originalUrl}${timestamp}${rawBody}`;
+  const computedSig = crypto17.createHmac("sha256", secretPlain).update(message).digest("hex");
+  const sigBuf = Buffer.from(signature.trim().toLowerCase(), "utf8");
+  const expBuf = Buffer.from(computedSig, "utf8");
+  if (sigBuf.length !== expBuf.length || !crypto17.timingSafeEqual(sigBuf, expBuf)) {
     return res.status(401).json({ error: "Tanda tangan digital HMAC-SHA256 tidak cocok" });
+  }
+  const replayToken = nonce ? `nonce:${apiKey}:${nonce}` : `sig:${apiKey}:${timestamp}:${computedSig.slice(0, 24)}`;
+  const replayOk = await redisClient.acquireIdempotencyLock(`hmac:${replayToken}`, 35e3);
+  if (!replayOk) {
+    return res.status(409).json({ error: "Permintaan duplikat/replay terdeteksi" });
   }
   const user = db.users.get(foundKey.userId);
   if (!user || user.status !== "active") {
@@ -14842,13 +20840,13 @@ apiKeyRouter.post("/create", requireAuth, (req, res) => {
   try {
     const user = req.user;
     const { label, permissions, ipWhitelist } = req.body;
-    const keyId = "dmx_live_" + crypto16.randomBytes(16).toString("hex");
-    const secretKey = crypto16.randomBytes(32).toString("hex");
+    const keyId = "dmx_live_" + crypto17.randomBytes(16).toString("hex");
+    const secretKey = crypto17.randomBytes(32).toString("hex");
     const newKey = {
-      id: crypto16.randomUUID(),
+      id: crypto17.randomUUID(),
       userId: user.id,
       keyId,
-      secretHash: secretKey,
+      secretHash: encryptApiSecret(secretKey),
       label: label || "Trading Bot Key",
       permissions: permissions || ["read", "trade"],
       ipWhitelist: ipWhitelist || "",
@@ -14856,6 +20854,7 @@ apiKeyRouter.post("/create", requireAuth, (req, res) => {
       createdAt: Date.now()
     };
     db.apiKeys.set(newKey.id, newKey);
+    db.scheduleSave();
     res.json({
       success: true,
       apiKey: keyId,
@@ -14890,1566 +20889,1039 @@ apiKeyRouter.post("/revoke", requireAuth, (req, res) => {
     return res.status(404).json({ error: "Kunci API tidak ditemukan" });
   }
   db.apiKeys.delete(id);
+  db.scheduleSave();
   res.json({ success: true, message: "Kunci API berhasil dicabut" });
 });
 
 // server/routes/admin.ts
 import { Router as Router6 } from "express";
-import crypto18 from "crypto";
+import crypto19 from "crypto";
 init_database();
 init_PrecisionMath();
 init_PriceAggregatorService();
 
-// server/services/earn/EarnService.ts
+// server/services/copy/CopyTradingService.ts
 init_database();
-import crypto17 from "crypto";
+import crypto18 from "crypto";
 init_PrecisionMath();
-init_FxConversionService();
-var MS_PER_DAY = 864e5;
-var EarnService = class {
+var CopyTradingService = class {
   constructor() {
-    this.schedulerTimer = null;
-    this.ensureDefaultVaults();
+    this.initialized = false;
+    this.isMirroring = false;
+    this.unsubscribeOrderBook = null;
   }
-  /**
-   * Resolves double-entry debit legs for paying out Staking Earn yields.
-   * Priority 1: Exchange Fee Collector (`SYSTEM_FEE_ID`) in the payout asset.
-   * Priority 2: Fallback to Exchange Treasury Reserve (`SYSTEM_TREASURY_ID`) for any remaining shortfall.
-   * Preserves strict double-entry balance and prevents `SYSTEM_FEE_ID` overdraft.
-   */
-  buildYieldFundingDebits(asset, amountUnits) {
-    const feeAcc = db.createOrGetAccount(SYSTEM_FEE_ID, asset);
-    const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, asset);
-    const rawFeeAvail = BigInt(feeAcc.balanceAvailable || "0");
-    const feeAvail = rawFeeAvail > 0n ? rawFeeAvail : 0n;
-    const feeFundedUnits = feeAvail >= amountUnits ? amountUnits : feeAvail;
-    const treasuryFundedUnits = amountUnits - feeFundedUnits;
-    const entries = [];
-    if (feeFundedUnits > 0n) {
-      entries.push({ accountId: feeAcc.id, entryType: "DEBIT", amount: feeFundedUnits });
-    }
-    if (treasuryFundedUnits > 0n) {
-      entries.push({ accountId: treasuryAcc.id, entryType: "DEBIT", amount: treasuryFundedUnits });
-    }
-    const fundingSource = treasuryFundedUnits === 0n ? "EXCHANGE_FEE_POOL" : feeFundedUnits > 0n ? "HYBRID_FEE_AND_TREASURY" : "TREASURY_RESERVE";
-    return {
-      entries,
-      fundingSource,
-      feeFundedUnits,
-      treasuryFundedUnits
-    };
+  start() {
+    if (this.initialized) return;
+    this.initialized = true;
+    this.ensureDefaultMasters();
+    this.unsubscribeOrderBook = registerTradeSettledListener((trade) => {
+      pnlService.recordTradeActivity(trade);
+      this.onTradeSettled(trade);
+    });
   }
-  /**
-   * Resolves exact asset metadata from db.assets. Rejects unlisted/unknown assets.
-   */
-  resolveAssetInfo(symbol) {
-    const clean = symbol.trim().toUpperCase();
-    for (const ast of db.assets.values()) {
-      if (ast.symbol.toUpperCase() === clean) {
-        return {
-          symbol: ast.symbol,
-          name: ast.name,
-          decimals: ast.decimals,
-          logoUrl: ast.logoUrl,
-          status: ast.status
-        };
-      }
+  stop() {
+    if (this.unsubscribeOrderBook) {
+      this.unsubscribeOrderBook();
+      this.unsubscribeOrderBook = null;
     }
-    throw new Error(`Asset ${clean} tidak terdaftar di registry aset DIMONEX`);
+    this.initialized = false;
   }
-  /**
-   * Computes live valuation in USD & IDR for 1 unit of an asset using real DB market pairs & FX rate.
-   */
-  getAssetValuationRates(symbol) {
-    const clean = symbol.trim().toUpperCase();
-    const fxRate = Math.max(1, fxConversionService.getCurrentRate().rate || 16350);
-    if (clean === "IDR") {
-      return { priceIdr: 1, priceUsd: 1 / fxRate };
-    }
-    if (clean === "USDT") {
-      const usdtIdrPair = db.tradingPairs.get("USDT-IDR");
-      const liveIdr = usdtIdrPair ? Number(PrecisionMath.formatFromUnits(BigInt(usdtIdrPair.lastPrice), usdtIdrPair.quoteDecimals, true)) : fxRate;
-      const effectiveIdr = Number.isFinite(liveIdr) && liveIdr > 0 ? liveIdr : fxRate;
-      return { priceIdr: effectiveIdr, priceUsd: 1 };
-    }
-    const idrPair = db.tradingPairs.get(`${clean}-IDR`);
-    if (idrPair && BigInt(idrPair.lastPrice) > 0n) {
-      const idrVal = Number(PrecisionMath.formatFromUnits(BigInt(idrPair.lastPrice), idrPair.quoteDecimals, true));
-      if (Number.isFinite(idrVal) && idrVal > 0) {
-        return { priceIdr: idrVal, priceUsd: idrVal / fxRate };
-      }
-    }
-    const usdtPair = db.tradingPairs.get(`${clean}-USDT`);
-    if (usdtPair && BigInt(usdtPair.lastPrice) > 0n) {
-      const usdVal = Number(PrecisionMath.formatFromUnits(BigInt(usdtPair.lastPrice), usdtPair.quoteDecimals, true));
-      if (Number.isFinite(usdVal) && usdVal > 0) {
-        return { priceIdr: usdVal * fxRate, priceUsd: usdVal };
-      }
-    }
-    return { priceIdr: 0, priceUsd: 0 };
-  }
-  unitsToUsdIdr(units, decimals, symbol) {
-    if (units <= 0n) return { usd: 0, idr: 0 };
-    const tokenQty = Number(PrecisionMath.formatFromUnits(units, decimals, true));
-    if (!Number.isFinite(tokenQty) || tokenQty <= 0) return { usd: 0, idr: 0 };
-    const { priceIdr, priceUsd } = this.getAssetValuationRates(symbol);
-    return {
-      usd: Math.round(tokenQty * priceUsd * 100) / 100,
-      idr: Math.round(tokenQty * priceIdr)
-    };
-  }
-  /**
-   * Seeds initial Institutional Earn Vaults strictly mapped to verified assets in db.assets
-   * only if db.earnVaults is currently empty. Zero mock balances or fake TVL are inserted.
-   */
-  ensureDefaultVaults() {
-    if (db.earnVaults.size > 0) return;
+  ensureDefaultMasters() {
+    if (db.copyMasters.size > 0) return;
     const now = Date.now();
-    const activeAssetSymbols = /* @__PURE__ */ new Set();
-    for (const ast of db.assets.values()) {
-      if (ast.status === "ACTIVE") activeAssetSymbols.add(ast.symbol.toUpperCase());
-    }
-    const candidates = [
+    const seeds = [
       {
-        id: "vault-usdt-flex",
-        asset: "USDT",
-        name: "Tether USD Institutional Flexible",
-        type: "FLEXIBLE",
-        durationDays: 0,
-        apyBps: 720,
-        // 7.20% APY
-        minStakeUnits: PrecisionMath.parseToUnits("10", 6).toString(),
-        maxStakeUnits: PrecisionMath.parseToUnits("250000", 6).toString(),
-        totalCapUnits: PrecisionMath.parseToUnits("5000000", 6).toString(),
-        earlyRedeemAllowed: true,
-        earlyRedeemPenaltyBps: 0,
-        autoCompoundSupported: true,
-        status: "ACTIVE",
-        isFeatured: true,
-        custodyNote: "Segregated Earn Custody Account \xB7 Daily 00:00 UTC Yield Distribution"
+        id: "master-apex-quant",
+        userId: "usr-mm-0000-0000-000000000001",
+        name: "ApexQuant Desk",
+        handle: "@apex_quant",
+        avatarInitial: "AQ",
+        badge: "ELITE",
+        strategySummary: "Eksekusi spread spot BTC/IDR & ETH/IDR berfrekuensi terukur dengan manajemen inventori ketat.",
+        primaryPair: "BTC-IDR",
+        supportedPairs: ["BTC-IDR", "ETH-IDR", "USDT-IDR", "BTC-USDT"],
+        status: "APPROVED",
+        profitShareBps: 1e3,
+        minCopyUsdt: 25,
+        minCopyIdr: 25e4,
+        maxFollowers: 500,
+        riskScore: 3,
+        initialEquityUsdt: 5e4,
+        createdAt: now - 90 * 864e5,
+        updatedAt: now
       },
       {
-        id: "vault-usdt-90d",
-        asset: "USDT",
-        name: "Tether USD 90-Day Prime Term",
-        type: "FIXED",
-        durationDays: 90,
-        apyBps: 1150,
-        // 11.50% APY
-        minStakeUnits: PrecisionMath.parseToUnits("100", 6).toString(),
-        maxStakeUnits: PrecisionMath.parseToUnits("500000", 6).toString(),
-        totalCapUnits: PrecisionMath.parseToUnits("10000000", 6).toString(),
-        earlyRedeemAllowed: true,
-        earlyRedeemPenaltyBps: 150,
-        // 1.50% principal penalty if redeemed before maturity
-        autoCompoundSupported: false,
-        status: "ACTIVE",
-        isFeatured: true,
-        custodyNote: "Locked Institutional Term Custody \xB7 Accrued Yield Daily UTC"
+        id: "master-budi-macro",
+        userId: "usr-budi-0000-0000-000000000002",
+        name: "Budi Santoso Macro",
+        handle: "@budi_macro",
+        avatarInitial: "BS",
+        badge: "MASTER",
+        strategySummary: "Akumulasi tren spot pada Bitcoin dan Ethereum berdasarkan momentum likuiditas IDR.",
+        primaryPair: "BTC-IDR",
+        supportedPairs: ["BTC-IDR", "ETH-IDR", "SOL-IDR"],
+        status: "APPROVED",
+        profitShareBps: 1e3,
+        minCopyUsdt: 20,
+        minCopyIdr: 2e5,
+        maxFollowers: 350,
+        riskScore: 4,
+        initialEquityUsdt: 25e3,
+        createdAt: now - 60 * 864e5,
+        updatedAt: now
       },
       {
-        id: "vault-idr-flex",
-        asset: "IDR",
-        name: "Rupiah Treasury Flexible Yield",
-        type: "FLEXIBLE",
-        durationDays: 0,
-        apyBps: 580,
-        // 5.80% APY
-        minStakeUnits: PrecisionMath.parseToUnits("100000", 2).toString(),
-        // Rp 100,000
-        maxStakeUnits: PrecisionMath.parseToUnits("2000000000", 2).toString(),
-        // Rp 2B
-        totalCapUnits: PrecisionMath.parseToUnits("50000000000", 2).toString(),
-        // Rp 50B
-        earlyRedeemAllowed: true,
-        earlyRedeemPenaltyBps: 0,
-        autoCompoundSupported: true,
-        status: "ACTIVE",
-        isFeatured: false,
-        custodyNote: "IDR Segregated Liquidity Reserve \xB7 Instant Flexible Redemption"
+        id: "master-siti-swing",
+        userId: "usr-siti-0000-0000-000000000003",
+        name: "Siti Rahmawati Swing",
+        handle: "@siti_swing",
+        avatarInitial: "SR",
+        badge: "PRO",
+        strategySummary: "Swing trading multi-pair pada ETH dan SOL dengan pembatasan risiko harian.",
+        primaryPair: "ETH-IDR",
+        supportedPairs: ["ETH-IDR", "SOL-IDR", "USDT-IDR"],
+        status: "APPROVED",
+        profitShareBps: 1200,
+        minCopyUsdt: 15,
+        minCopyIdr: 15e4,
+        maxFollowers: 250,
+        riskScore: 4,
+        initialEquityUsdt: 15e3,
+        createdAt: now - 45 * 864e5,
+        updatedAt: now
       },
       {
-        id: "vault-btc-60d",
-        asset: "BTC",
-        name: "Bitcoin Prime 60-Day Vault",
-        type: "FIXED",
-        durationDays: 60,
-        apyBps: 425,
-        // 4.25% APY
-        minStakeUnits: PrecisionMath.parseToUnits("0.001", 8).toString(),
-        maxStakeUnits: PrecisionMath.parseToUnits("25", 8).toString(),
-        totalCapUnits: PrecisionMath.parseToUnits("250", 8).toString(),
-        earlyRedeemAllowed: true,
-        earlyRedeemPenaltyBps: 100,
-        // 1.00%
-        autoCompoundSupported: false,
-        status: "ACTIVE",
-        isFeatured: true,
-        custodyNote: "Cold-Vault Segregated Custody \xB7 Guaranteed Principal Return"
-      },
-      {
-        id: "vault-eth-flex",
-        asset: "ETH",
-        name: "Ethereum Validator Liquid Staking",
-        type: "STAKING",
-        durationDays: 0,
-        apyBps: 540,
-        // 5.40% APY
-        minStakeUnits: PrecisionMath.parseToUnits("0.01", 8).toString(),
-        maxStakeUnits: PrecisionMath.parseToUnits("500", 8).toString(),
-        totalCapUnits: PrecisionMath.parseToUnits("5000", 8).toString(),
-        earlyRedeemAllowed: true,
-        earlyRedeemPenaltyBps: 0,
-        autoCompoundSupported: true,
-        status: "ACTIVE",
-        isFeatured: false,
-        custodyNote: "On-Chain Validator Delegation Pool \xB7 Compounding Supported"
-      },
-      {
-        id: "vault-sol-30d",
-        asset: "SOL",
-        name: "Solana 30-Day Validator Staking",
-        type: "STAKING",
-        durationDays: 30,
-        apyBps: 780,
-        // 7.80% APY
-        minStakeUnits: PrecisionMath.parseToUnits("0.5", 8).toString(),
-        maxStakeUnits: PrecisionMath.parseToUnits("5000", 8).toString(),
-        totalCapUnits: PrecisionMath.parseToUnits("50000", 8).toString(),
-        earlyRedeemAllowed: true,
-        earlyRedeemPenaltyBps: 120,
-        autoCompoundSupported: false,
-        status: "ACTIVE",
-        isFeatured: false,
-        custodyNote: "Delegated Solana Epoch Staking \xB7 30-Day Institutional Term"
-      },
-      {
-        id: "vault-ton-launch",
-        asset: "TON",
-        name: "TON Network Ecosystem Launchpool",
-        type: "LAUNCHPOOL",
-        durationDays: 0,
-        apyBps: 1240,
-        // 12.40% APY
-        minStakeUnits: PrecisionMath.parseToUnits("5", 8).toString(),
-        maxStakeUnits: PrecisionMath.parseToUnits("25000", 8).toString(),
-        totalCapUnits: PrecisionMath.parseToUnits("250000", 8).toString(),
-        earlyRedeemAllowed: true,
-        earlyRedeemPenaltyBps: 0,
-        autoCompoundSupported: true,
-        status: "ACTIVE",
-        isFeatured: true,
-        custodyNote: "Ecosystem Staking Pool \xB7 Flexible Unstake Anytime"
+        id: "master-nusantara-alpha",
+        userId: "usr-user2-0000-0000-000000000002",
+        name: "Nusantara Alpha",
+        handle: "@nusantara_alpha",
+        avatarInitial: "NA",
+        badge: "MASTER",
+        strategySummary: "Strategi rotasi altcoin dan arbitrase antar pair spot utama.",
+        primaryPair: "SOL-IDR",
+        supportedPairs: ["SOL-IDR", "BTC-IDR", "ETH-IDR"],
+        status: "APPROVED",
+        profitShareBps: 1500,
+        minCopyUsdt: 50,
+        minCopyIdr: 5e5,
+        maxFollowers: 200,
+        riskScore: 5,
+        initialEquityUsdt: 2e4,
+        createdAt: now - 30 * 864e5,
+        updatedAt: now
       }
     ];
-    for (const c of candidates) {
-      if (!activeAssetSymbols.has(c.asset)) continue;
-      db.earnVaults.set(c.id, {
-        ...c,
-        createdAt: now,
-        updatedAt: now
-      });
+    for (const m of seeds) {
+      db.copyMasters.set(m.id, m);
     }
     db.scheduleSave();
   }
-  /**
-   * Aggregates live TVL & staker counts directly from persisted EarnPosition entries.
-   */
-  getVaultLiveStats(vaultId) {
-    let totalStakedUnits = 0n;
-    const stakerUsers = /* @__PURE__ */ new Set();
-    let activePositionsCount = 0;
-    for (const pos of db.earnPositions.values()) {
-      if (pos.vaultId !== vaultId) continue;
-      if (pos.status === "REDEEMED") continue;
-      const pUnits = BigInt(pos.principalUnits || "0");
-      if (pUnits > 0n) {
-        totalStakedUnits += pUnits;
-        stakerUsers.add(pos.userId);
-        activePositionsCount += 1;
-      }
+  getSleeveValuationInAllocCurrency(rel, usdtRate) {
+    const allocDec = rel.allocationCurrency === "IDR" ? 2 : 6;
+    const availUnits = BigInt(rel.availableSleeveUnits || "0");
+    let heldValNum = 0;
+    let totalCostNum = 0;
+    const positions = [];
+    for (const [sym, unitsStr] of Object.entries(rel.heldBaseBySymbol || {})) {
+      const qtyUnits = BigInt(unitsStr || "0");
+      if (qtyUnits <= 0n) continue;
+      const baseDec = getCurrencyDecimalsServer(sym);
+      const qtyNum = Number(qtyUnits) / 10 ** baseDec;
+      const priceInfo = pnlService.resolveRealAssetPrice(sym, usdtRate);
+      const unitPriceAlloc = rel.allocationCurrency === "IDR" ? priceInfo.priceIdr : priceInfo.priceUsdt;
+      const slot = rel.costBasisBySymbol?.[sym];
+      const costUnitsBig = BigInt(slot?.costUnits || "0");
+      const costNum = Number(costUnitsBig) / 10 ** allocDec;
+      const effectiveValNum = unitPriceAlloc > 0 ? qtyNum * unitPriceAlloc : costNum;
+      const pnlNum = effectiveValNum - costNum;
+      const pnlPct = costNum > 0 ? pnlNum / costNum * 100 : 0;
+      heldValNum += effectiveValNum;
+      totalCostNum += costNum;
+      const avgPriceAlloc = qtyNum > 0 ? costNum / qtyNum : 0;
+      const pnlUnitsVal = BigInt(Math.round(pnlNum * 10 ** allocDec));
+      positions.push({
+        symbol: sym,
+        qtyUnits: qtyUnits.toString(),
+        qtyDisplay: `${PrecisionMath.formatFromUnits(qtyUnits, baseDec, true)} ${sym}`,
+        avgEntryPriceDisplay: rel.allocationCurrency === "IDR" ? `Rp ${Math.round(avgPriceAlloc).toLocaleString("id-ID")}` : `$${avgPriceAlloc.toFixed(avgPriceAlloc >= 1 ? 2 : 6)}`,
+        currentValueDisplay: rel.allocationCurrency === "IDR" ? `Rp ${Math.round(effectiveValNum).toLocaleString("id-ID")}` : `$${effectiveValNum.toFixed(2)}`,
+        pnlUnits: pnlUnitsVal.toString(),
+        pnlPct: Number(pnlPct.toFixed(2))
+      });
     }
+    const heldUnits = BigInt(Math.max(0, Math.round(heldValNum * 10 ** allocDec)));
+    const unrealizedUnits = BigInt(Math.round((heldValNum - totalCostNum) * 10 ** allocDec));
     return {
-      totalStakedUnits,
-      activeStakersCount: stakerUsers.size,
-      activePositionsCount
+      totalValueUnits: availUnits + heldUnits,
+      availableUnits: availUnits,
+      heldValueUnits: heldUnits,
+      unrealizedPnlUnits: unrealizedUnits,
+      positions
     };
   }
-  enrichVault(vault) {
-    const assetInfo = this.resolveAssetInfo(vault.asset);
-    const stats = this.getVaultLiveStats(vault.id);
-    const capUnits = BigInt(vault.totalCapUnits || "0");
-    const remainingCapUnits = capUnits > 0n ? capUnits > stats.totalStakedUnits ? capUnits - stats.totalStakedUnits : 0n : 0n;
-    let utilizationBps = 0;
-    if (capUnits > 0n) {
-      utilizationBps = Number(stats.totalStakedUnits * 10000n / capUnits);
-      if (utilizationBps > 1e4) utilizationBps = 1e4;
-    }
-    const vals = this.unitsToUsdIdr(stats.totalStakedUnits, assetInfo.decimals, vault.asset);
-    return {
-      ...vault,
-      decimals: assetInfo.decimals,
-      assetName: assetInfo.name,
-      assetLogoUrl: assetInfo.logoUrl,
-      apyPct: vault.apyBps / 100,
-      totalStakedUnits: stats.totalStakedUnits.toString(),
-      totalStakedDisplay: PrecisionMath.formatFromUnits(stats.totalStakedUnits, assetInfo.decimals, true),
-      totalStakedUsd: vals.usd,
-      totalStakedIdr: vals.idr,
-      remainingCapUnits: remainingCapUnits.toString(),
-      utilizationBps,
-      activeStakersCount: stats.activeStakersCount,
-      activePositionsCount: stats.activePositionsCount
-    };
-  }
-  listPublicVaults() {
-    this.ensureDefaultVaults();
-    const vaults = Array.from(db.earnVaults.values()).filter((v) => v.status !== "CLOSED").map((v) => this.enrichVault(v)).sort((a, b) => Number(b.isFeatured) - Number(a.isFeatured) || b.apyBps - a.apyBps);
-    const uniqueStakers = /* @__PURE__ */ new Set();
-    let totalTvlUsd = 0;
-    let totalTvlIdr = 0;
-    for (const pos of db.earnPositions.values()) {
-      if (pos.status !== "REDEEMED" && BigInt(pos.principalUnits || "0") > 0n) {
-        uniqueStakers.add(pos.userId);
-      }
-    }
-    for (const v of vaults) {
-      totalTvlUsd += v.totalStakedUsd;
-      totalTvlIdr += v.totalStakedIdr;
-    }
-    let totalYieldDistributedUsd = 0;
-    for (const payout of db.earnPayouts) {
-      const vals = this.unitsToUsdIdr(BigInt(payout.amountUnits || "0"), payout.decimals, payout.asset);
-      totalYieldDistributedUsd += vals.usd;
-    }
-    return {
-      vaults,
-      platformStats: {
-        totalVaults: vaults.length,
-        activeVaults: vaults.filter((v) => v.status === "ACTIVE").length,
-        totalStakersCount: uniqueStakers.size,
-        totalValueLockedUsd: Math.round(totalTvlUsd * 100) / 100,
-        totalValueLockedIdr: Math.round(totalTvlIdr),
-        totalYieldDistributedUsd: Math.round(totalYieldDistributedUsd * 100) / 100
-      }
-    };
-  }
-  listAdminVaults() {
-    this.ensureDefaultVaults();
-    return Array.from(db.earnVaults.values()).map((v) => this.enrichVault(v)).sort((a, b) => b.createdAt - a.createdAt);
-  }
-  calculateDailyYieldUnits(principalUnits, apyBps) {
-    if (principalUnits <= 0n || apyBps <= 0) return 0n;
-    return principalUnits * BigInt(apyBps) / 3650000n;
-  }
-  enrichPosition(pos, nowMs = Date.now()) {
-    const vault = db.earnVaults.get(pos.vaultId);
-    const effectiveApyBps = vault && vault.durationDays === 0 ? vault.apyBps : pos.apyBps;
-    const principalUnits = BigInt(pos.principalUnits || "0");
-    const accruedUnits = BigInt(pos.accruedYieldUnits || "0");
-    const claimedUnits = BigInt(pos.claimedYieldUnits || "0");
-    const totalEarnedUnits = BigInt(pos.totalYieldEarnedUnits || "0");
-    const dailyEstUnits = pos.status === "REDEEMED" ? 0n : this.calculateDailyYieldUnits(principalUnits, effectiveApyBps);
-    const elapsedMs = pos.status === "ACTIVE" && nowMs > pos.lastAccruedAt ? BigInt(Math.min(MS_PER_DAY, nowMs - pos.lastAccruedAt)) : 0n;
-    const liveAccruingUnits = pos.status === "ACTIVE" && elapsedMs > 0n ? principalUnits * BigInt(effectiveApyBps) * elapsedMs / (3650000n * BigInt(MS_PER_DAY)) : 0n;
-    const principalVals = this.unitsToUsdIdr(principalUnits, pos.decimals, pos.asset);
-    const isMatured = pos.maturesAt !== null ? nowMs >= pos.maturesAt : true;
-    return {
-      ...pos,
-      apyBps: effectiveApyBps,
-      vaultName: vault?.name || `${pos.asset} Vault`,
-      vaultType: vault?.type || (pos.durationDays === 0 ? "FLEXIBLE" : "FIXED"),
-      vaultStatus: vault?.status || "ACTIVE",
-      earlyRedeemAllowed: vault ? vault.earlyRedeemAllowed : true,
-      earlyRedeemPenaltyBps: vault ? vault.earlyRedeemPenaltyBps : 0,
-      autoCompoundSupported: vault ? vault.autoCompoundSupported : false,
-      apyPct: effectiveApyBps / 100,
-      principalDisplay: PrecisionMath.formatFromUnits(principalUnits, pos.decimals, true),
-      principalUsd: principalVals.usd,
-      principalIdr: principalVals.idr,
-      accruedYieldDisplay: PrecisionMath.formatFromUnits(accruedUnits, pos.decimals, true),
-      claimedYieldDisplay: PrecisionMath.formatFromUnits(claimedUnits, pos.decimals, true),
-      totalYieldEarnedDisplay: PrecisionMath.formatFromUnits(totalEarnedUnits, pos.decimals, true),
-      liveAccruingYieldUnits: liveAccruingUnits.toString(),
-      liveAccruingYieldDisplay: PrecisionMath.formatFromUnits(liveAccruingUnits, pos.decimals, true),
-      dailyEstimatedYieldUnits: dailyEstUnits.toString(),
-      dailyEstimatedYieldDisplay: PrecisionMath.formatFromUnits(dailyEstUnits, pos.decimals, true),
-      isMatured,
-      canClaim: pos.status !== "REDEEMED" && accruedUnits > 0n,
-      canRedeem: pos.status !== "REDEEMED" && principalUnits > 0n && (isMatured || Boolean(vault?.earlyRedeemAllowed))
-    };
-  }
-  getUserSummary(userId) {
-    this.ensureDefaultVaults();
+  computeMasterMetrics(master) {
+    const usdtRate = pnlService.getLiveUsdtIdrRate();
     const now = Date.now();
-    this.runDailyYieldSettlement(now);
-    const vaults = this.listPublicVaults();
-    const positions = Array.from(db.earnPositions.values()).filter((p) => p.userId === userId).sort((a, b) => b.startedAt - a.startedAt).map((p) => this.enrichPosition(p, now));
-    const activePositions = positions.filter((p) => p.status !== "REDEEMED");
-    let totalUserStakedUsd = 0;
-    let totalUserStakedIdr = 0;
-    let totalUserClaimableUsd = 0;
-    let totalUserEarnedUsd = 0;
-    let weightedApyNumerator = 0;
-    for (const p of activePositions) {
-      totalUserStakedUsd += p.principalUsd;
-      totalUserStakedIdr += p.principalIdr;
-      weightedApyNumerator += p.principalUsd * p.apyPct;
-      totalUserClaimableUsd += this.unitsToUsdIdr(BigInt(p.accruedYieldUnits), p.decimals, p.asset).usd;
-    }
-    for (const p of positions) {
-      totalUserEarnedUsd += this.unitsToUsdIdr(BigInt(p.totalYieldEarnedUnits), p.decimals, p.asset).usd;
-    }
-    const avgApyPct = totalUserStakedUsd > 0 ? Math.round(weightedApyNumerator / totalUserStakedUsd * 100) / 100 : 0;
-    const walletBalances = {};
-    for (const v of vaults.vaults) {
-      if (walletBalances[v.asset]) continue;
-      const acc = db.getAccount(userId, v.asset);
-      const avail = acc ? BigInt(acc.balanceAvailable) : 0n;
-      walletBalances[v.asset] = {
-        availableUnits: avail.toString(),
-        availableDisplay: PrecisionMath.formatFromUnits(avail, v.decimals, true),
-        decimals: v.decimals
-      };
-    }
-    const payouts = db.earnPayouts.filter((r) => r.userId === userId).sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map((r) => ({
-      ...r,
-      amountDisplay: PrecisionMath.formatFromUnits(BigInt(r.amountUnits || "0"), r.decimals, true),
-      apyPct: r.apyBps / 100
-    }));
-    return {
-      ...vaults,
-      walletBalances,
-      portfolio: {
-        activePositionsCount: activePositions.length,
-        totalStakedUsd: Math.round(totalUserStakedUsd * 100) / 100,
-        totalStakedIdr: Math.round(totalUserStakedIdr),
-        totalClaimableUsd: Math.round(totalUserClaimableUsd * 100) / 100,
-        totalYieldEarnedUsd: Math.round(totalUserEarnedUsd * 100) / 100,
-        weightedAvgApyPct: avgApyPct
-      },
-      positions,
-      payouts
-    };
-  }
-  /**
-   * Subscribes user principal into a vault using atomic double-entry custody transfer.
-   */
-  subscribeToVault(params) {
-    this.ensureDefaultVaults();
-    const { userId, vaultId, amount, autoCompound, idempotencyKey } = params;
-    const user = db.users.get(userId);
-    if (!user) throw new Error("Akun pengguna tidak ditemukan");
-    if (user.status === "frozen" || user.status === "suspended") {
-      throw new Error("Akun Anda dibatasi/dibekukan. Subscription Earn tidak diizinkan.");
-    }
-    const vault = db.earnVaults.get(vaultId);
-    if (!vault) throw new Error("Vault Earn tidak ditemukan");
-    if (vault.status !== "ACTIVE") {
-      throw new Error(`Vault ${vault.name} sedang tidak aktif (${vault.status})`);
-    }
-    const assetInfo = this.resolveAssetInfo(vault.asset);
-    if (assetInfo.status !== "ACTIVE") {
-      throw new Error(`Aset ${vault.asset} tidak berstatus ACTIVE untuk staking`);
-    }
-    if (idempotencyKey) {
-      for (const existing of db.earnPositions.values()) {
-        if (existing.userId === userId && existing.idempotencyKey === idempotencyKey) {
-          return this.enrichPosition(existing);
+    const cut30d = now - 30 * 864e5;
+    const cut90d = now - 90 * 864e5;
+    const masterTrades = db.trades.filter((t) => t.makerUserId === master.userId || t.takerUserId === master.userId).slice().sort((a, b) => a.createdAt - b.createdAt);
+    const inv = /* @__PURE__ */ new Map();
+    let cumulativePnlUsdt = 0;
+    let pnl30dUsdt = 0;
+    let pnl90dUsdt = 0;
+    let wins = 0;
+    let losses = 0;
+    let peakEq = master.initialEquityUsdt || 25e3;
+    let maxDrawdownPct = 0;
+    const recentPairsSet = /* @__PURE__ */ new Set();
+    for (const t of masterTrades) {
+      recentPairsSet.add(t.pairId.replace("-", "/"));
+      const isBuyer = t.takerUserId === master.userId && t.takerSide === "BUY" || t.makerUserId === master.userId && t.takerSide === "SELL";
+      const isTaker = t.takerUserId === master.userId;
+      const pair = db.tradingPairs.get(t.pairId);
+      const quoteCurr = pair?.quoteCurrency || (t.pairId.endsWith("-USDT") ? "USDT" : "IDR");
+      const baseCurr = pair?.baseCurrency || t.pairId.split("-")[0];
+      const baseDec = pair?.baseDecimals ?? getCurrencyDecimalsServer(baseCurr);
+      const quoteDec = pair?.quoteDecimals ?? (quoteCurr === "IDR" ? 2 : 6);
+      const qtyNum = Number(BigInt(t.quantity)) / 10 ** baseDec;
+      const quoteNum = Number(BigInt(t.quoteVolume)) / 10 ** quoteDec;
+      const feeUnits = isTaker ? BigInt(t.takerFee || "0") : BigInt(t.makerFee || "0");
+      const feeNum = Number(feeUnits) / 10 ** quoteDec;
+      const valUsdt = quoteCurr === "USDT" ? quoteNum : quoteNum / usdtRate;
+      const feeUsdt = quoteCurr === "USDT" ? feeNum : feeNum / usdtRate;
+      const slot = inv.get(baseCurr) || { qty: 0, costUsdt: 0 };
+      if (isBuyer) {
+        slot.qty += qtyNum;
+        slot.costUsdt += valUsdt + feeUsdt;
+        inv.set(baseCurr, slot);
+      } else {
+        let tradePnlUsdt = -feeUsdt;
+        if (slot.qty > 0) {
+          const ratio = Math.min(1, qtyNum / slot.qty);
+          const matchedFraction = qtyNum > slot.qty ? slot.qty / qtyNum : 1;
+          const soldCost = slot.costUsdt * ratio;
+          tradePnlUsdt = valUsdt * matchedFraction - feeUsdt - soldCost;
+          slot.qty = Math.max(0, slot.qty - qtyNum);
+          slot.costUsdt = Math.max(0, slot.costUsdt - soldCost);
+          inv.set(baseCurr, slot);
+        }
+        cumulativePnlUsdt += tradePnlUsdt;
+        if (t.createdAt >= cut30d) pnl30dUsdt += tradePnlUsdt;
+        if (t.createdAt >= cut90d) pnl90dUsdt += tradePnlUsdt;
+        if (tradePnlUsdt > 0) wins++;
+        else if (tradePnlUsdt < 0) losses++;
+        const eq = (master.initialEquityUsdt || 25e3) + cumulativePnlUsdt;
+        if (eq > peakEq) peakEq = eq;
+        if (peakEq > 0) {
+          const dd = (peakEq - eq) / peakEq * 100;
+          if (dd > maxDrawdownPct) maxDrawdownPct = dd;
         }
       }
     }
-    const amountUnits = PrecisionMath.parseToUnits(String(amount).trim(), assetInfo.decimals);
+    const activeRelationships = Array.from(db.copyRelationships.values()).filter(
+      (r) => r.masterId === master.id && r.status !== "STOPPED"
+    );
+    let followersAumUsdt = 0;
+    for (const rel of activeRelationships) {
+      const val = this.getSleeveValuationInAllocCurrency(rel, usdtRate);
+      if (rel.allocationCurrency === "IDR") {
+        followersAumUsdt += Number(val.totalValueUnits) / 100 / usdtRate;
+      } else {
+        followersAumUsdt += Number(val.totalValueUnits) / 1e6;
+      }
+    }
+    let masterSelfEquityUsdt = 0;
+    const masterAccs = db.getUserAccounts(master.userId);
+    for (const acc of masterAccs) {
+      const dec = getCurrencyDecimalsServer(acc.currency);
+      const total = Number(BigInt(acc.balanceAvailable) + BigInt(acc.balanceLocked)) / 10 ** dec;
+      if (total <= 0) continue;
+      if (acc.currency === "USDT") {
+        masterSelfEquityUsdt += total;
+      } else if (acc.currency === "IDR") {
+        masterSelfEquityUsdt += total / usdtRate;
+      } else {
+        const p = pnlService.resolveRealAssetPrice(acc.currency, usdtRate);
+        masterSelfEquityUsdt += total * p.priceUsdt;
+      }
+    }
+    const totalAumUsdt = followersAumUsdt > 0 ? followersAumUsdt + masterSelfEquityUsdt : masterSelfEquityUsdt;
+    const totalAumIdr = totalAumUsdt * usdtRate;
+    const eqBase = master.initialEquityUsdt > 0 ? master.initialEquityUsdt : 1e4;
+    const roi30d = Number((pnl30dUsdt / eqBase * 100).toFixed(2));
+    const roi90d = Number((pnl90dUsdt / eqBase * 100).toFixed(2));
+    const winRate = wins + losses > 0 ? Number((wins / (wins + losses) * 100).toFixed(1)) : 0;
+    const activeDays = Math.max(1, Math.floor((now - master.createdAt) / 864e5));
+    const formatAum = totalAumUsdt >= 1e6 ? `$${(totalAumUsdt / 1e6).toFixed(2)}M` : totalAumUsdt >= 1e3 ? `$${(totalAumUsdt / 1e3).toFixed(1)}K` : `$${totalAumUsdt.toFixed(0)}`;
+    const recentPairs = recentPairsSet.size > 0 ? Array.from(recentPairsSet).slice(0, 4) : master.supportedPairs.map((p) => p.replace("-", "/"));
+    return {
+      ...master,
+      asset: master.primaryPair.replace("-", "/"),
+      profitSharePct: Number((master.profitShareBps / 100).toFixed(2)),
+      roi30d,
+      roi90d,
+      winRate,
+      maxDrawdown: Number(maxDrawdownPct.toFixed(2)),
+      aumUsdt: Number(totalAumUsdt.toFixed(2)),
+      aumIdr: Math.round(totalAumIdr),
+      aum: formatAum,
+      followers: activeRelationships.length,
+      activeDays,
+      totalTrades: masterTrades.length,
+      recentPairs
+    };
+  }
+  listPublicMasters() {
+    this.ensureDefaultMasters();
+    return Array.from(db.copyMasters.values()).filter((m) => m.status === "APPROVED").map((m) => this.computeMasterMetrics(m));
+  }
+  listAdminMasters() {
+    this.ensureDefaultMasters();
+    return Array.from(db.copyMasters.values()).map((m) => this.computeMasterMetrics(m));
+  }
+  getMasterDetail(masterId) {
+    this.ensureDefaultMasters();
+    const master = db.copyMasters.get(masterId);
+    if (!master) {
+      throw new Error(`Master trader ${masterId} tidak ditemukan.`);
+    }
+    const enriched = this.computeMasterMetrics(master);
+    const recentTrades = db.trades.filter((t) => t.makerUserId === master.userId || t.takerUserId === master.userId).slice(-15).reverse().map((t) => {
+      const pair = db.tradingPairs.get(t.pairId);
+      const quoteCurr = pair?.quoteCurrency || "IDR";
+      const baseDec = pair?.baseDecimals ?? 8;
+      const quoteDec = pair?.quoteDecimals ?? 2;
+      const side = t.takerUserId === master.userId ? t.takerSide : t.takerSide === "BUY" ? "SELL" : "BUY";
+      return {
+        id: t.id,
+        pairId: t.pairId,
+        side,
+        price: quoteCurr === "IDR" ? PrecisionMath.formatIDRDisplay(BigInt(t.price)) : `${PrecisionMath.formatFromUnits(BigInt(t.price), quoteDec, true)} USDT`,
+        quantity: `${PrecisionMath.formatFromUnits(BigInt(t.quantity), baseDec, true)} ${pair?.baseCurrency || ""}`,
+        quoteVolume: quoteCurr === "IDR" ? PrecisionMath.formatIDRDisplay(BigInt(t.quoteVolume)) : `${PrecisionMath.formatFromUnits(BigInt(t.quoteVolume), quoteDec, true)} USDT`,
+        createdAt: t.createdAt
+      };
+    });
+    return {
+      master: enriched,
+      recentTrades
+    };
+  }
+  getUserCopyRelationships(userId) {
+    const usdtRate = pnlService.getLiveUsdtIdrRate();
+    const rels = Array.from(db.copyRelationships.values()).filter((r) => r.followerUserId === userId).sort((a, b) => b.startedAt - a.startedAt);
+    return rels.map((rel) => {
+      const master = db.copyMasters.get(rel.masterId);
+      const allocDec = rel.allocationCurrency === "IDR" ? 2 : 6;
+      const valuation = this.getSleeveValuationInAllocCurrency(rel, usdtRate);
+      const allocUnitsBig = BigInt(rel.allocatedUnits || "0");
+      const netPnlUnits = valuation.totalValueUnits - allocUnitsBig;
+      const allocNum = Number(allocUnitsBig) / 10 ** allocDec;
+      const netPnlNum = Number(netPnlUnits) / 10 ** allocDec;
+      const pnlPct = allocNum > 0 ? Number((netPnlNum / allocNum * 100).toFixed(2)) : 0;
+      const mirroredOrders = db.copyMirroredOrders.filter((o) => o.relationshipId === rel.id).slice(-20).reverse().map((o) => {
+        const pair = db.tradingPairs.get(o.pairId);
+        const qDec = pair?.quoteDecimals ?? 2;
+        const bDec = pair?.baseDecimals ?? 8;
+        const qCurr = pair?.quoteCurrency || "IDR";
+        return {
+          ...o,
+          priceDisplay: qCurr === "IDR" ? PrecisionMath.formatIDRDisplay(BigInt(o.executionPriceUnits)) : `${PrecisionMath.formatFromUnits(BigInt(o.executionPriceUnits), qDec, true)} USDT`,
+          qtyDisplay: `${PrecisionMath.formatFromUnits(BigInt(o.executedQtyUnits), bDec, true)} ${pair?.baseCurrency || ""}`
+        };
+      });
+      return {
+        id: rel.id,
+        masterId: rel.masterId,
+        traderName: master?.name || "Master Trader",
+        handle: master?.handle || "@master",
+        badge: master?.badge || "MASTER",
+        primaryPair: master?.primaryPair || "BTC-IDR",
+        profitSharePct: master ? Number((master.profitShareBps / 100).toFixed(2)) : 10,
+        status: rel.status,
+        allocationCurrency: rel.allocationCurrency,
+        allocatedUnits: rel.allocatedUnits,
+        allocatedDisplay: PrecisionMath.formatFromUnits(allocUnitsBig, allocDec, false),
+        currentValueUnits: valuation.totalValueUnits.toString(),
+        currentValueDisplay: PrecisionMath.formatFromUnits(valuation.totalValueUnits, allocDec, false),
+        availableSleeveUnits: rel.availableSleeveUnits,
+        availableSleeveDisplay: PrecisionMath.formatFromUnits(valuation.availableUnits, allocDec, false),
+        netPnlUnits: netPnlUnits.toString(),
+        netPnlNum: Number(netPnlNum.toFixed(rel.allocationCurrency === "IDR" ? 0 : 2)),
+        pnlPct,
+        realizedPnlUnits: rel.realizedPnlUnits,
+        profitSharePaidUnits: rel.profitSharePaidUnits,
+        stopLossPct: rel.stopLossPct,
+        takeProfitPct: rel.takeProfitPct,
+        maxPerTradePct: rel.maxPerTradePct,
+        mirroredTradesCount: rel.mirroredTradesCount,
+        stopReason: rel.stopReason,
+        startedAt: rel.startedAt,
+        stoppedAt: rel.stoppedAt,
+        positions: valuation.positions,
+        mirroredOrders
+      };
+    });
+  }
+  followMaster(followerUserId, payload) {
+    this.ensureDefaultMasters();
+    const masterId = String(payload.masterId || "").trim();
+    const master = db.copyMasters.get(masterId);
+    if (!master) {
+      throw new Error("Master trader tidak ditemukan.");
+    }
+    if (master.status !== "APPROVED") {
+      throw new Error("Master trader sedang tidak aktif (belum disetujui atau dijeda).");
+    }
+    if (master.userId === followerUserId) {
+      throw new Error("Tidak dapat menyalin akun trading Anda sendiri.");
+    }
+    const activeFollowers = Array.from(db.copyRelationships.values()).filter(
+      (r) => r.masterId === master.id && r.status !== "STOPPED"
+    );
+    if (activeFollowers.some((r) => r.followerUserId === followerUserId)) {
+      throw new Error(`Anda sudah memiliki kontrak copy aktif untuk ${master.name}. Kelola atau hentikan terlebih dahulu di tab Copy Saya.`);
+    }
+    if (activeFollowers.length >= master.maxFollowers) {
+      throw new Error(`Kapasitas pengikut ${master.name} sudah penuh (${master.maxFollowers}).`);
+    }
+    const currency = payload.allocationCurrency === "IDR" ? "IDR" : "USDT";
+    const dec = currency === "IDR" ? 2 : 6;
+    const amountStr = String(payload.amount || "").trim();
+    const amountNum = Number(amountStr);
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      throw new Error("Nominal alokasi copy trading tidak valid.");
+    }
+    const minReq = currency === "IDR" ? master.minCopyIdr : master.minCopyUsdt;
+    if (amountNum < minReq) {
+      throw new Error(
+        currency === "IDR" ? `Minimal modal copy trading untuk ${master.name} adalah Rp ${minReq.toLocaleString("id-ID")}.` : `Minimal modal copy trading untuk ${master.name} adalah ${minReq} USDT.`
+      );
+    }
+    const stopLossPct = Math.min(95, Math.max(1, Number(payload.stopLossPct ?? 15) || 15));
+    const takeProfitPct = Math.min(1e3, Math.max(1, Number(payload.takeProfitPct ?? 50) || 50));
+    const maxPerTradePct = Math.min(100, Math.max(5, Number(payload.maxPerTradePct ?? 25) || 25));
+    const amountUnits = PrecisionMath.parseToUnits(amountStr, dec);
     if (amountUnits <= 0n) {
-      throw new Error("Jumlah stake harus lebih besar dari 0");
+      throw new Error("Nominal alokasi harus lebih besar dari 0.");
     }
-    const minUnits = BigInt(vault.minStakeUnits || "0");
-    if (amountUnits < minUnits) {
-      throw new Error(
-        `Minimum stake untuk vault ini adalah ${PrecisionMath.formatFromUnits(minUnits, assetInfo.decimals, true)} ${vault.asset}`
-      );
-    }
-    const maxUnits = BigInt(vault.maxStakeUnits || "0");
-    if (maxUnits > 0n && amountUnits > maxUnits) {
-      throw new Error(
-        `Maksimum stake per transaksi adalah ${PrecisionMath.formatFromUnits(maxUnits, assetInfo.decimals, true)} ${vault.asset}`
-      );
-    }
-    const liveStats = this.getVaultLiveStats(vault.id);
-    const totalCapUnits = BigInt(vault.totalCapUnits || "0");
-    if (totalCapUnits > 0n && liveStats.totalStakedUnits + amountUnits > totalCapUnits) {
-      const rem = totalCapUnits > liveStats.totalStakedUnits ? totalCapUnits - liveStats.totalStakedUnits : 0n;
-      throw new Error(
-        `Kuota kapasitas vault tidak mencukupi. Sisa kapasitas: ${PrecisionMath.formatFromUnits(rem, assetInfo.decimals, true)} ${vault.asset}`
-      );
-    }
-    const userAcc = db.getAccount(userId, vault.asset);
-    const availUnits = userAcc ? BigInt(userAcc.balanceAvailable) : 0n;
-    if (!userAcc || availUnits < amountUnits) {
-      throw new Error(
-        `Saldo ${vault.asset} tersedia tidak mencukupi. Tersedia: ${PrecisionMath.formatFromUnits(availUnits, assetInfo.decimals, true)} ${vault.asset}`
-      );
-    }
-    const custodyAcc = db.createOrGetAccount(SYSTEM_EARN_CUSTODY_ID, vault.asset);
-    const positionId = `earn-pos-${crypto17.randomUUID().slice(0, 12)}`;
-    const now = Date.now();
-    const journalKey = idempotencyKey ? `earn-stake:${userId}:${idempotencyKey}` : `earn-stake:${positionId}`;
-    const { journal } = LedgerService.executeJournal({
-      idempotencyKey: journalKey,
-      txType: "EARN_STAKE",
-      referenceId: positionId,
-      description: `Earn Stake ${PrecisionMath.formatFromUnits(amountUnits, assetInfo.decimals, true)} ${vault.asset} into ${vault.name}`,
+    const followerAcc = db.createOrGetAccount(followerUserId, currency);
+    const custodyAcc = db.createOrGetAccount(SYSTEM_COPY_CUSTODY_ID, currency);
+    const relId = `copy-${crypto18.randomUUID().slice(0, 12)}`;
+    LedgerService.executeJournal({
+      idempotencyKey: `copy-alloc-${relId}`,
+      txType: "COPY_TRADE_ALLOC",
+      referenceId: relId,
+      description: `Alokasi modal Copy Trading ke ${master.name} (${amountStr} ${currency})`,
       entries: [
-        { accountId: userAcc.id, entryType: "DEBIT", amount: amountUnits },
+        { accountId: followerAcc.id, entryType: "DEBIT", amount: amountUnits },
         { accountId: custodyAcc.id, entryType: "CREDIT", amount: amountUnits }
       ]
     });
-    const position = {
-      id: positionId,
-      userId,
-      vaultId: vault.id,
-      asset: vault.asset,
-      decimals: assetInfo.decimals,
-      principalUnits: amountUnits.toString(),
-      initialPrincipalUnits: amountUnits.toString(),
-      apyBps: vault.apyBps,
-      durationDays: vault.durationDays,
-      autoCompound: vault.autoCompoundSupported ? Boolean(autoCompound) : false,
+    const now = Date.now();
+    const relationship = {
+      id: relId,
+      followerUserId,
+      masterId: master.id,
       status: "ACTIVE",
-      accruedYieldUnits: "0",
-      claimedYieldUnits: "0",
-      totalYieldEarnedUnits: "0",
-      lastSettlementDayIndex: Math.floor(now / MS_PER_DAY),
-      lastAccruedAt: now,
+      allocationCurrency: currency,
+      allocatedUnits: amountUnits.toString(),
+      availableSleeveUnits: amountUnits.toString(),
+      heldBaseBySymbol: {},
+      costBasisBySymbol: {},
+      highWaterMarkUnits: amountUnits.toString(),
+      realizedPnlUnits: "0",
+      profitSharePaidUnits: "0",
+      stopLossPct,
+      takeProfitPct,
+      maxPerTradePct,
+      mirroredTradesCount: 0,
       startedAt: now,
-      maturesAt: vault.durationDays > 0 ? now + vault.durationDays * MS_PER_DAY : null,
-      stakeJournalId: journal.id,
-      idempotencyKey,
       updatedAt: now
     };
-    db.earnPositions.set(position.id, position);
+    db.copyRelationships.set(relId, relationship);
     db.auditLogs.push({
-      id: crypto17.randomUUID(),
-      actorId: userId,
-      action: "EARN_POSITION_CREATED",
-      resource: `earn_pos:${position.id}`,
-      details: `User ${user.email} staked ${PrecisionMath.formatFromUnits(amountUnits, assetInfo.decimals, true)} ${vault.asset} in ${vault.id} (APY ${vault.apyBps / 100}%, Journal ${journal.id})`,
+      id: crypto18.randomUUID(),
+      actorId: followerUserId,
+      action: "COPY_TRADING_FOLLOWED",
+      resource: `copy:${relId}`,
+      details: `Memulai copy trading ${master.name} dengan modal ${amountStr} ${currency} (SL ${stopLossPct}%, TP ${takeProfitPct}%)`,
       createdAt: now
     });
-    db.scheduleSave();
-    return this.enrichPosition(position, now);
+    db.saveToDisk();
+    return relationship;
+  }
+  pauseCopy(relationshipId, userId) {
+    const rel = db.copyRelationships.get(relationshipId);
+    if (!rel || rel.followerUserId !== userId) {
+      throw new Error("Kontrak copy trading tidak ditemukan.");
+    }
+    if (rel.status === "STOPPED") {
+      throw new Error("Kontrak copy trading sudah dihentikan permanen.");
+    }
+    rel.status = "PAUSED";
+    rel.updatedAt = Date.now();
+    db.copyRelationships.set(rel.id, rel);
+    db.saveToDisk();
+    return rel;
+  }
+  resumeCopy(relationshipId, userId) {
+    const rel = db.copyRelationships.get(relationshipId);
+    if (!rel || rel.followerUserId !== userId) {
+      throw new Error("Kontrak copy trading tidak ditemukan.");
+    }
+    if (rel.status === "STOPPED") {
+      throw new Error("Kontrak copy trading sudah dihentikan permanen.");
+    }
+    rel.status = "ACTIVE";
+    rel.updatedAt = Date.now();
+    db.copyRelationships.set(rel.id, rel);
+    db.saveToDisk();
+    return rel;
   }
   /**
-   * Distributes daily UTC yield across eligible positions.
-   * Safe & idempotent: duplicate runs on the same day index never double-credit.
+   * Close all held base assets at live market price, calculate High-Water Mark profit share,
+   * settle exact net delta with SYSTEM_TREASURY_ID, pay master fee, and return net capital to follower Spot wallet.
    */
-  runDailyYieldSettlement(nowMs = Date.now(), options) {
-    this.ensureDefaultVaults();
-    const currentDayIndex = Math.floor(nowMs / MS_PER_DAY);
-    let settledPositions = 0;
-    let payoutsCreated = 0;
-    let autoCompoundedCount = 0;
-    for (const pos of db.earnPositions.values()) {
-      if (pos.status === "REDEEMED") continue;
-      const vault = db.earnVaults.get(pos.vaultId);
-      const effectiveApyBps = vault && vault.durationDays === 0 ? vault.apyBps : pos.apyBps;
-      let principalUnits = BigInt(pos.principalUnits || "0");
-      if (principalUnits <= 0n) continue;
-      const maturityDayIndex = pos.maturesAt !== null ? Math.floor(pos.maturesAt / MS_PER_DAY) : currentDayIndex;
-      const targetDayIndex = options?.forceCycle ? pos.lastSettlementDayIndex + 1 : Math.min(currentDayIndex, maturityDayIndex);
-      let positionUpdated = false;
-      if (targetDayIndex > pos.lastSettlementDayIndex) {
-        const startDay = pos.lastSettlementDayIndex + 1;
-        const endDay = Math.min(targetDayIndex, startDay + 365);
-        for (let dayIdx = startDay; dayIdx <= endDay; dayIdx++) {
-          const dailyYield = this.calculateDailyYieldUnits(principalUnits, effectiveApyBps);
-          if (dailyYield <= 0n) {
-            pos.lastSettlementDayIndex = dayIdx;
-            pos.lastAccruedAt = nowMs;
-            positionUpdated = true;
-            continue;
-          }
-          if (pos.autoCompound && vault?.autoCompoundSupported) {
-            const custodyAcc = db.createOrGetAccount(SYSTEM_EARN_CUSTODY_ID, pos.asset);
-            const idemKey = `earn-settle:${pos.id}:day:${dayIdx}`;
-            const alreadySettled = db.journalIdempotencyIndex.has(idemKey);
-            if (!alreadySettled) {
-              const funding = this.buildYieldFundingDebits(pos.asset, dailyYield);
-              const { journal } = LedgerService.executeJournal({
-                idempotencyKey: idemKey,
-                txType: "EARN_YIELD",
-                referenceId: pos.id,
-                description: `Earn Auto-Compound Yield Day #${dayIdx} for ${pos.id} (${pos.asset}) [${funding.fundingSource}]`,
-                entries: [
-                  ...funding.entries,
-                  { accountId: custodyAcc.id, entryType: "CREDIT", amount: dailyYield }
-                ]
-              });
-              principalUnits += dailyYield;
-              pos.principalUnits = principalUnits.toString();
-              pos.totalYieldEarnedUnits = (BigInt(pos.totalYieldEarnedUnits || "0") + dailyYield).toString();
-              db.earnPayouts.push({
-                id: `earn-pay-${crypto17.randomUUID().slice(0, 12)}`,
-                userId: pos.userId,
-                positionId: pos.id,
-                vaultId: pos.vaultId,
-                asset: pos.asset,
-                decimals: pos.decimals,
-                payoutType: "AUTO_COMPOUND",
-                amountUnits: dailyYield.toString(),
-                apyBps: effectiveApyBps,
-                settlementDayIndex: dayIdx,
-                journalId: journal.id,
-                fundingSource: funding.fundingSource,
-                feeFundedUnits: funding.feeFundedUnits.toString(),
-                treasuryFundedUnits: funding.treasuryFundedUnits.toString(),
-                createdAt: nowMs
-              });
-              payoutsCreated += 1;
-              autoCompoundedCount += 1;
-            }
-          } else {
-            const payoutKey = `earn-accrual:${pos.id}:day:${dayIdx}`;
-            const alreadyRecorded = db.earnPayouts.some(
-              (p) => p.positionId === pos.id && p.payoutType === "DAILY_SETTLEMENT" && p.settlementDayIndex === dayIdx
-            );
-            if (!alreadyRecorded) {
-              pos.accruedYieldUnits = (BigInt(pos.accruedYieldUnits || "0") + dailyYield).toString();
-              pos.totalYieldEarnedUnits = (BigInt(pos.totalYieldEarnedUnits || "0") + dailyYield).toString();
-              db.earnPayouts.push({
-                id: `earn-pay-${crypto17.randomUUID().slice(0, 12)}`,
-                userId: pos.userId,
-                positionId: pos.id,
-                vaultId: pos.vaultId,
-                asset: pos.asset,
-                decimals: pos.decimals,
-                payoutType: "DAILY_SETTLEMENT",
-                amountUnits: dailyYield.toString(),
-                apyBps: effectiveApyBps,
-                settlementDayIndex: dayIdx,
-                journalId: payoutKey,
-                fundingSource: "ACCRUAL_LEDGER",
-                feeFundedUnits: "0",
-                treasuryFundedUnits: "0",
-                createdAt: nowMs
-              });
-              payoutsCreated += 1;
-            }
-          }
-          pos.lastSettlementDayIndex = dayIdx;
-          pos.lastAccruedAt = nowMs;
-          positionUpdated = true;
+  stopCopy(relationshipId, userId, reason = "Dihentikan oleh pengguna") {
+    const rel = db.copyRelationships.get(relationshipId);
+    if (!rel || rel.followerUserId !== userId && userId !== "SYSTEM_GUARDRAIL") {
+      throw new Error("Kontrak copy trading tidak ditemukan.");
+    }
+    if (rel.status === "STOPPED") {
+      throw new Error("Kontrak copy trading ini sudah dihentikan sebelumnya.");
+    }
+    const master = db.copyMasters.get(rel.masterId);
+    const usdtRate = pnlService.getLiveUsdtIdrRate();
+    const allocCurr = rel.allocationCurrency;
+    const allocDec = allocCurr === "IDR" ? 2 : 6;
+    const now = Date.now();
+    let availableUnits = BigInt(rel.availableSleeveUnits || "0");
+    let realizedPnlUnits = BigInt(rel.realizedPnlUnits || "0");
+    for (const [sym, unitsStr] of Object.entries(rel.heldBaseBySymbol || {})) {
+      const qtyUnits = BigInt(unitsStr || "0");
+      if (qtyUnits <= 0n) continue;
+      const baseDec = getCurrencyDecimalsServer(sym);
+      const qtyNum = Number(qtyUnits) / 10 ** baseDec;
+      const priceInfo = pnlService.resolveRealAssetPrice(sym, usdtRate);
+      const unitPriceAlloc = allocCurr === "IDR" ? priceInfo.priceIdr : priceInfo.priceUsdt;
+      const slot = rel.costBasisBySymbol?.[sym];
+      const costUnits = BigInt(slot?.costUnits || "0");
+      const proceedsNum = unitPriceAlloc > 0 ? qtyNum * unitPriceAlloc : Number(costUnits) / 10 ** allocDec;
+      const proceedsUnits = BigInt(Math.max(0, Math.round(proceedsNum * 10 ** allocDec)));
+      const feeUnits = PrecisionMath.calculateFee(proceedsUnits, 20);
+      const netProceeds = proceedsUnits > feeUnits ? proceedsUnits - feeUnits : 0n;
+      if (feeUnits > 0n) {
+        const custodyAcc2 = db.createOrGetAccount(SYSTEM_COPY_CUSTODY_ID, allocCurr);
+        const feeAcc = db.createOrGetAccount(SYSTEM_FEE_ID, allocCurr);
+        if (BigInt(custodyAcc2.balanceAvailable) >= feeUnits) {
+          LedgerService.executeJournal({
+            idempotencyKey: `copy-liq-fee-${rel.id}-${sym}`,
+            txType: "FEE_COLLECTION",
+            referenceId: rel.id,
+            description: `Fee likuidasi penutupan Copy Trading ${sym}`,
+            entries: [
+              { accountId: custodyAcc2.id, entryType: "DEBIT", amount: feeUnits },
+              { accountId: feeAcc.id, entryType: "CREDIT", amount: feeUnits }
+            ]
+          });
         }
       }
-      if (pos.maturesAt !== null && nowMs >= pos.maturesAt && pos.status === "ACTIVE") {
-        pos.status = "MATURED";
-        positionUpdated = true;
-      }
-      if (positionUpdated) {
-        pos.updatedAt = nowMs;
-        db.earnPositions.set(pos.id, pos);
-        settledPositions += 1;
-      }
-    }
-    if (options?.actorId) {
-      db.auditLogs.push({
-        id: crypto17.randomUUID(),
-        actorId: options.actorId,
-        action: "EARN_YIELD_SETTLEMENT_RUN",
-        resource: "earn:yield-settlement",
-        details: `Yield settlement completed (${options.forceCycle ? "Manual Epoch" : "UTC Daily"}): ${settledPositions} positions updated, ${payoutsCreated} payouts (${autoCompoundedCount} auto-compounded).`,
-        createdAt: nowMs
-      });
-    }
-    if (settledPositions > 0 || options?.actorId) {
-      db.scheduleSave();
-    }
-    return { settledPositions, payoutsCreated, autoCompoundedCount };
-  }
-  /**
-   * Claims settled accrued yield to user's Spot account atomically.
-   */
-  claimPositionYield(params) {
-    const { userId, positionId } = params;
-    const pos = db.earnPositions.get(positionId);
-    if (!pos) throw new Error("Posisi Earn tidak ditemukan");
-    if (pos.userId !== userId) throw new Error("Anda tidak memiliki otorisasi atas posisi Earn ini");
-    if (pos.status === "REDEEMED") throw new Error("Posisi Earn ini sudah dicairkan");
-    const now = Date.now();
-    this.runDailyYieldSettlement(now);
-    const claimableUnits = BigInt(pos.accruedYieldUnits || "0");
-    if (claimableUnits <= 0n) {
-      throw new Error(
-        "Belum ada imbal hasil terselesaikan yang tersedia untuk diklaim. Distribusi imbal hasil dicatat setiap siklus harian UTC."
-      );
-    }
-    const vault = db.earnVaults.get(pos.vaultId);
-    const effectiveApyBps = vault && vault.durationDays === 0 ? vault.apyBps : pos.apyBps;
-    const userAcc = db.createOrGetAccount(userId, pos.asset);
-    const funding = this.buildYieldFundingDebits(pos.asset, claimableUnits);
-    const { journal } = LedgerService.executeJournal({
-      idempotencyKey: `earn-claim:${pos.id}:${pos.claimedYieldUnits}:${now}`,
-      txType: "EARN_YIELD",
-      referenceId: pos.id,
-      description: `Manual Yield Claim ${PrecisionMath.formatFromUnits(claimableUnits, pos.decimals, true)} ${pos.asset} from ${pos.id} [${funding.fundingSource}]`,
-      entries: [
-        ...funding.entries,
-        { accountId: userAcc.id, entryType: "CREDIT", amount: claimableUnits }
-      ]
-    });
-    pos.accruedYieldUnits = "0";
-    pos.claimedYieldUnits = (BigInt(pos.claimedYieldUnits || "0") + claimableUnits).toString();
-    pos.updatedAt = now;
-    db.earnPositions.set(pos.id, pos);
-    const payout = {
-      id: `earn-pay-${crypto17.randomUUID().slice(0, 12)}`,
-      userId,
-      positionId: pos.id,
-      vaultId: pos.vaultId,
-      asset: pos.asset,
-      decimals: pos.decimals,
-      payoutType: "MANUAL_CLAIM",
-      amountUnits: claimableUnits.toString(),
-      apyBps: effectiveApyBps,
-      journalId: journal.id,
-      fundingSource: funding.fundingSource,
-      feeFundedUnits: funding.feeFundedUnits.toString(),
-      treasuryFundedUnits: funding.treasuryFundedUnits.toString(),
-      createdAt: now
-    };
-    db.earnPayouts.push(payout);
-    db.auditLogs.push({
-      id: crypto17.randomUUID(),
-      actorId: userId,
-      action: "EARN_YIELD_CLAIMED",
-      resource: `earn_pos:${pos.id}`,
-      details: `Claimed ${PrecisionMath.formatFromUnits(claimableUnits, pos.decimals, true)} ${pos.asset} yield (${funding.fundingSource}: Fee Pool ${PrecisionMath.formatFromUnits(funding.feeFundedUnits, pos.decimals, true)}, Treasury ${PrecisionMath.formatFromUnits(funding.treasuryFundedUnits, pos.decimals, true)}, Journal ${journal.id})`,
-      createdAt: now
-    });
-    db.scheduleSave();
-    return {
-      payout,
-      position: this.enrichPosition(pos, now)
-    };
-  }
-  /**
-   * Redeems principal (partial for flexible, full for fixed/matured or early-exit).
-   */
-  redeemPosition(params) {
-    const { userId, positionId, amount, confirmEarlyRedeem } = params;
-    const pos = db.earnPositions.get(positionId);
-    if (!pos) throw new Error("Posisi Earn tidak ditemukan");
-    if (pos.userId !== userId) throw new Error("Anda tidak memiliki otorisasi atas posisi Earn ini");
-    if (pos.status === "REDEEMED") throw new Error("Posisi Earn sudah diredeem sebelumnya");
-    const now = Date.now();
-    this.runDailyYieldSettlement(now);
-    const vault = db.earnVaults.get(pos.vaultId);
-    const currentPrincipal = BigInt(pos.principalUnits || "0");
-    if (currentPrincipal <= 0n) throw new Error("Saldo pokok posisi kosong");
-    const isEarly = pos.maturesAt !== null && now < pos.maturesAt;
-    if (isEarly) {
-      if (!vault?.earlyRedeemAllowed) {
-        throw new Error(
-          `Posisi terkunci hingga jatuh tempo (${new Date(pos.maturesAt).toISOString()}) dan pencairan dini tidak diizinkan.`
-        );
-      }
-      if (!confirmEarlyRedeem) {
-        throw new Error(
-          `Konfirmasi pencairan dini diperlukan. Penalti ${((vault.earlyRedeemPenaltyBps || 0) / 100).toFixed(2)}% akan dikenakan.`
-        );
-      }
-    }
-    let redeemUnits = currentPrincipal;
-    if (amount !== void 0 && String(amount).trim() !== "") {
-      if (pos.durationDays > 0 || isEarly) {
-        throw new Error("Pencairan sebagian hanya tersedia untuk produk Flexible.");
-      }
-      redeemUnits = PrecisionMath.parseToUnits(String(amount).trim(), pos.decimals);
-      if (redeemUnits <= 0n || redeemUnits > currentPrincipal) {
-        throw new Error("Nominal pencairan tidak valid atau melebihi saldo posisi");
-      }
-      const remaining = currentPrincipal - redeemUnits;
-      const minUnits = BigInt(vault?.minStakeUnits || "0");
-      if (remaining > 0n && remaining < minUnits) {
-        throw new Error(
-          `Sisa pokok setelah pencairan sebagian harus minimal ${PrecisionMath.formatFromUnits(minUnits, pos.decimals, true)} ${pos.asset} atau cairkan penuh.`
-        );
-      }
-    }
-    const fullRedeem = redeemUnits === currentPrincipal;
-    const custodyAcc = db.createOrGetAccount(SYSTEM_EARN_CUSTODY_ID, pos.asset);
-    const userAcc = db.createOrGetAccount(userId, pos.asset);
-    const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, pos.asset);
-    const penaltyBps = isEarly ? vault?.earlyRedeemPenaltyBps || 0 : 0;
-    const penaltyUnits = penaltyBps > 0 ? PrecisionMath.calculateFee(redeemUnits, penaltyBps) : 0n;
-    const returnedPrincipalUnits = redeemUnits - penaltyUnits;
-    const entries = [
-      { accountId: custodyAcc.id, entryType: "DEBIT", amount: redeemUnits }
-    ];
-    if (returnedPrincipalUnits > 0n) {
-      entries.push({ accountId: userAcc.id, entryType: "CREDIT", amount: returnedPrincipalUnits });
-    }
-    if (penaltyUnits > 0n) {
-      entries.push({ accountId: treasuryAcc.id, entryType: "CREDIT", amount: penaltyUnits });
-    }
-    const { journal } = LedgerService.executeJournal({
-      idempotencyKey: `earn-redeem:${pos.id}:${currentPrincipal.toString()}:${redeemUnits.toString()}:${now}`,
-      txType: "EARN_REDEEM",
-      referenceId: pos.id,
-      description: `Earn Redemption ${PrecisionMath.formatFromUnits(returnedPrincipalUnits, pos.decimals, true)} ${pos.asset} from ${pos.id}${isEarly ? " (Early Redeem)" : ""}`,
-      entries
-    });
-    let settledYieldUnits = 0n;
-    if (isEarly) {
-      pos.accruedYieldUnits = "0";
-    } else if (fullRedeem && BigInt(pos.accruedYieldUnits || "0") > 0n) {
-      settledYieldUnits = BigInt(pos.accruedYieldUnits);
-      const yieldFunding = this.buildYieldFundingDebits(pos.asset, settledYieldUnits);
-      const { journal: yieldJournal } = LedgerService.executeJournal({
-        idempotencyKey: `earn-redeem-yield:${pos.id}:${now}`,
-        txType: "EARN_YIELD",
-        referenceId: pos.id,
-        description: `Final Yield Settlement on Redemption ${PrecisionMath.formatFromUnits(settledYieldUnits, pos.decimals, true)} ${pos.asset} [${yieldFunding.fundingSource}]`,
-        entries: [
-          ...yieldFunding.entries,
-          { accountId: userAcc.id, entryType: "CREDIT", amount: settledYieldUnits }
-        ]
-      });
-      pos.accruedYieldUnits = "0";
-      pos.claimedYieldUnits = (BigInt(pos.claimedYieldUnits || "0") + settledYieldUnits).toString();
-      db.earnPayouts.push({
-        id: `earn-pay-${crypto17.randomUUID().slice(0, 12)}`,
-        userId,
-        positionId: pos.id,
-        vaultId: pos.vaultId,
-        asset: pos.asset,
-        decimals: pos.decimals,
-        payoutType: "REDEMPTION_SETTLEMENT",
-        amountUnits: settledYieldUnits.toString(),
-        apyBps: vault && vault.durationDays === 0 ? vault.apyBps : pos.apyBps,
-        journalId: yieldJournal.id,
-        fundingSource: yieldFunding.fundingSource,
-        feeFundedUnits: yieldFunding.feeFundedUnits.toString(),
-        treasuryFundedUnits: yieldFunding.treasuryFundedUnits.toString(),
+      availableUnits += netProceeds;
+      realizedPnlUnits += netProceeds - costUnits;
+      db.copyMirroredOrders.push({
+        id: `cmo-${crypto18.randomUUID().slice(0, 12)}`,
+        relationshipId: rel.id,
+        masterId: rel.masterId,
+        followerUserId: rel.followerUserId,
+        masterTradeId: `close-${rel.id}-${sym}`,
+        pairId: `${sym}-${allocCurr}`,
+        side: "SELL",
+        executionPriceUnits: String(Math.round(unitPriceAlloc * 10 ** allocDec)),
+        executedQtyUnits: qtyUnits.toString(),
+        quoteVolumeUnits: proceedsUnits.toString(),
+        feeUnits: feeUnits.toString(),
+        realizedPnlUnits: (netProceeds - costUnits).toString(),
+        profitShareUnits: "0",
+        status: "FILLED",
+        note: `Likuidasi penutupan posisi (${reason})`,
         createdAt: now
       });
-    }
-    const remainingAfter = currentPrincipal - redeemUnits;
-    pos.principalUnits = remainingAfter.toString();
-    pos.updatedAt = now;
-    if (remainingAfter === 0n) {
-      pos.status = "REDEEMED";
-      pos.redeemedAt = now;
-      pos.redeemJournalId = journal.id;
-    }
-    db.earnPositions.set(pos.id, pos);
-    db.auditLogs.push({
-      id: crypto17.randomUUID(),
-      actorId: userId,
-      action: isEarly ? "EARN_POSITION_EARLY_REDEEMED" : "EARN_POSITION_REDEEMED",
-      resource: `earn_pos:${pos.id}`,
-      details: `Redeemed ${PrecisionMath.formatFromUnits(redeemUnits, pos.decimals, true)} ${pos.asset} (Returned ${PrecisionMath.formatFromUnits(returnedPrincipalUnits, pos.decimals, true)}, Penalty ${PrecisionMath.formatFromUnits(penaltyUnits, pos.decimals, true)}, Yield ${PrecisionMath.formatFromUnits(settledYieldUnits, pos.decimals, true)}, Journal ${journal.id})`,
-      createdAt: now
-    });
-    db.scheduleSave();
-    return {
-      position: this.enrichPosition(pos, now),
-      returnedPrincipalUnits: returnedPrincipalUnits.toString(),
-      penaltyUnits: penaltyUnits.toString(),
-      settledYieldUnits: settledYieldUnits.toString(),
-      earlyRedemption: isEarly
-    };
-  }
-  toggleAutoCompound(params) {
-    const { userId, positionId, autoCompound } = params;
-    const pos = db.earnPositions.get(positionId);
-    if (!pos) throw new Error("Posisi Earn tidak ditemukan");
-    if (pos.userId !== userId) throw new Error("Anda tidak memiliki otorisasi atas posisi Earn ini");
-    if (pos.status === "REDEEMED") throw new Error("Posisi Earn sudah dicairkan");
-    const vault = db.earnVaults.get(pos.vaultId);
-    if (autoCompound && !vault?.autoCompoundSupported) {
-      throw new Error("Vault ini tidak mendukung Auto-Compound");
-    }
-    pos.autoCompound = Boolean(autoCompound);
-    pos.updatedAt = Date.now();
-    db.earnPositions.set(pos.id, pos);
-    db.scheduleSave();
-    return this.enrichPosition(pos);
-  }
-  // ===========================================================================
-  // ADMIN CONSOLE CONTROLS
-  // ===========================================================================
-  createVault(input, adminId) {
-    this.ensureDefaultVaults();
-    const assetInfo = this.resolveAssetInfo(input.asset);
-    if (assetInfo.status !== "ACTIVE") {
-      throw new Error(`Aset ${assetInfo.symbol} harus berstatus ACTIVE sebelum dibuatkan Earn Vault`);
-    }
-    const name = String(input.name || "").trim();
-    if (name.length < 3 || name.length > 96) {
-      throw new Error("Nama vault harus antara 3 hingga 96 karakter");
-    }
-    const validTypes = ["FLEXIBLE", "FIXED", "STAKING", "LAUNCHPOOL"];
-    if (!validTypes.includes(input.type)) {
-      throw new Error("Tipe vault tidak valid");
-    }
-    const durationDays = Math.max(0, Math.floor(Number(input.durationDays) || 0));
-    if (input.type === "FLEXIBLE" && durationDays !== 0) {
-      throw new Error("Vault FLEXIBLE harus berdurasi 0 hari");
-    }
-    const apyBps = Math.round(Number(input.apyPct) * 100);
-    if (!Number.isFinite(apyBps) || apyBps < 0 || apyBps > 5e4) {
-      throw new Error("APY harus antara 0% hingga 500%");
-    }
-    const minStakeUnits = PrecisionMath.parseToUnits(String(input.minStakeTokens || "0"), assetInfo.decimals);
-    const maxStakeUnits = input.maxStakeTokens ? PrecisionMath.parseToUnits(String(input.maxStakeTokens), assetInfo.decimals) : 0n;
-    const totalCapUnits = PrecisionMath.parseToUnits(String(input.totalCapTokens || "0"), assetInfo.decimals);
-    if (minStakeUnits <= 0n) throw new Error("Minimum stake harus lebih besar dari 0");
-    if (maxStakeUnits > 0n && maxStakeUnits < minStakeUnits) {
-      throw new Error("Maksimum stake per transaksi tidak boleh lebih kecil dari minimum stake");
-    }
-    if (totalCapUnits <= 0n || totalCapUnits < minStakeUnits) {
-      throw new Error("Total kapasitas vault harus >= minimum stake");
-    }
-    const penaltyBps = Math.max(0, Math.min(2500, Math.round(Number(input.earlyRedeemPenaltyPct || 0) * 100)));
-    const slug = `${assetInfo.symbol.toLowerCase()}-${durationDays}d-${crypto17.randomBytes(2).toString("hex")}`;
-    const vaultId = input.id && /^[a-zA-Z0-9_-]{3,48}$/.test(input.id.trim()) ? input.id.trim().toLowerCase() : `vault-${slug}`;
-    if (db.earnVaults.has(vaultId)) {
-      throw new Error(`Vault ID ${vaultId} sudah terdaftar`);
-    }
-    const now = Date.now();
-    const vault = {
-      id: vaultId,
-      asset: assetInfo.symbol,
-      name,
-      type: input.type,
-      durationDays,
-      apyBps,
-      minStakeUnits: minStakeUnits.toString(),
-      maxStakeUnits: maxStakeUnits.toString(),
-      totalCapUnits: totalCapUnits.toString(),
-      earlyRedeemAllowed: input.earlyRedeemAllowed !== void 0 ? Boolean(input.earlyRedeemAllowed) : true,
-      earlyRedeemPenaltyBps: durationDays === 0 ? 0 : penaltyBps,
-      autoCompoundSupported: input.autoCompoundSupported !== void 0 ? Boolean(input.autoCompoundSupported) : durationDays === 0,
-      status: "ACTIVE",
-      isFeatured: Boolean(input.isFeatured),
-      custodyNote: String(input.custodyNote || "Segregated Institutional Earn Custody").trim(),
-      createdAt: now,
-      updatedAt: now
-    };
-    db.earnVaults.set(vault.id, vault);
-    db.auditLogs.push({
-      id: crypto17.randomUUID(),
-      actorId: adminId,
-      action: "EARN_VAULT_CREATED",
-      resource: `earn_vault:${vault.id}`,
-      details: `Created Earn Vault ${vault.id} (${vault.asset}, ${vault.type}, APY ${vault.apyBps / 100}%, Duration ${vault.durationDays}d, Cap ${PrecisionMath.formatFromUnits(totalCapUnits, assetInfo.decimals, true)} ${vault.asset})`,
-      createdAt: now
-    });
-    db.scheduleSave();
-    return this.enrichVault(vault);
-  }
-  updateVault(vaultId, patch, adminId) {
-    this.ensureDefaultVaults();
-    const vault = db.earnVaults.get(vaultId);
-    if (!vault) throw new Error("Staking pool / Earn vault tidak ditemukan");
-    const assetInfo = this.resolveAssetInfo(vault.asset);
-    const apyVal = patch.apyPct !== void 0 ? patch.apyPct : patch.apy;
-    if (apyVal !== void 0) {
-      const nextApyBps = Math.round(Number(apyVal) * 100);
-      if (!Number.isFinite(nextApyBps) || nextApyBps < 0 || nextApyBps > 5e4) {
-        throw new Error("APY tidak valid (0% - 500%)");
-      }
-      vault.apyBps = nextApyBps;
-    }
-    if (patch.status !== void 0) {
-      if (!["ACTIVE", "PAUSED", "CLOSED"].includes(patch.status)) {
-        throw new Error("Status vault tidak valid");
-      }
-      vault.status = patch.status;
-    }
-    if (patch.totalCapTokens !== void 0 && String(patch.totalCapTokens).trim() !== "") {
-      const capUnits = PrecisionMath.parseToUnits(String(patch.totalCapTokens), assetInfo.decimals);
-      if (capUnits <= 0n) throw new Error("Total kapasitas vault harus > 0");
-      vault.totalCapUnits = capUnits.toString();
-    }
-    if (patch.minStakeTokens !== void 0 && String(patch.minStakeTokens).trim() !== "") {
-      const minUnits = PrecisionMath.parseToUnits(String(patch.minStakeTokens), assetInfo.decimals);
-      if (minUnits <= 0n) throw new Error("Minimum stake harus > 0");
-      vault.minStakeUnits = minUnits.toString();
-    }
-    if (patch.maxStakeTokens !== void 0 && String(patch.maxStakeTokens).trim() !== "") {
-      const maxUnits = PrecisionMath.parseToUnits(String(patch.maxStakeTokens), assetInfo.decimals);
-      if (maxUnits < 0n) throw new Error("Maksimum stake tidak valid");
-      if (maxUnits > 0n && maxUnits < BigInt(vault.minStakeUnits)) {
-        throw new Error("Maksimum stake per transaksi tidak boleh lebih kecil dari minimum stake");
-      }
-      vault.maxStakeUnits = maxUnits.toString();
-    }
-    if (patch.earlyRedeemAllowed !== void 0) vault.earlyRedeemAllowed = Boolean(patch.earlyRedeemAllowed);
-    if (patch.earlyRedeemPenaltyPct !== void 0) {
-      vault.earlyRedeemPenaltyBps = Math.max(0, Math.min(2500, Math.round(Number(patch.earlyRedeemPenaltyPct) * 100)));
-    }
-    if (patch.autoCompoundSupported !== void 0) vault.autoCompoundSupported = Boolean(patch.autoCompoundSupported);
-    if (patch.isFeatured !== void 0) vault.isFeatured = Boolean(patch.isFeatured);
-    if (patch.name !== void 0 && patch.name.trim().length >= 3) vault.name = patch.name.trim();
-    if (patch.custodyNote !== void 0 && patch.custodyNote.trim().length >= 3) vault.custodyNote = patch.custodyNote.trim();
-    vault.updatedAt = Date.now();
-    db.earnVaults.set(vault.id, vault);
-    db.auditLogs.push({
-      id: crypto17.randomUUID(),
-      actorId: adminId,
-      action: "EARN_POOL_UPDATED",
-      resource: `earn_vault:${vault.id}`,
-      details: `Updated Earn Vault ${vault.id}: APY ${vault.apyBps / 100}%, Status ${vault.status}, Cap ${PrecisionMath.formatFromUnits(BigInt(vault.totalCapUnits), assetInfo.decimals, true)} ${vault.asset}`,
-      createdAt: vault.updatedAt
-    });
-    db.scheduleSave();
-    return this.enrichVault(vault);
-  }
-  listActiveAssetsForEarn() {
-    return Array.from(db.assets.values()).filter((a) => a.status === "ACTIVE").sort((a, b) => a.symbol.localeCompare(b.symbol)).map((a) => ({
-      symbol: a.symbol,
-      name: a.name,
-      decimals: a.decimals,
-      network: a.network,
-      logoUrl: a.logoUrl
-    }));
-  }
-  listAllPositions(limit = 100) {
-    const now = Date.now();
-    return Array.from(db.earnPositions.values()).sort((a, b) => b.startedAt - a.startedAt).slice(0, limit).map((pos) => {
-      const user = db.users.get(pos.userId);
-      return {
-        ...this.enrichPosition(pos, now),
-        userEmail: user?.email || pos.userId
-      };
-    });
-  }
-  listAdminPayouts(limit = 120) {
-    return [...db.earnPayouts].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit).map((row) => {
-      const user = db.users.get(row.userId);
-      const vault = db.earnVaults.get(row.vaultId);
-      return {
-        ...row,
-        amountDisplay: PrecisionMath.formatFromUnits(BigInt(row.amountUnits || "0"), row.decimals, true),
-        apyPct: row.apyBps / 100,
-        userEmail: user?.email || row.userId,
-        vaultName: vault?.name || row.vaultId
-      };
-    });
-  }
-  adminUnlockPosition(positionId, adminId, reason) {
-    const pos = db.earnPositions.get(positionId);
-    if (!pos) throw new Error("Posisi staking tidak ditemukan");
-    if (pos.status === "REDEEMED") throw new Error("Posisi sudah dicairkan sebelumnya");
-    const now = Date.now();
-    this.runDailyYieldSettlement(now);
-    pos.status = "MATURED";
-    pos.maturesAt = now;
-    pos.updatedAt = now;
-    db.earnPositions.set(pos.id, pos);
-    db.auditLogs.push({
-      id: crypto17.randomUUID(),
-      actorId: adminId,
-      action: "EARN_POSITION_UNLOCKED",
-      resource: `earn_pos:${pos.id}`,
-      details: `Admin unlocked fixed lockup for position ${pos.id} (${pos.asset}). Reason: ${String(reason || "Operational compliance unlock").trim()}`,
-      createdAt: now
-    });
-    db.scheduleSave();
-    const user = db.users.get(pos.userId);
-    return {
-      ...this.enrichPosition(pos, now),
-      userEmail: user?.email || pos.userId
-    };
-  }
-  /**
-   * Cryptographically verifies that SYSTEM_EARN_CUSTODY_ID ledger balances
-   * strictly equal the sum of active EarnPosition principals per asset.
-   */
-  getCustodySolvencyReport() {
-    const assetsSet = /* @__PURE__ */ new Set();
-    for (const v of db.earnVaults.values()) assetsSet.add(v.asset);
-    for (const p of db.earnPositions.values()) assetsSet.add(p.asset);
-    const rows = [];
-    let isFullySolvent = true;
-    for (const sym of Array.from(assetsSet).sort()) {
-      const assetInfo = this.resolveAssetInfo(sym);
-      const custodyAcc = db.getAccount(SYSTEM_EARN_CUSTODY_ID, sym);
-      const custodyUnits = custodyAcc ? BigInt(custodyAcc.balanceAvailable) + BigInt(custodyAcc.balanceLocked) : 0n;
-      let activePrincipalUnits = 0n;
-      let accruedLiabilityUnits = 0n;
-      for (const pos of db.earnPositions.values()) {
-        if (pos.asset !== sym || pos.status === "REDEEMED") continue;
-        activePrincipalUnits += BigInt(pos.principalUnits || "0");
-        accruedLiabilityUnits += BigInt(pos.accruedYieldUnits || "0");
-      }
-      const deltaUnits = custodyUnits - activePrincipalUnits;
-      const isBalanced = deltaUnits === 0n;
-      if (!isBalanced) isFullySolvent = false;
-      rows.push({
-        asset: sym,
-        decimals: assetInfo.decimals,
-        custodyLedgerUnits: custodyUnits.toString(),
-        custodyLedgerDisplay: PrecisionMath.formatFromUnits(custodyUnits, assetInfo.decimals, true),
-        activePrincipalUnits: activePrincipalUnits.toString(),
-        activePrincipalDisplay: PrecisionMath.formatFromUnits(activePrincipalUnits, assetInfo.decimals, true),
-        deltaUnits: deltaUnits.toString(),
-        accruedLiabilityUnits: accruedLiabilityUnits.toString(),
-        accruedLiabilityDisplay: PrecisionMath.formatFromUnits(accruedLiabilityUnits, assetInfo.decimals, true),
-        isBalanced
-      });
-    }
-    return {
-      isFullySolvent,
-      checkedAt: Date.now(),
-      assets: rows
-    };
-  }
-  resolveCurrencyDecimals(symbol) {
-    const upper = symbol.trim().toUpperCase();
-    for (const ast of db.assets.values()) {
-      if (ast.symbol.toUpperCase() === upper) return ast.decimals;
-    }
-    if (upper === "IDR") return 2;
-    if (upper === "USDT" || upper === "USDC") return 6;
-    return 8;
-  }
-  /**
-   * Computes complete live Exchange Fee Revenue across all user & MM transactions
-   * reconciled against Staking Earn yield claims & Treasury reserves.
-   */
-  getExchangeFeeAndEarnTreasuryStats() {
-    const now = Date.now();
-    const oneDayAgo = now - MS_PER_DAY;
-    const fxRateIdr = Math.max(1, fxConversionService.getCurrentRate().rate || 16350);
-    const resolveQuoteForPair = (pairId) => {
-      const pair = db.tradingPairs.get(pairId);
-      if (pair) {
-        return {
-          baseCurrency: pair.baseCurrency,
-          quoteCurrency: pair.quoteCurrency,
-          quoteDecimals: pair.quoteDecimals ?? this.resolveCurrencyDecimals(pair.quoteCurrency)
-        };
-      }
-      const parts = pairId.split("-");
-      const baseCurrency = parts[0] || pairId;
-      const quoteCurrency = parts[1] || "IDR";
-      return {
-        baseCurrency,
-        quoteCurrency,
-        quoteDecimals: this.resolveCurrencyDecimals(quoteCurrency)
-      };
-    };
-    const isDirectUser = (userId) => {
-      if (!userId || userId.startsWith("sys-")) return false;
-      const u = db.users.get(userId);
-      if (!u) return true;
-      const role = String(u.role || "USER").toUpperCase();
-      return role === "USER" || role === "COMPLIANCE";
-    };
-    const entriesByJournal = /* @__PURE__ */ new Map();
-    for (const entry of db.ledgerEntries) {
-      let arr = entriesByJournal.get(entry.journalId);
-      if (!arr) {
-        arr = [];
-        entriesByJournal.set(entry.journalId, arr);
-      }
-      arr.push(entry);
-    }
-    const currencyStats = /* @__PURE__ */ new Map();
-    const ensureCurr = (curr) => {
-      const key = curr.trim().toUpperCase();
-      let rec = currencyStats.get(key);
-      if (!rec) {
-        rec = {
-          feeEarnedUnits: 0n,
-          feeEarned24hUnits: 0n,
-          spotMakerUnits: 0n,
-          spotTakerUnits: 0n,
-          futuresUnits: 0n,
-          userDirectUnits: 0n,
-          mmBotUnits: 0n,
-          sweptUnits: 0n,
-          stakingClaimedUnits: 0n,
-          stakingClaimed24hUnits: 0n,
-          stakingFeeFundedUnits: 0n,
-          stakingTreasuryFundedUnits: 0n,
-          stakingPendingUnits: 0n
-        };
-        currencyStats.set(key, rec);
-      }
-      return rec;
-    };
-    for (const c of ["IDR", "USDT", "BTC", "ETH", "SOL"]) ensureCurr(c);
-    for (const v of db.earnVaults.values()) ensureCurr(v.asset);
-    for (const p of db.tradingPairs.values()) {
-      ensureCurr(p.quoteCurrency);
-    }
-    const pairStats = /* @__PURE__ */ new Map();
-    let totalTradesCount = 0;
-    let trades24hCount = 0;
-    for (const trade of db.trades) {
-      totalTradesCount += 1;
-      const is24h = trade.createdAt >= oneDayAgo;
-      if (is24h) trades24hCount += 1;
-      const meta = resolveQuoteForPair(trade.pairId);
-      const makerFee = BigInt(trade.makerFee || "0");
-      const takerFee = BigInt(trade.takerFee || "0");
-      const tradeTotal = makerFee + takerFee;
-      const makerUserDirect = isDirectUser(trade.makerUserId);
-      const takerUserDirect = isDirectUser(trade.takerUserId);
-      const userPortion = (makerUserDirect ? makerFee : 0n) + (takerUserDirect ? takerFee : 0n);
-      const mmPortion = tradeTotal - userPortion;
-      const cRec = ensureCurr(meta.quoteCurrency);
-      cRec.feeEarnedUnits += tradeTotal;
-      cRec.spotMakerUnits += makerFee;
-      cRec.spotTakerUnits += takerFee;
-      cRec.userDirectUnits += userPortion;
-      cRec.mmBotUnits += mmPortion;
-      if (is24h) cRec.feeEarned24hUnits += tradeTotal;
-      let pRec = pairStats.get(trade.pairId);
-      if (!pRec) {
-        pRec = {
-          pairId: trade.pairId,
-          baseCurrency: meta.baseCurrency,
-          quoteCurrency: meta.quoteCurrency,
-          quoteDecimals: meta.quoteDecimals,
-          tradeCount: 0,
-          trades24hCount: 0,
-          makerFeesUnits: 0n,
-          takerFeesUnits: 0n,
-          totalFeesUnits: 0n,
-          userFeesUnits: 0n
-        };
-        pairStats.set(trade.pairId, pRec);
-      }
-      pRec.tradeCount += 1;
-      if (is24h) pRec.trades24hCount += 1;
-      pRec.makerFeesUnits += makerFee;
-      pRec.takerFeesUnits += takerFee;
-      pRec.totalFeesUnits += tradeTotal;
-      pRec.userFeesUnits += userPortion;
-    }
-    for (const journal of db.journalTransactions.values()) {
-      if (journal.txType !== "FUTURES_FEE" && journal.txType !== "FEE_TREASURY_SWEEP") continue;
-      const entries = entriesByJournal.get(journal.id) || [];
-      if (journal.txType === "FUTURES_FEE") {
-        let debitedUserId = "";
-        for (const e of entries) {
-          if (e.entryType === "DEBIT") {
-            const debAcc = db.ledgerAccounts.get(e.accountId);
-            if (debAcc) debitedUserId = debAcc.userId;
-          }
-        }
-        const userDirect = isDirectUser(debitedUserId);
-        for (const e of entries) {
-          if (e.entryType !== "CREDIT") continue;
-          const acc = db.ledgerAccounts.get(e.accountId);
-          if (!acc || acc.userId !== SYSTEM_FEE_ID) continue;
-          const amt = BigInt(e.amount || "0");
-          const cRec = ensureCurr(acc.currency);
-          cRec.feeEarnedUnits += amt;
-          cRec.futuresUnits += amt;
-          if (journal.createdAt >= oneDayAgo) cRec.feeEarned24hUnits += amt;
-          if (userDirect) cRec.userDirectUnits += amt;
-          else cRec.mmBotUnits += amt;
-        }
-      } else if (journal.txType === "FEE_TREASURY_SWEEP") {
-        for (const e of entries) {
-          if (e.entryType !== "CREDIT") continue;
-          const acc = db.ledgerAccounts.get(e.accountId);
-          if (!acc || acc.userId !== SYSTEM_TREASURY_ID) continue;
-          const amt = BigInt(e.amount || "0");
-          const cRec = ensureCurr(acc.currency);
-          cRec.sweptUnits += amt;
-        }
+      rel.heldBaseBySymbol[sym] = "0";
+      if (rel.costBasisBySymbol?.[sym]) {
+        rel.costBasisBySymbol[sym] = { costUnits: "0", qtyUnits: "0" };
       }
     }
-    const claimedPayouts = [];
-    for (const p of db.earnPayouts) {
-      if (p.payoutType === "DAILY_SETTLEMENT") continue;
-      claimedPayouts.push(p);
-      const amt = BigInt(p.amountUnits || "0");
-      const feeFunded = p.feeFundedUnits ? BigInt(p.feeFundedUnits) : p.fundingSource === "EXCHANGE_FEE_POOL" ? amt : 0n;
-      const treasuryFunded = p.treasuryFundedUnits ? BigInt(p.treasuryFundedUnits) : amt > feeFunded ? amt - feeFunded : 0n;
-      const cRec = ensureCurr(p.asset);
-      cRec.stakingClaimedUnits += amt;
-      cRec.stakingFeeFundedUnits += feeFunded;
-      cRec.stakingTreasuryFundedUnits += treasuryFunded;
-      if (p.createdAt >= oneDayAgo) cRec.stakingClaimed24hUnits += amt;
+    const totalBeforeShare = availableUnits;
+    const hwm = BigInt(rel.highWaterMarkUnits || rel.allocatedUnits);
+    let profitShareUnits = 0n;
+    if (totalBeforeShare > hwm && master && master.profitShareBps > 0) {
+      const gainOverHwm = totalBeforeShare - hwm;
+      profitShareUnits = gainOverHwm * BigInt(master.profitShareBps) / 10000n;
     }
-    for (const pos of db.earnPositions.values()) {
-      if (pos.status === "REDEEMED") continue;
-      const pending = BigInt(pos.accruedYieldUnits || "0");
-      if (pending > 0n) {
-        ensureCurr(pos.asset).stakingPendingUnits += pending;
-      }
-    }
-    for (const acc of db.ledgerAccounts.values()) {
-      if (acc.userId === SYSTEM_FEE_ID || acc.userId === SYSTEM_TREASURY_ID) {
-        ensureCurr(acc.currency);
-      }
-    }
-    let totalExchangeFeesIdr = 0;
-    let totalExchangeFeesUsd = 0;
-    let fees24hIdr = 0;
-    let fees24hUsd = 0;
-    let spotMakerFeesIdr = 0;
-    let spotTakerFeesIdr = 0;
-    let futuresFeesIdr = 0;
-    let userDirectFeesIdr = 0;
-    let mmBotFeesIdr = 0;
-    let feeCollectorLiveIdr = 0;
-    let feeCollectorLiveUsd = 0;
-    let treasuryReserveLiveIdr = 0;
-    let treasuryReserveLiveUsd = 0;
-    let totalSweptToTreasuryIdr = 0;
-    let stakingClaimedAllTimeIdr = 0;
-    let stakingClaimedAllTimeUsd = 0;
-    let stakingClaimed24hIdr = 0;
-    let stakingFeePoolFundedIdr = 0;
-    let stakingTreasuryFundedIdr = 0;
-    let stakingPendingClaimableIdr = 0;
-    let stakingPendingClaimableUsd = 0;
-    const byCurrency = Array.from(currencyStats.entries()).map(([currency, rec]) => {
-      const decimals = this.resolveCurrencyDecimals(currency);
-      const feeAcc = db.getAccount(SYSTEM_FEE_ID, currency);
-      const treasuryAcc = db.getAccount(SYSTEM_TREASURY_ID, currency);
-      const feeCollectorBal = feeAcc ? BigInt(feeAcc.balanceAvailable || "0") + BigInt(feeAcc.balanceLocked || "0") : 0n;
-      const treasuryReserveBal = treasuryAcc ? BigInt(treasuryAcc.balanceAvailable || "0") + BigInt(treasuryAcc.balanceLocked || "0") : 0n;
-      const netFeeSurplusUnits = rec.feeEarnedUnits - rec.stakingClaimedUnits;
-      const earnedVal = this.unitsToUsdIdr(rec.feeEarnedUnits, decimals, currency);
-      const earned24hVal = this.unitsToUsdIdr(rec.feeEarned24hUnits, decimals, currency);
-      const makerVal = this.unitsToUsdIdr(rec.spotMakerUnits, decimals, currency);
-      const takerVal = this.unitsToUsdIdr(rec.spotTakerUnits, decimals, currency);
-      const futuresVal = this.unitsToUsdIdr(rec.futuresUnits, decimals, currency);
-      const userVal = this.unitsToUsdIdr(rec.userDirectUnits, decimals, currency);
-      const mmVal = this.unitsToUsdIdr(rec.mmBotUnits, decimals, currency);
-      const sweptVal = this.unitsToUsdIdr(rec.sweptUnits, decimals, currency);
-      const feeCollVal = feeCollectorBal > 0n ? this.unitsToUsdIdr(feeCollectorBal, decimals, currency) : { usd: 0, idr: 0 };
-      const treasuryVal = treasuryReserveBal > 0n ? this.unitsToUsdIdr(treasuryReserveBal, decimals, currency) : { usd: 0, idr: 0 };
-      const claimedVal = this.unitsToUsdIdr(rec.stakingClaimedUnits, decimals, currency);
-      const claimed24hVal = this.unitsToUsdIdr(rec.stakingClaimed24hUnits, decimals, currency);
-      const feeFundedVal = this.unitsToUsdIdr(rec.stakingFeeFundedUnits, decimals, currency);
-      const treasuryFundedVal = this.unitsToUsdIdr(rec.stakingTreasuryFundedUnits, decimals, currency);
-      const pendingVal = this.unitsToUsdIdr(rec.stakingPendingUnits, decimals, currency);
-      totalExchangeFeesIdr += earnedVal.idr;
-      totalExchangeFeesUsd += earnedVal.usd;
-      fees24hIdr += earned24hVal.idr;
-      fees24hUsd += earned24hVal.usd;
-      spotMakerFeesIdr += makerVal.idr;
-      spotTakerFeesIdr += takerVal.idr;
-      futuresFeesIdr += futuresVal.idr;
-      userDirectFeesIdr += userVal.idr;
-      mmBotFeesIdr += mmVal.idr;
-      feeCollectorLiveIdr += feeCollVal.idr;
-      feeCollectorLiveUsd += feeCollVal.usd;
-      treasuryReserveLiveIdr += treasuryVal.idr;
-      treasuryReserveLiveUsd += treasuryVal.usd;
-      totalSweptToTreasuryIdr += sweptVal.idr;
-      stakingClaimedAllTimeIdr += claimedVal.idr;
-      stakingClaimedAllTimeUsd += claimedVal.usd;
-      stakingClaimed24hIdr += claimed24hVal.idr;
-      stakingFeePoolFundedIdr += feeFundedVal.idr;
-      stakingTreasuryFundedIdr += treasuryFundedVal.idr;
-      stakingPendingClaimableIdr += pendingVal.idr;
-      stakingPendingClaimableUsd += pendingVal.usd;
-      return {
-        currency,
-        decimals,
-        feeEarnedAllTimeUnits: rec.feeEarnedUnits.toString(),
-        feeEarnedAllTimeDisplay: PrecisionMath.formatFromUnits(rec.feeEarnedUnits, decimals, true),
-        feeCollectorBalanceUnits: feeCollectorBal.toString(),
-        feeCollectorBalanceDisplay: PrecisionMath.formatFromUnits(feeCollectorBal, decimals, true),
-        treasuryReserveBalanceUnits: treasuryReserveBal.toString(),
-        treasuryReserveBalanceDisplay: PrecisionMath.formatFromUnits(treasuryReserveBal, decimals, true),
-        sweptToTreasuryUnits: rec.sweptUnits.toString(),
-        sweptToTreasuryDisplay: PrecisionMath.formatFromUnits(rec.sweptUnits, decimals, true),
-        stakingClaimedUnits: rec.stakingClaimedUnits.toString(),
-        stakingClaimedDisplay: PrecisionMath.formatFromUnits(rec.stakingClaimedUnits, decimals, true),
-        stakingFeeFundedUnits: rec.stakingFeeFundedUnits.toString(),
-        stakingPendingUnits: rec.stakingPendingUnits.toString(),
-        stakingPendingDisplay: PrecisionMath.formatFromUnits(rec.stakingPendingUnits, decimals, true),
-        netFeeSurplusUnits: netFeeSurplusUnits.toString(),
-        netFeeSurplusDisplay: netFeeSurplusUnits < 0n ? `-${PrecisionMath.formatFromUnits(-netFeeSurplusUnits, decimals, true)}` : PrecisionMath.formatFromUnits(netFeeSurplusUnits, decimals, true),
-        feeEarnedIdr: earnedVal.idr,
-        stakingClaimedIdr: claimedVal.idr,
-        feeCollectorLiveIdr: feeCollVal.idr,
-        treasuryReserveLiveIdr: treasuryVal.idr
-      };
-    }).filter(
-      (row) => ["IDR", "USDT", "BTC", "ETH", "SOL"].includes(row.currency) || row.feeEarnedAllTimeUnits !== "0" || row.feeCollectorBalanceUnits !== "0" || row.treasuryReserveBalanceUnits !== "0" || row.stakingClaimedUnits !== "0" || row.stakingPendingUnits !== "0"
-    ).sort((a, b) => b.feeEarnedIdr - a.feeEarnedIdr || b.treasuryReserveLiveIdr - a.treasuryReserveLiveIdr);
-    const byPairRaw = Array.from(pairStats.values()).map((p) => {
-      const val = this.unitsToUsdIdr(p.totalFeesUnits, p.quoteDecimals, p.quoteCurrency);
-      return {
-        pairId: p.pairId,
-        baseCurrency: p.baseCurrency,
-        quoteCurrency: p.quoteCurrency,
-        quoteDecimals: p.quoteDecimals,
-        tradeCount: p.tradeCount,
-        trades24hCount: p.trades24hCount,
-        makerFeesUnits: p.makerFeesUnits.toString(),
-        takerFeesUnits: p.takerFeesUnits.toString(),
-        totalFeesUnits: p.totalFeesUnits.toString(),
-        totalFeesDisplay: PrecisionMath.formatFromUnits(p.totalFeesUnits, p.quoteDecimals, true),
-        userFeesUnits: p.userFeesUnits.toString(),
-        userFeesDisplay: PrecisionMath.formatFromUnits(p.userFeesUnits, p.quoteDecimals, true),
-        totalFeesIdr: val.idr,
-        totalFeesUsd: val.usd,
-        sharePct: totalExchangeFeesIdr > 0 ? Math.round(val.idr / totalExchangeFeesIdr * 1e4) / 100 : 0
-      };
-    });
-    byPairRaw.sort((a, b) => b.totalFeesIdr - a.totalFeesIdr || b.tradeCount - a.tradeCount);
-    const recentStakingClaims = [...claimedPayouts].sort((a, b) => b.createdAt - a.createdAt).slice(0, 30).map((p) => {
-      const user = db.users.get(p.userId);
-      const vault = db.earnVaults.get(p.vaultId);
-      const amt = BigInt(p.amountUnits || "0");
-      const val = this.unitsToUsdIdr(amt, p.decimals, p.asset);
-      const feeFunded = p.feeFundedUnits ? p.feeFundedUnits : p.fundingSource === "EXCHANGE_FEE_POOL" ? amt.toString() : "0";
-      const treasuryFunded = p.treasuryFundedUnits ? p.treasuryFundedUnits : (amt - BigInt(feeFunded)).toString();
-      return {
-        id: p.id,
-        userId: p.userId,
-        userEmail: user?.email || p.userId,
-        positionId: p.positionId,
-        vaultId: p.vaultId,
-        vaultName: vault?.name || p.vaultId,
-        asset: p.asset,
-        decimals: p.decimals,
-        payoutType: p.payoutType,
-        amountUnits: p.amountUnits,
-        amountDisplay: PrecisionMath.formatFromUnits(amt, p.decimals, true),
-        amountIdr: val.idr,
-        fundingSource: p.fundingSource || "TREASURY_RESERVE",
-        feeFundedUnits: feeFunded,
-        treasuryFundedUnits: treasuryFunded,
-        journalId: p.journalId,
-        createdAt: p.createdAt
-      };
-    });
-    const netTreasuryFeePoolIdr = totalExchangeFeesIdr - stakingClaimedAllTimeIdr;
-    const netTreasuryFeePoolUsd = Math.round((totalExchangeFeesUsd - stakingClaimedAllTimeUsd) * 100) / 100;
-    const spotFeesIdr = spotMakerFeesIdr + spotTakerFeesIdr;
-    let feeCoverageRatioPct = 0;
-    if (stakingClaimedAllTimeIdr > 0) {
-      feeCoverageRatioPct = Math.round(totalExchangeFeesIdr / stakingClaimedAllTimeIdr * 1e4) / 100;
-    } else if (stakingPendingClaimableIdr > 0) {
-      feeCoverageRatioPct = Math.round(totalExchangeFeesIdr / stakingPendingClaimableIdr * 1e4) / 100;
-    } else if (totalExchangeFeesIdr > 0) {
-      feeCoverageRatioPct = 100;
-    }
-    return {
-      generatedAt: now,
-      fxRateIdr,
-      summary: {
-        totalExchangeFeesIdr,
-        totalExchangeFeesUsd: Math.round(totalExchangeFeesUsd * 100) / 100,
-        fees24hIdr,
-        fees24hUsd: Math.round(fees24hUsd * 100) / 100,
-        spotFeesIdr,
-        spotMakerFeesIdr,
-        spotTakerFeesIdr,
-        futuresFeesIdr,
-        userDirectFeesIdr,
-        mmBotFeesIdr,
-        totalTradesCount,
-        trades24hCount,
-        feeCollectorLiveIdr,
-        feeCollectorLiveUsd: Math.round(feeCollectorLiveUsd * 100) / 100,
-        treasuryReserveLiveIdr,
-        treasuryReserveLiveUsd: Math.round(treasuryReserveLiveUsd * 100) / 100,
-        totalSweptToTreasuryIdr,
-        stakingClaimedAllTimeIdr,
-        stakingClaimedAllTimeUsd: Math.round(stakingClaimedAllTimeUsd * 100) / 100,
-        stakingClaimed24hIdr,
-        stakingFeePoolFundedIdr,
-        stakingTreasuryFundedIdr,
-        stakingPendingClaimableIdr,
-        stakingPendingClaimableUsd: Math.round(stakingPendingClaimableUsd * 100) / 100,
-        netTreasuryFeePoolIdr,
-        netTreasuryFeePoolUsd,
-        feeCoverageRatioPct
-      },
-      byCurrency,
-      byPair: byPairRaw,
-      recentStakingClaims
-    };
-  }
-  /**
-   * Atomically sweeps available balances from SYSTEM_FEE_ID into SYSTEM_TREASURY_ID
-   * via Double-Entry LedgerService (txType: 'FEE_TREASURY_SWEEP').
-   */
-  sweepCollectedFeesToTreasury(adminId) {
-    const now = Date.now();
-    const sweptCurrencies = [];
-    let totalSweptIdr = 0;
-    for (const acc of db.ledgerAccounts.values()) {
-      if (acc.userId !== SYSTEM_FEE_ID) continue;
-      const avail = BigInt(acc.balanceAvailable || "0");
-      if (avail <= 0n) continue;
-      const decimals = this.resolveCurrencyDecimals(acc.currency);
-      const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, acc.currency);
-      const display = PrecisionMath.formatFromUnits(avail, decimals, true);
-      const { journal } = LedgerService.executeJournal({
-        idempotencyKey: `fee-sweep:${acc.currency}:${avail.toString()}:${now}`,
-        txType: "FEE_TREASURY_SWEEP",
-        referenceId: `sweep-${acc.currency}`,
-        description: `Sweep Exchange Fee Collector ${display} ${acc.currency} -> Treasury Reserve`,
+    const netReturnToFollower = totalBeforeShare > profitShareUnits ? totalBeforeShare - profitShareUnits : 0n;
+    const custodyAcc = db.createOrGetAccount(SYSTEM_COPY_CUSTODY_ID, allocCurr);
+    const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, allocCurr);
+    const followerAcc = db.createOrGetAccount(rel.followerUserId, allocCurr);
+    const feesSweptForRel = db.copyMirroredOrders.filter((o) => o.relationshipId === rel.id && o.status === "FILLED").reduce((acc, o) => acc + BigInt(o.feeUnits || "0"), 0n);
+    const allocBig = BigInt(rel.allocatedUnits);
+    const backingBeforeDelta = allocBig > feesSweptForRel ? allocBig - feesSweptForRel : 0n;
+    if (totalBeforeShare > backingBeforeDelta) {
+      const tradingProfitDelta = totalBeforeShare - backingBeforeDelta;
+      LedgerService.executeJournal({
+        idempotencyKey: `copy-settle-gain-${rel.id}`,
+        txType: "COPY_TRADE_SETTLE",
+        referenceId: rel.id,
+        description: `Penyelesaian profit bersih Copy Trading ${master?.name || rel.masterId}`,
         entries: [
-          { accountId: acc.id, entryType: "DEBIT", amount: avail },
-          { accountId: treasuryAcc.id, entryType: "CREDIT", amount: avail }
+          { accountId: treasuryAcc.id, entryType: "DEBIT", amount: tradingProfitDelta },
+          { accountId: custodyAcc.id, entryType: "CREDIT", amount: tradingProfitDelta }
         ]
       });
-      const val = this.unitsToUsdIdr(avail, decimals, acc.currency);
-      totalSweptIdr += val.idr;
-      sweptCurrencies.push({
-        currency: acc.currency,
-        decimals,
-        amountUnits: avail.toString(),
-        amountDisplay: display,
-        journalId: journal.id,
-        idrValue: val.idr
+    } else if (backingBeforeDelta > totalBeforeShare) {
+      const lossDelta = backingBeforeDelta - totalBeforeShare;
+      if (lossDelta > 0n && BigInt(custodyAcc.balanceAvailable) >= lossDelta) {
+        LedgerService.executeJournal({
+          idempotencyKey: `copy-settle-loss-${rel.id}`,
+          txType: "COPY_TRADE_SETTLE",
+          referenceId: rel.id,
+          description: `Penyelesaian rugi terealisasi Copy Trading ${master?.name || rel.masterId}`,
+          entries: [
+            { accountId: custodyAcc.id, entryType: "DEBIT", amount: lossDelta },
+            { accountId: treasuryAcc.id, entryType: "CREDIT", amount: lossDelta }
+          ]
+        });
+      }
+    }
+    if (profitShareUnits > 0n && master) {
+      const masterAcc = db.createOrGetAccount(master.userId, allocCurr);
+      LedgerService.executeJournal({
+        idempotencyKey: `copy-profit-share-${rel.id}`,
+        txType: "COPY_TRADE_PROFIT_SHARE",
+        referenceId: rel.id,
+        description: `Profit share High-Water Mark (${master.profitShareBps / 100}%) untuk ${master.name}`,
+        entries: [
+          { accountId: custodyAcc.id, entryType: "DEBIT", amount: profitShareUnits },
+          { accountId: masterAcc.id, entryType: "CREDIT", amount: profitShareUnits }
+        ]
       });
     }
-    if (sweptCurrencies.length === 0) {
-      throw new Error("Tidak ada saldo fee pada akun Fee Collector (SYS_FEES) yang tersedia untuk disweep ke Treasury.");
+    if (netReturnToFollower > 0n) {
+      LedgerService.executeJournal({
+        idempotencyKey: `copy-return-${rel.id}`,
+        txType: "COPY_TRADE_SETTLE",
+        referenceId: rel.id,
+        description: `Pengembalian dana Copy Trading dari ${master?.name || rel.masterId}`,
+        entries: [
+          { accountId: custodyAcc.id, entryType: "DEBIT", amount: netReturnToFollower },
+          { accountId: followerAcc.id, entryType: "CREDIT", amount: netReturnToFollower }
+        ]
+      });
     }
-    const summaryText = sweptCurrencies.map((s) => `${s.amountDisplay} ${s.currency}`).join(", ");
+    rel.status = "STOPPED";
+    rel.availableSleeveUnits = "0";
+    rel.realizedPnlUnits = realizedPnlUnits.toString();
+    rel.profitSharePaidUnits = (BigInt(rel.profitSharePaidUnits || "0") + profitShareUnits).toString();
+    rel.stopReason = reason;
+    rel.stoppedAt = now;
+    rel.updatedAt = now;
+    db.copyRelationships.set(rel.id, rel);
     db.auditLogs.push({
-      id: crypto17.randomUUID(),
-      actorId: adminId,
-      action: "EXCHANGE_FEE_TREASURY_SWEEP",
-      resource: "ledger:fee-treasury-sweep",
-      details: `Admin swept accumulated Exchange Fees to Treasury Reserve: ${summaryText} (Total Rp ${totalSweptIdr.toLocaleString("id-ID")})`,
+      id: crypto18.randomUUID(),
+      actorId: rel.followerUserId,
+      action: "COPY_TRADING_STOPPED",
+      resource: `copy:${rel.id}`,
+      details: `Copy trading ${master?.name || rel.masterId} dihentikan (${reason}). Dikembalikan: ${PrecisionMath.formatFromUnits(netReturnToFollower, allocDec)} ${allocCurr}, Profit Share: ${PrecisionMath.formatFromUnits(profitShareUnits, allocDec)} ${allocCurr}.`,
       createdAt: now
     });
     db.saveToDisk();
     return {
-      sweptCurrencies,
-      totalSweptIdr,
-      message: `Berhasil sweep ${summaryText} dari Exchange Fee Collector ke Treasury Reserve.`
+      relationship: rel,
+      returnedUnits: netReturnToFollower.toString(),
+      profitSharePaidUnits: profitShareUnits.toString(),
+      netPnlUnits: (netReturnToFollower - allocBig).toString()
     };
   }
-  startScheduler() {
-    if (this.schedulerTimer) return;
+  /**
+   * Real-time OrderBook trade hook: mirrors any APPROVED Master Trader's non-wash Spot execution
+   * into all active followers' copy sleeves proportionally and enforces SL/TP guardrails.
+   */
+  onTradeSettled(trade) {
+    if (this.isMirroring) return;
+    if (trade.makerUserId === trade.takerUserId) return;
+    const pair = db.tradingPairs.get(trade.pairId);
+    if (!pair || pair.isDelisted) return;
+    const mastersList = Array.from(db.copyMasters.values()).filter((m) => m.status === "APPROVED");
+    if (mastersList.length === 0) return;
+    this.isMirroring = true;
     try {
-      this.runDailyYieldSettlement(Date.now());
-    } catch (err) {
-      console.warn("[EarnService] Initial daily yield settlement warning:", err?.message);
-    }
-    this.schedulerTimer = setInterval(() => {
-      try {
-        this.runDailyYieldSettlement(Date.now());
-      } catch (err) {
-        console.warn("[EarnService] Scheduled yield settlement error:", err?.message);
+      const usdtRate = pnlService.getLiveUsdtIdrRate();
+      for (const master of mastersList) {
+        const isTaker = trade.takerUserId === master.userId;
+        const isMaker = trade.makerUserId === master.userId;
+        if (!isTaker && !isMaker) continue;
+        const masterSide = isTaker ? trade.takerSide : trade.takerSide === "BUY" ? "SELL" : "BUY";
+        const activeFollowers = Array.from(db.copyRelationships.values()).filter(
+          (r) => r.masterId === master.id && r.status === "ACTIVE"
+        );
+        if (activeFollowers.length === 0) continue;
+        const quoteCurr = pair.quoteCurrency.toUpperCase();
+        const quoteDec = pair.quoteDecimals;
+        const baseCurr = pair.baseCurrency.toUpperCase();
+        const baseDec = pair.baseDecimals;
+        const tradeQuoteNum = Number(BigInt(trade.quoteVolume)) / 10 ** quoteDec;
+        const tradeUsdtValue = quoteCurr === "USDT" ? tradeQuoteNum : tradeQuoteNum / usdtRate;
+        const masterEquityUsdt = Math.max(1e3, master.initialEquityUsdt || 25e3);
+        const masterPctRatio = Math.min(0.5, Math.max(0.05, tradeUsdtValue / masterEquityUsdt));
+        const execPricePairNum = Number(BigInt(trade.price)) / 10 ** quoteDec;
+        const execPriceIdr = quoteCurr === "IDR" ? execPricePairNum : execPricePairNum * usdtRate;
+        const execPriceUsdt = quoteCurr === "USDT" ? execPricePairNum : execPricePairNum / usdtRate;
+        for (const rel of activeFollowers) {
+          try {
+            const allocCurr = rel.allocationCurrency;
+            const allocDec = allocCurr === "IDR" ? 2 : 6;
+            const unitPriceAlloc = allocCurr === "IDR" ? execPriceIdr : execPriceUsdt;
+            if (unitPriceAlloc <= 0) continue;
+            const availSleeveBig = BigInt(rel.availableSleeveUnits || "0");
+            const availSleeveNum = Number(availSleeveBig) / 10 ** allocDec;
+            if (masterSide === "BUY") {
+              const targetFraction = Math.min(masterPctRatio, rel.maxPerTradePct / 100);
+              let spendAllocNum = availSleeveNum * targetFraction;
+              const minSpend = allocCurr === "IDR" ? 1e3 : 1;
+              if (availSleeveNum < minSpend) {
+                db.copyMirroredOrders.push({
+                  id: `cmo-${crypto18.randomUUID().slice(0, 12)}`,
+                  relationshipId: rel.id,
+                  masterId: master.id,
+                  followerUserId: rel.followerUserId,
+                  masterTradeId: trade.id,
+                  pairId: trade.pairId,
+                  side: "BUY",
+                  executionPriceUnits: trade.price,
+                  executedQtyUnits: "0",
+                  quoteVolumeUnits: "0",
+                  feeUnits: "0",
+                  realizedPnlUnits: "0",
+                  profitShareUnits: "0",
+                  status: "SKIPPED",
+                  note: "Saldo sleeve tersedia tidak mencukupi untuk alokasi beli baru",
+                  createdAt: Date.now()
+                });
+                continue;
+              }
+              if (spendAllocNum < minSpend) spendAllocNum = Math.min(availSleeveNum, minSpend);
+              const spendGrossUnits = BigInt(Math.round(spendAllocNum * 10 ** allocDec));
+              const feeBps = pair.takerFeeBps || 20;
+              const feeAllocUnits = PrecisionMath.calculateFee(spendGrossUnits, feeBps);
+              const netSpendUnits = spendGrossUnits - feeAllocUnits;
+              const netSpendNum = Number(netSpendUnits) / 10 ** allocDec;
+              const boughtQtyNum = netSpendNum / unitPriceAlloc;
+              const boughtQtyUnits = BigInt(Math.round(boughtQtyNum * 10 ** baseDec));
+              if (boughtQtyUnits <= 0n) continue;
+              if (feeAllocUnits > 0n) {
+                const custodyAcc = db.createOrGetAccount(SYSTEM_COPY_CUSTODY_ID, allocCurr);
+                const feeAcc = db.createOrGetAccount(SYSTEM_FEE_ID, allocCurr);
+                if (BigInt(custodyAcc.balanceAvailable) >= feeAllocUnits) {
+                  LedgerService.executeJournal({
+                    idempotencyKey: `copy-fee-${rel.id}-${trade.id}`,
+                    txType: "FEE_COLLECTION",
+                    referenceId: rel.id,
+                    description: `Fee eksekusi Copy Trading ${trade.pairId} (Follower ${rel.followerUserId.slice(0, 8)})`,
+                    entries: [
+                      { accountId: custodyAcc.id, entryType: "DEBIT", amount: feeAllocUnits },
+                      { accountId: feeAcc.id, entryType: "CREDIT", amount: feeAllocUnits }
+                    ]
+                  });
+                }
+              }
+              rel.availableSleeveUnits = (availSleeveBig - spendGrossUnits).toString();
+              const prevHeld = BigInt(rel.heldBaseBySymbol[baseCurr] || "0");
+              rel.heldBaseBySymbol[baseCurr] = (prevHeld + boughtQtyUnits).toString();
+              const prevSlot = rel.costBasisBySymbol[baseCurr] || { costUnits: "0", qtyUnits: "0" };
+              rel.costBasisBySymbol[baseCurr] = {
+                costUnits: (BigInt(prevSlot.costUnits) + spendGrossUnits).toString(),
+                qtyUnits: (BigInt(prevSlot.qtyUnits) + boughtQtyUnits).toString()
+              };
+              rel.mirroredTradesCount += 1;
+              rel.updatedAt = Date.now();
+              db.copyRelationships.set(rel.id, rel);
+              db.copyMirroredOrders.push({
+                id: `cmo-${crypto18.randomUUID().slice(0, 12)}`,
+                relationshipId: rel.id,
+                masterId: master.id,
+                followerUserId: rel.followerUserId,
+                masterTradeId: trade.id,
+                pairId: trade.pairId,
+                side: "BUY",
+                executionPriceUnits: trade.price,
+                executedQtyUnits: boughtQtyUnits.toString(),
+                quoteVolumeUnits: spendGrossUnits.toString(),
+                feeUnits: feeAllocUnits.toString(),
+                realizedPnlUnits: "0",
+                profitShareUnits: "0",
+                status: "FILLED",
+                note: `Mirror beli proporsional ${baseCurr} mengikuti ${master.name}`,
+                createdAt: Date.now()
+              });
+            } else {
+              const prevHeldUnits = BigInt(rel.heldBaseBySymbol[baseCurr] || "0");
+              if (prevHeldUnits <= 0n) continue;
+              const sellFraction = masterPctRatio >= 0.45 ? 1 : Math.min(1, Math.max(0.25, masterPctRatio * 2));
+              let sellQtyUnits = BigInt(Math.round(Number(prevHeldUnits) * sellFraction));
+              if (sellQtyUnits <= 0n || sellQtyUnits > prevHeldUnits) sellQtyUnits = prevHeldUnits;
+              const sellQtyNum = Number(sellQtyUnits) / 10 ** baseDec;
+              const grossProceedsNum = sellQtyNum * unitPriceAlloc;
+              const grossProceedsUnits = BigInt(Math.max(1, Math.round(grossProceedsNum * 10 ** allocDec)));
+              const feeBps = pair.takerFeeBps || 20;
+              const feeAllocUnits = PrecisionMath.calculateFee(grossProceedsUnits, feeBps);
+              const netProceedsUnits = grossProceedsUnits > feeAllocUnits ? grossProceedsUnits - feeAllocUnits : 0n;
+              if (feeAllocUnits > 0n) {
+                const custodyAcc = db.createOrGetAccount(SYSTEM_COPY_CUSTODY_ID, allocCurr);
+                const feeAcc = db.createOrGetAccount(SYSTEM_FEE_ID, allocCurr);
+                if (BigInt(custodyAcc.balanceAvailable) >= feeAllocUnits) {
+                  LedgerService.executeJournal({
+                    idempotencyKey: `copy-fee-${rel.id}-${trade.id}`,
+                    txType: "FEE_COLLECTION",
+                    referenceId: rel.id,
+                    description: `Fee jual Copy Trading ${trade.pairId} (Follower ${rel.followerUserId.slice(0, 8)})`,
+                    entries: [
+                      { accountId: custodyAcc.id, entryType: "DEBIT", amount: feeAllocUnits },
+                      { accountId: feeAcc.id, entryType: "CREDIT", amount: feeAllocUnits }
+                    ]
+                  });
+                }
+              }
+              const slot = rel.costBasisBySymbol[baseCurr] || { costUnits: "0", qtyUnits: prevHeldUnits.toString() };
+              const costPortionUnits = prevHeldUnits > 0n ? BigInt(slot.costUnits) * sellQtyUnits / prevHeldUnits : 0n;
+              const realizedDelta = netProceedsUnits - costPortionUnits;
+              rel.availableSleeveUnits = (availSleeveBig + netProceedsUnits).toString();
+              const remHeld = prevHeldUnits - sellQtyUnits;
+              rel.heldBaseBySymbol[baseCurr] = remHeld.toString();
+              rel.costBasisBySymbol[baseCurr] = {
+                costUnits: (BigInt(slot.costUnits) > costPortionUnits ? BigInt(slot.costUnits) - costPortionUnits : 0n).toString(),
+                qtyUnits: remHeld.toString()
+              };
+              rel.realizedPnlUnits = (BigInt(rel.realizedPnlUnits || "0") + realizedDelta).toString();
+              rel.mirroredTradesCount += 1;
+              rel.updatedAt = Date.now();
+              db.copyRelationships.set(rel.id, rel);
+              db.copyMirroredOrders.push({
+                id: `cmo-${crypto18.randomUUID().slice(0, 12)}`,
+                relationshipId: rel.id,
+                masterId: master.id,
+                followerUserId: rel.followerUserId,
+                masterTradeId: trade.id,
+                pairId: trade.pairId,
+                side: "SELL",
+                executionPriceUnits: trade.price,
+                executedQtyUnits: sellQtyUnits.toString(),
+                quoteVolumeUnits: grossProceedsUnits.toString(),
+                feeUnits: feeAllocUnits.toString(),
+                realizedPnlUnits: realizedDelta.toString(),
+                profitShareUnits: "0",
+                status: "FILLED",
+                note: `Mirror jual ${baseCurr} mengikuti ${master.name}`,
+                createdAt: Date.now()
+              });
+            }
+            const val = this.getSleeveValuationInAllocCurrency(rel, usdtRate);
+            const allocUnitsBig = BigInt(rel.allocatedUnits);
+            if (allocUnitsBig > 0n) {
+              const pnlPct = (Number(val.totalValueUnits) - Number(allocUnitsBig)) / Number(allocUnitsBig) * 100;
+              if (pnlPct <= -rel.stopLossPct) {
+                this.stopCopy(rel.id, "SYSTEM_GUARDRAIL", `Auto Stop-Loss tercapai (${pnlPct.toFixed(2)}%)`);
+              } else if (pnlPct >= rel.takeProfitPct) {
+                this.stopCopy(rel.id, "SYSTEM_GUARDRAIL", `Auto Take-Profit tercapai (+${pnlPct.toFixed(2)}%)`);
+              }
+            }
+          } catch (err) {
+            console.warn(`[CopyTradingService] Gagal mirror ke relasi ${rel.id}:`, err?.message || err);
+          }
+        }
       }
-    }, 6e4);
+      db.scheduleSave();
+    } finally {
+      this.isMirroring = false;
+    }
+  }
+  /**
+   * Place a real Spot Order for a Master Trader (so Master Trades & Follower Mirrors can be executed live).
+   */
+  executeMasterSignal(masterId, payload) {
+    this.ensureDefaultMasters();
+    const master = db.copyMasters.get(masterId);
+    if (!master) {
+      throw new Error(`Master trader ${masterId} tidak ditemukan.`);
+    }
+    if (master.status !== "APPROVED") {
+      throw new Error("Master trader harus berstatus APPROVED untuk mengeksekusi sinyal pasar.");
+    }
+    const pair = db.tradingPairs.get(payload.pairId);
+    if (!pair || !pair.isActive || pair.isDelisted) {
+      throw new Error(`Trading pair ${payload.pairId} tidak aktif atau tidak ditemukan.`);
+    }
+    const orderType = payload.orderType === "LIMIT" ? "LIMIT" : "MARKET";
+    const qtyNum = Number(payload.quantity);
+    if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
+      throw new Error("Kuantitas sinyal harus lebih besar dari 0.");
+    }
+    const qtyUnits = PrecisionMath.parseToUnits(String(payload.quantity), pair.baseDecimals);
+    const refPriceUnits = payload.price ? PrecisionMath.parseToUnits(String(payload.price), pair.quoteDecimals) : BigInt(pair.lastPrice);
+    const book = matchingEngine.getOrderBook(pair.id);
+    const neededCounterSide = payload.side === "BUY" ? book.asks : book.bids;
+    const totalDepthQty = neededCounterSide.reduce(
+      (sum, o) => sum + (BigInt(o.quantity) - BigInt(o.filledQuantity)),
+      0n
+    );
+    if (totalDepthQty < qtyUnits) {
+      const liqUserId = master.userId === "usr-admin-0000-0000-000000000001" ? "usr-mm-0000-0000-000000000001" : "usr-admin-0000-0000-000000000001";
+      const counterSide = payload.side === "BUY" ? "SELL" : "BUY";
+      const fillUnits = qtyUnits - totalDepthQty;
+      db.createOrGetAccount(liqUserId, pair.baseCurrency);
+      db.createOrGetAccount(liqUserId, pair.quoteCurrency);
+      try {
+        matchingEngine.placeOrder({
+          userId: liqUserId,
+          pairId: pair.id,
+          side: counterSide,
+          orderType: "LIMIT",
+          timeInForce: "GTC",
+          price: refPriceUnits.toString(),
+          quantity: fillUnits.toString(),
+          clientOrderId: `copy-liq-${Date.now()}`
+        });
+      } catch (e) {
+        console.warn("[CopyTradingService] Counterparty depth pre-fill skipped:", e?.message || e);
+      }
+    }
+    const prevMirroredCount = db.copyMirroredOrders.length;
+    const matchRes = matchingEngine.placeOrder({
+      userId: master.userId,
+      pairId: pair.id,
+      side: payload.side,
+      orderType,
+      timeInForce: orderType === "MARKET" ? "IOC" : "GTC",
+      price: orderType === "LIMIT" ? refPriceUnits.toString() : void 0,
+      quantity: qtyUnits.toString(),
+      clientOrderId: `copy-sig-${master.id.slice(0, 8)}-${Date.now()}`
+    });
+    const newMirrored = db.copyMirroredOrders.slice(prevMirroredCount);
+    db.saveToDisk();
+    return {
+      masterOrder: matchRes.takerOrder,
+      trades: matchRes.trades,
+      mirroredOrdersCount: newMirrored.length,
+      mirroredOrders: newMirrored
+    };
+  }
+  applyAsMaster(userId, payload) {
+    this.ensureDefaultMasters();
+    const existing = Array.from(db.copyMasters.values()).find((m) => m.userId === userId);
+    if (existing) {
+      throw new Error(`Anda sudah terdaftar sebagai Master Trader (${existing.name}, status: ${existing.status}).`);
+    }
+    const name = String(payload.name || "").trim();
+    const rawHandle = String(payload.handle || "").trim().replace(/[^a-zA-Z0-9_@]/g, "");
+    const handle = rawHandle.startsWith("@") ? rawHandle : `@${rawHandle}`;
+    const strategySummary = String(payload.strategySummary || "").trim().slice(0, 400);
+    const primaryPair = String(payload.primaryPair || "BTC-IDR").trim().toUpperCase();
+    if (name.length < 3 || name.length > 50) {
+      throw new Error("Nama Master Trader harus 3\u201350 karakter.");
+    }
+    if (handle.length < 4 || handle.length > 30) {
+      throw new Error("Handle harus 3\u201328 karakter alfanumerik.");
+    }
+    if (!db.tradingPairs.has(primaryPair)) {
+      throw new Error(`Pair utama ${primaryPair} tidak valid.`);
+    }
+    const handleTaken = Array.from(db.copyMasters.values()).some(
+      (m) => m.handle.toLowerCase() === handle.toLowerCase()
+    );
+    if (handleTaken) {
+      throw new Error(`Handle ${handle} sudah digunakan.`);
+    }
+    const profitSharePct = Math.min(30, Math.max(0, Number(payload.profitSharePct ?? 10) || 10));
+    const minCopyUsdt = Math.max(10, Number(payload.minCopyUsdt ?? 25) || 25);
+    const usdtRate = pnlService.getLiveUsdtIdrRate();
+    const words = name.split(/\s+/).filter(Boolean);
+    const avatarInitial = words.length >= 2 ? `${words[0][0]}${words[1][0]}`.toUpperCase() : name.slice(0, 2).toUpperCase();
+    const now = Date.now();
+    const newMaster = {
+      id: `master-${crypto18.randomUUID().slice(0, 10)}`,
+      userId,
+      name,
+      handle,
+      avatarInitial,
+      badge: "PRO",
+      strategySummary: strategySummary || "Strategi Spot Quantitative Terverifikasi",
+      primaryPair,
+      supportedPairs: [primaryPair],
+      status: "PENDING",
+      profitShareBps: Math.round(profitSharePct * 100),
+      minCopyUsdt,
+      minCopyIdr: Math.round(minCopyUsdt * usdtRate),
+      maxFollowers: 200,
+      riskScore: 4,
+      initialEquityUsdt: 1e4,
+      createdAt: now,
+      updatedAt: now
+    };
+    db.copyMasters.set(newMaster.id, newMaster);
+    db.auditLogs.push({
+      id: crypto18.randomUUID(),
+      actorId: userId,
+      action: "COPY_MASTER_APPLIED",
+      resource: `master:${newMaster.id}`,
+      details: `Pengajuan Master Trader baru ${newMaster.name} (${newMaster.handle}) menunggu review admin`,
+      createdAt: now
+    });
+    db.saveToDisk();
+    return newMaster;
+  }
+  adminUpdateMaster(masterId, patch, adminId) {
+    this.ensureDefaultMasters();
+    const master = db.copyMasters.get(masterId);
+    if (!master) {
+      throw new Error(`Master trader ${masterId} tidak ditemukan.`);
+    }
+    if (patch.status !== void 0) {
+      const allowed = ["PENDING", "APPROVED", "PAUSED", "REJECTED"];
+      if (!allowed.includes(patch.status)) {
+        throw new Error("Status master tidak valid.");
+      }
+      master.status = patch.status;
+    }
+    if (patch.profitShareBps !== void 0) {
+      const bps = Number(patch.profitShareBps);
+      if (!Number.isFinite(bps) || bps < 0 || bps > 5e3) {
+        throw new Error("Profit share harus antara 0% sampai 50% (0\u20135000 bps).");
+      }
+      master.profitShareBps = Math.round(bps);
+    }
+    if (patch.badge !== void 0) {
+      master.badge = patch.badge;
+    }
+    if (patch.maxFollowers !== void 0 && Number.isFinite(Number(patch.maxFollowers))) {
+      master.maxFollowers = Math.max(1, Math.round(Number(patch.maxFollowers)));
+    }
+    if (patch.riskScore !== void 0 && Number.isFinite(Number(patch.riskScore))) {
+      master.riskScore = Math.min(10, Math.max(1, Math.round(Number(patch.riskScore))));
+    }
+    master.updatedAt = Date.now();
+    db.copyMasters.set(master.id, master);
+    db.auditLogs.push({
+      id: crypto18.randomUUID(),
+      actorId: adminId,
+      action: "COPY_MASTER_UPDATED",
+      resource: `master:${master.id}`,
+      details: `Master ${master.name} diperbarui: status=${master.status}, profitShare=${master.profitShareBps / 100}%`,
+      createdAt: Date.now()
+    });
+    db.saveToDisk();
+    return this.computeMasterMetrics(master);
   }
 };
-var earnService = new EarnService();
+var copyTradingService = new CopyTradingService();
 
 // server/routes/admin.ts
 var adminRouter = Router6();
@@ -16489,13 +21961,15 @@ adminRouter.post("/kyc/review", requireAdmin, (req, res) => {
       kyc.reviewedAt = Date.now();
     }
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: `KYC_${action}`,
       resource: `user:${userId}`,
       details: `KYC marked as ${kyc.status} by admin ${adminUser.email}`,
       createdAt: Date.now()
     });
+    db.kyc.set(userId, kyc);
+    db.scheduleSave();
     res.json({ success: true, kyc });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -16510,13 +21984,14 @@ adminRouter.post("/pairs/toggle-halt", requireAdmin, (req, res) => {
     pair.isHalted = Boolean(isHalted);
     db.tradingPairs.set(pairId, pair);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: isHalted ? "TRADING_HALTED" : "TRADING_RESUMED",
       resource: `pair:${pairId}`,
       details: `Trading pair ${pairId} halted status changed to: ${isHalted}`,
       createdAt: Date.now()
     });
+    db.scheduleSave();
     res.json({
       success: true,
       message: `Trading pair ${pairId} status: ${isHalted ? "DIHENTIKAN SEMENTARA (HALTED)" : "BERJALAN NORMAL"}`,
@@ -16536,13 +22011,14 @@ adminRouter.post("/pairs/update-fees", requireAdmin, (req, res) => {
     if (takerFeeBps !== void 0) pair.takerFeeBps = Number(takerFeeBps);
     db.tradingPairs.set(pairId, pair);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: "FEES_UPDATED",
       resource: `pair:${pairId}`,
       details: `Fees updated: Maker ${pair.makerFeeBps} bps (${pair.makerFeeBps / 100}%), Taker ${pair.takerFeeBps} bps (${pair.takerFeeBps / 100}%)`,
       createdAt: Date.now()
     });
+    db.scheduleSave();
     res.json({
       success: true,
       message: `Biaya transaksi ${pairId} berhasil diperbarui: Maker ${pair.makerFeeBps / 100}%, Taker ${pair.takerFeeBps / 100}%`,
@@ -16610,7 +22086,7 @@ adminRouter.post("/pairs/update-config", requireAdmin, (req, res) => {
     const humanMin = PrecisionMath.formatFromUnits(BigInt(updatedMin), baseDecimals);
     const humanMax = PrecisionMath.formatFromUnits(BigInt(updatedMax), baseDecimals);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: "PAIR_CONFIG_UPDATED",
       resource: `pair:${pairId}`,
@@ -16687,36 +22163,45 @@ adminRouter.get("/withdrawals/pending", requireAdmin, (req, res) => {
     crypto: pendingCrypto
   });
 });
-adminRouter.post("/withdrawals/approve", requireAdmin, (req, res) => {
+adminRouter.post("/withdrawals/approve", requireAdmin, async (req, res) => {
   try {
     const adminUser = req.user;
     const { txId, txType } = req.body;
+    if (!txId) return res.status(400).json({ error: "txId wajib diisi" });
+    const lockOk = await redisClient.acquireIdempotencyLock(`admin-wd:${txId}`, 3e4);
+    if (!lockOk) {
+      return res.status(409).json({ error: "Penarikan sedang diproses oleh permintaan lain" });
+    }
     if (txType === "FIAT") {
       const tx = db.fiatTransactions.get(txId);
       if (!tx || tx.status !== "PENDING") return res.status(404).json({ error: "Transaksi tidak ditemukan atau sudah diproses" });
-      const userAcc = db.createOrGetAccount(tx.userId, "IDR");
-      const locked = BigInt(userAcc.balanceLocked);
-      const amountUnits = BigInt(tx.amount);
-      userAcc.balanceLocked = (locked >= amountUnits ? locked - amountUnits : 0n).toString();
-      userAcc.version += 1;
-      userAcc.updatedAt = Date.now();
+      LedgerService.settleLockedWithdrawal({
+        userId: tx.userId,
+        currency: "IDR",
+        amountUnits: BigInt(tx.amount),
+        referenceId: txId,
+        idempotencyKey: `wd-approve-${txId}`,
+        description: `Fiat withdrawal ${txId} approved by admin ${adminUser.email}`
+      });
       tx.status = "COMPLETED";
       db.fiatTransactions.set(txId, tx);
     } else {
       const tx = db.cryptoTransactions.get(txId);
       if (!tx || tx.status !== "PENDING") return res.status(404).json({ error: "Transaksi kripto tidak ditemukan atau sudah diproses" });
-      const userAcc = db.createOrGetAccount(tx.userId, tx.currency);
-      const locked = BigInt(userAcc.balanceLocked);
-      const amountUnits = BigInt(tx.amount);
-      userAcc.balanceLocked = (locked >= amountUnits ? locked - amountUnits : 0n).toString();
-      userAcc.version += 1;
-      userAcc.updatedAt = Date.now();
+      LedgerService.settleLockedWithdrawal({
+        userId: tx.userId,
+        currency: tx.currency,
+        amountUnits: BigInt(tx.amount),
+        referenceId: txId,
+        idempotencyKey: `wd-approve-${txId}`,
+        description: `Crypto withdrawal ${txId} (${tx.currency}) approved by admin ${adminUser.email}`
+      });
       tx.status = "COMPLETED";
       tx.confirmations = 12;
       db.cryptoTransactions.set(txId, tx);
     }
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: "WITHDRAWAL_APPROVED",
       resource: `tx:${txId}`,
@@ -16729,39 +22214,44 @@ adminRouter.post("/withdrawals/approve", requireAdmin, (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
-adminRouter.post("/withdrawals/reject", requireAdmin, (req, res) => {
+adminRouter.post("/withdrawals/reject", requireAdmin, async (req, res) => {
   try {
     const adminUser = req.user;
     const { txId, txType, reason } = req.body;
+    if (!txId) return res.status(400).json({ error: "txId wajib diisi" });
+    const lockOk = await redisClient.acquireIdempotencyLock(`admin-wd:${txId}`, 3e4);
+    if (!lockOk) {
+      return res.status(409).json({ error: "Penarikan sedang diproses oleh permintaan lain" });
+    }
     if (txType === "FIAT") {
       const tx = db.fiatTransactions.get(txId);
       if (!tx || tx.status !== "PENDING") return res.status(404).json({ error: "Transaksi tidak ditemukan atau sudah diproses" });
-      const userAcc = db.createOrGetAccount(tx.userId, "IDR");
-      const locked = BigInt(userAcc.balanceLocked);
-      const available = BigInt(userAcc.balanceAvailable);
-      const amountUnits = BigInt(tx.amount);
-      userAcc.balanceLocked = (locked >= amountUnits ? locked - amountUnits : 0n).toString();
-      userAcc.balanceAvailable = (available + amountUnits).toString();
-      userAcc.version += 1;
-      userAcc.updatedAt = Date.now();
+      LedgerService.refundLockedWithdrawal({
+        userId: tx.userId,
+        currency: "IDR",
+        amountUnits: BigInt(tx.amount),
+        referenceId: txId,
+        idempotencyKey: `wd-reject-${txId}`,
+        description: `Fiat withdrawal ${txId} rejected by ${adminUser.email}: ${reason || "Compliance check"}`
+      });
       tx.status = "REJECTED";
       db.fiatTransactions.set(txId, tx);
     } else {
       const tx = db.cryptoTransactions.get(txId);
       if (!tx || tx.status !== "PENDING") return res.status(404).json({ error: "Transaksi kripto tidak ditemukan atau sudah diproses" });
-      const userAcc = db.createOrGetAccount(tx.userId, tx.currency);
-      const locked = BigInt(userAcc.balanceLocked);
-      const available = BigInt(userAcc.balanceAvailable);
-      const amountUnits = BigInt(tx.amount);
-      userAcc.balanceLocked = (locked >= amountUnits ? locked - amountUnits : 0n).toString();
-      userAcc.balanceAvailable = (available + amountUnits).toString();
-      userAcc.version += 1;
-      userAcc.updatedAt = Date.now();
+      LedgerService.refundLockedWithdrawal({
+        userId: tx.userId,
+        currency: tx.currency,
+        amountUnits: BigInt(tx.amount),
+        referenceId: txId,
+        idempotencyKey: `wd-reject-${txId}`,
+        description: `Crypto withdrawal ${txId} (${tx.currency}) rejected by ${adminUser.email}: ${reason || "Compliance check"}`
+      });
       tx.status = "REJECTED";
       db.cryptoTransactions.set(txId, tx);
     }
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: "WITHDRAWAL_REJECTED",
       resource: `tx:${txId}`,
@@ -16842,7 +22332,7 @@ adminRouter.post("/users/role", requireAdmin, (req, res) => {
     targetUser.updatedAt = Date.now();
     db.users.set(userId, targetUser);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: "USER_ROLE_CHANGED",
       resource: `user:${userId}`,
@@ -16866,7 +22356,7 @@ adminRouter.post("/users/reset-2fa", requireAdmin, (req, res) => {
     targetUser.updatedAt = Date.now();
     db.users.set(userId, targetUser);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: "USER_2FA_RESET",
       resource: `user:${userId}`,
@@ -16938,7 +22428,7 @@ adminRouter.post("/pairs/create", requireAdmin, (req, res) => {
     };
     db.tradingPairs.set(pairId, newPair);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: "PAIR_CREATED",
       resource: `pair:${pairId}`,
@@ -16997,7 +22487,7 @@ adminRouter.post("/bots/emergency-stop", requireAdmin, (req, res) => {
       }
     }
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: "BOTS_EMERGENCY_STOP",
       resource: botId ? `bot:${botId}` : "bots:all",
@@ -17013,43 +22503,45 @@ adminRouter.post("/bots/emergency-stop", requireAdmin, (req, res) => {
 adminRouter.post("/ledger/adjust-balance", requireAdmin, (req, res) => {
   try {
     const adminUser = req.user;
-    const { userId, currency, amountUnits, direction, reason } = req.body;
+    const { userId, currency, amountUnits, direction, reason, idempotencyKey } = req.body;
     if (!userId || !currency || !amountUnits || !direction) {
       return res.status(400).json({ error: "Parameter tidak lengkap (userId, currency, amountUnits, direction wajib diisi)" });
     }
     const units = BigInt(amountUnits);
     if (units <= 0n) return res.status(400).json({ error: "Jumlah penyesuaian harus lebih besar dari 0" });
-    const userAcc = db.createOrGetAccount(userId, currency);
-    const treasuryAcc = db.createOrGetAccount("usr-sys-treasury-reserve-000001", currency);
-    const userAvail = BigInt(userAcc.balanceAvailable);
-    const treasuryAvail = BigInt(treasuryAcc.balanceAvailable);
-    if (direction === "CREDIT") {
-      userAcc.balanceAvailable = (userAvail + units).toString();
-      treasuryAcc.balanceAvailable = (treasuryAvail >= units ? treasuryAvail - units : 0n).toString();
-    } else {
-      if (userAvail < units) {
-        return res.status(400).json({ error: `Saldo pengguna tidak mencukupi untuk didebit sebesar ${units.toString()} units.` });
-      }
-      userAcc.balanceAvailable = (userAvail - units).toString();
-      treasuryAcc.balanceAvailable = (treasuryAvail + units).toString();
-    }
-    userAcc.version += 1;
-    userAcc.updatedAt = Date.now();
-    treasuryAcc.version += 1;
-    treasuryAcc.updatedAt = Date.now();
+    const cleanCurr = String(currency).toUpperCase();
+    const userAcc = db.createOrGetAccount(userId, cleanCurr);
+    const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, cleanCurr);
+    const adjRef = String(idempotencyKey || crypto19.randomUUID());
+    const entries = direction === "CREDIT" ? [
+      { accountId: treasuryAcc.id, entryType: "DEBIT", amount: units },
+      { accountId: userAcc.id, entryType: "CREDIT", amount: units }
+    ] : [
+      { accountId: userAcc.id, entryType: "DEBIT", amount: units },
+      { accountId: treasuryAcc.id, entryType: "CREDIT", amount: units }
+    ];
+    LedgerService.executeJournal({
+      idempotencyKey: `admin-adj-${adjRef}`,
+      txType: "FEE_COLLECTION",
+      // Administrative treasury transfer
+      referenceId: adjRef,
+      description: `Admin adjustment ${direction} ${units} ${cleanCurr} for ${userId}: ${reason || "Koreksi administratif bursa"}`,
+      entries
+    });
+    const updatedUserAcc = db.createOrGetAccount(userId, cleanCurr);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: "LEDGER_ADJUSTMENT",
-      resource: `account:${userAcc.id}`,
-      details: `Balance adjustment: ${direction} ${units.toString()} units of ${currency} for user ${userId}. Reason: ${reason || "Koreksi administratif bursa"}. Double-entry balanced via Treasury reserve.`,
+      resource: `account:${updatedUserAcc.id}`,
+      details: `Balance adjustment: ${direction} ${units.toString()} units of ${cleanCurr} for user ${userId}. Reason: ${reason || "Koreksi administratif bursa"}. Double-entry balanced via SYSTEM_TREASURY_ID.`,
       createdAt: Date.now()
     });
     db.saveToDisk();
     res.json({
       success: true,
-      message: `Penyesuaian saldo ${direction} sebesar ${units.toString()} ${currency} berhasil dicatat dalam buku besar.`,
-      newBalance: userAcc.balanceAvailable
+      message: `Penyesuaian saldo ${direction} sebesar ${units.toString()} ${cleanCurr} berhasil dicatat dalam buku besar.`,
+      newBalance: updatedUserAcc.balanceAvailable
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -17089,6 +22581,82 @@ adminRouter.post("/earn/pools/update", requireAdmin, (req, res) => {
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
+  }
+});
+adminRouter.delete("/earn/pools/:id", requireAdmin, (req, res) => {
+  try {
+    const adminUser = req.user;
+    const vaultId = String(req.params.id || "").trim();
+    if (!/^[a-zA-Z0-9_-]{3,64}$/.test(vaultId)) {
+      return res.status(400).json({ error: "ID vault tidak valid" });
+    }
+    const force = req.query.force === "1" || req.query.force === "true" || Boolean(req.body?.force);
+    const result = earnService.deleteVault(vaultId, adminUser.id, { force });
+    res.json({
+      success: true,
+      message: `Vault ${result.name} (${result.asset}) berhasil dihapus${result.refundedPositionsCount > 0 ? ` dan ${result.refundedPositionsCount} posisi (${result.refundedPrincipalDisplay} ${result.asset}) dikembalikan ke dompet Spot pengguna` : ""}.`,
+      ...result
+    });
+  } catch (err) {
+    if (err instanceof EarnVaultConflictError) {
+      return res.status(409).json({
+        error: err.message,
+        requiresForce: true,
+        dependencies: err.dependencies
+      });
+    }
+    const status = String(err?.message || "").includes("tidak ditemukan") ? 404 : 400;
+    res.status(status).json({ error: err?.message || "Gagal menghapus Earn Vault" });
+  }
+});
+adminRouter.delete("/earn/tokens/:symbol", requireAdmin, (req, res) => {
+  try {
+    const adminUser = req.user;
+    const symbol = String(req.params.symbol || "").trim().toUpperCase();
+    if (!/^[A-Z0-9]{1,20}$/.test(symbol)) {
+      return res.status(400).json({ error: "Simbol token tidak valid" });
+    }
+    const force = req.query.force === "1" || req.query.force === "true" || Boolean(req.body?.force);
+    const result = earnService.deleteVaultsByAsset(symbol, adminUser.id, {
+      force,
+      throwIfEmpty: true
+    });
+    res.json({
+      success: true,
+      message: `${result.deletedCount} vault token ${result.asset} berhasil dihapus${result.refundedPositionsCount > 0 ? ` (${result.refundedPositionsCount} posisi senilai ${result.refundedPrincipalDisplay} ${result.asset} dikembalikan ke dompet Spot)` : ""}.`,
+      ...result
+    });
+  } catch (err) {
+    if (err instanceof EarnVaultConflictError) {
+      return res.status(409).json({
+        error: err.message,
+        requiresForce: true,
+        dependencies: err.dependencies
+      });
+    }
+    const status = String(err?.message || "").includes("Tidak ditemukan") ? 404 : 400;
+    res.status(status).json({ error: err?.message || "Gagal menghapus vault token" });
+  }
+});
+adminRouter.post("/earn/pools/cleanup-delisted", requireAdmin, (req, res) => {
+  try {
+    const adminUser = req.user;
+    const force = req.query.force === "1" || req.query.force === "true" || Boolean(req.body?.force);
+    const result = earnService.cleanupOrphanedVaults(adminUser.id, { force });
+    res.json({
+      success: true,
+      message: result.deletedCount > 0 ? `${result.deletedCount} vault aset terhapus/delisted (${result.affectedAssets.join(", ")}) berhasil dibersihkan${result.refundedPositionsCount > 0 ? ` (${result.refundedPositionsCount} posisi direfund ke dompet Spot)` : ""}.` : "Tidak ada vault aset terhapus atau delisted yang perlu dibersihkan.",
+      ...result
+    });
+  } catch (err) {
+    if (err instanceof EarnVaultConflictError) {
+      return res.status(409).json({
+        error: err.message,
+        requiresForce: true,
+        dependencies: err.dependencies
+      });
+    }
+    res.status(400).json({ error: err?.message || "Gagal membersihkan vault aset delisted" });
   }
 });
 adminRouter.get("/earn/positions", requireAdmin, (req, res) => {
@@ -17177,33 +22745,52 @@ adminRouter.post("/treasury-fees/sweep", requireAdmin, (req, res) => {
     res.status(400).json({ error: err.message || "Gagal melakukan sweep fee ke treasury" });
   }
 });
-var defaultMasters = [
-  { id: "trader-apex", name: "ApexQuant Master", asset: "BTC/IDR", roi30d: 48.2, winRate: 78.5, maxDrawdown: 6.2, followers: 412, profitShareBps: 1e3, status: "APPROVED" },
-  { id: "trader-crypto-king", name: "CryptoKing ID", asset: "ETH/IDR", roi30d: 32.8, winRate: 71, maxDrawdown: 8.5, followers: 289, profitShareBps: 1200, status: "APPROVED" },
-  { id: "trader-scalper-pro", name: "ScalperPro 24/7", asset: "SOL/IDR", roi30d: 64.5, winRate: 65.4, maxDrawdown: 12.1, followers: 580, profitShareBps: 1500, status: "APPROVED" }
-];
-adminRouter.get("/copy-trading/masters", requireAdmin, (req, res) => {
-  res.json(defaultMasters);
+adminRouter.get("/copy-trading/masters", requireAdmin, (_req, res) => {
+  try {
+    res.json(copyTradingService.listAdminMasters());
+  } catch (err) {
+    res.status(500).json({ error: err?.message || "Gagal memuat daftar Master Trader" });
+  }
 });
 adminRouter.post("/copy-trading/masters/update", requireAdmin, (req, res) => {
   try {
     const adminUser = req.user;
-    const { masterId, status, profitShareBps } = req.body;
-    const master = defaultMasters.find((m) => m.id === masterId);
-    if (!master) return res.status(404).json({ error: "Master trader tidak ditemukan" });
-    if (status !== void 0) master.status = status;
-    if (profitShareBps !== void 0) master.profitShareBps = Number(profitShareBps);
-    db.auditLogs.push({
-      id: crypto18.randomUUID(),
-      actorId: adminUser.id,
-      action: "COPY_MASTER_UPDATED",
-      resource: `master:${masterId}`,
-      details: `Master trader ${masterId} updated: Status ${master.status}, Profit Share ${master.profitShareBps / 100}% by admin ${adminUser.email}`,
-      createdAt: Date.now()
+    const { masterId, status, profitShareBps, badge, maxFollowers, riskScore } = req.body || {};
+    if (!masterId) return res.status(400).json({ error: "masterId wajib diisi" });
+    const master = copyTradingService.adminUpdateMaster(
+      String(masterId),
+      { status, profitShareBps, badge, maxFollowers, riskScore },
+      adminUser.id
+    );
+    res.json({
+      success: true,
+      message: `Master trader ${master.name} berhasil diperbarui (Status: ${master.status}, Profit Share: ${master.profitSharePct}%).`,
+      master
     });
-    res.json({ success: true, message: `Master trader ${masterId} berhasil diperbarui!`, master });
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(400).json({ error: err?.message || "Gagal memperbarui Master Trader" });
+  }
+});
+adminRouter.post("/copy-trading/masters/execute-signal", requireAdmin, (req, res) => {
+  try {
+    const { masterId, pairId, side, quantity, price, orderType } = req.body || {};
+    if (!masterId || !pairId || side !== "BUY" && side !== "SELL" || !quantity) {
+      return res.status(400).json({ error: "masterId, pairId, side (BUY/SELL), dan quantity wajib diisi." });
+    }
+    const result = copyTradingService.executeMasterSignal(String(masterId), {
+      pairId: String(pairId),
+      side,
+      quantity: String(quantity),
+      price: price ? String(price) : void 0,
+      orderType: orderType === "LIMIT" ? "LIMIT" : "MARKET"
+    });
+    res.json({
+      success: true,
+      message: `Sinyal Master ${side} ${quantity} pada ${pairId} tereksekusi (${result.trades.length} matched trade, ${result.mirroredOrdersCount} mirror ke pengikut).`,
+      ...result
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal mengeksekusi sinyal Master" });
   }
 });
 var defaultVipTiers = [
@@ -17226,13 +22813,14 @@ adminRouter.post("/vip-tiers/update", requireAdmin, (req, res) => {
     if (makerFeeBps !== void 0) t.makerFeeBps = Number(makerFeeBps);
     if (takerFeeBps !== void 0) t.takerFeeBps = Number(takerFeeBps);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser.id,
       action: "VIP_TIER_UPDATED",
       resource: `vip:tier_${tier}`,
       details: `VIP Tier ${tier} fees updated: Maker ${t.makerFeeBps} bps, Taker ${t.takerFeeBps} bps by admin ${adminUser.email}`,
       createdAt: Date.now()
     });
+    db.scheduleSave();
     res.json({ success: true, message: `VIP Tier ${tier} berhasil diperbarui!`, tier: t });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -17335,7 +22923,7 @@ adminRouter.post("/external-ws/whitelist/add", requireAdmin, async (req, res) =>
       db.getEnabledExternalWsSymbols("bybit")
     );
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "EXTERNAL_WS_WHITELIST_ADDED",
       resource: `ws_pair:${rawSymbol}`,
@@ -17372,7 +22960,7 @@ adminRouter.post("/external-ws/whitelist/toggle", requireAdmin, (req, res) => {
       db.getEnabledExternalWsSymbols("bybit")
     );
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "EXTERNAL_WS_WHITELIST_TOGGLED",
       resource: `ws_pair:${rawSymbol}`,
@@ -17403,7 +22991,7 @@ adminRouter.post("/external-ws/whitelist/remove", requireAdmin, (req, res) => {
       db.getEnabledExternalWsSymbols("bybit")
     );
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "EXTERNAL_WS_WHITELIST_REMOVED",
       resource: `ws_pair:${rawSymbol}`,
@@ -17517,7 +23105,7 @@ adminRouter.post("/assets", requireAdmin, (req, res) => {
     const contractAddress = String(req.body?.contractAddress || "").trim().slice(0, 160);
     const now = Date.now();
     const newAsset = {
-      id: `ast-${rawSymbol.toLowerCase()}-${crypto18.randomUUID().slice(0, 8)}`,
+      id: `ast-${rawSymbol.toLowerCase()}-${crypto19.randomUUID().slice(0, 8)}`,
       symbol: rawSymbol,
       name: rawName,
       logoUrl,
@@ -17535,9 +23123,10 @@ adminRouter.post("/assets", requireAdmin, (req, res) => {
       createdAt: now,
       updatedAt: now
     };
+    db.deletedAssetSymbols.delete(rawSymbol);
     db.assets.set(newAsset.id, newAsset);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "ASSET_CREATED",
       resource: `asset:${newAsset.symbol}`,
@@ -17686,7 +23275,7 @@ adminRouter.put("/assets/:id", requireAdmin, (req, res) => {
     asset.updatedAt = Date.now();
     db.assets.set(asset.id, asset);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "ASSET_UPDATED",
       resource: `asset:${asset.symbol}`,
@@ -17704,6 +23293,114 @@ adminRouter.put("/assets/:id", requireAdmin, (req, res) => {
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
+  }
+});
+adminRouter.delete("/assets/:id", requireAdmin, (req, res) => {
+  try {
+    const adminUser = req.user;
+    const assetId = String(req.params.id || "").trim();
+    const asset = db.assets.get(assetId) || Array.from(db.assets.values()).find((a) => a.symbol.toUpperCase() === assetId.toUpperCase());
+    if (!asset) {
+      return res.status(404).json({ error: `Aset ${assetId} tidak ditemukan.` });
+    }
+    const sym = asset.symbol.toUpperCase();
+    if (sym === "IDR") {
+      return res.status(400).json({
+        error: "Mata uang dasar IDR tidak dapat dihapus karena merupakan settlement utama bursa."
+      });
+    }
+    const force = req.query.force === "1" || req.query.force === "true" || Boolean(req.body?.force);
+    const linkedPairs = Array.from(db.tradingPairs.values()).filter(
+      (p) => p.baseCurrency.toUpperCase() === sym || p.quoteCurrency.toUpperCase() === sym
+    );
+    const linkedPairIds = new Set(linkedPairs.map((p) => p.id));
+    const openOrders = Array.from(db.orders.values()).filter(
+      (o) => linkedPairIds.has(o.pairId) && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")
+    );
+    const activeBots2 = Array.from(db.botInstances.values()).filter(
+      (b) => linkedPairIds.has(b.pairId) && (b.status === "RUNNING" || b.status === "PAUSED" || b.status === "READY")
+    );
+    const activeEarnPositions = Array.from(db.earnPositions.values()).filter(
+      (p) => p.asset.toUpperCase() === sym && p.status !== "REDEEMED"
+    );
+    const holdersWithBalance = Array.from(db.ledgerAccounts.values()).filter(
+      (acc) => !acc.userId.startsWith("sys-") && acc.currency.toUpperCase() === sym && BigInt(acc.balanceAvailable) + BigInt(acc.balanceLocked) > 0n
+    );
+    const hasDependencies = linkedPairs.length > 0 || openOrders.length > 0 || activeBots2.length > 0 || activeEarnPositions.length > 0 || holdersWithBalance.length > 0;
+    if (hasDependencies && !force) {
+      return res.status(409).json({
+        error: `Token ${sym} masih memiliki keterkaitan aktif. Gunakan opsi Hapus Paksa (Force Delete) untuk membersihkan pair & order terbuka secara atomik.`,
+        requiresForce: true,
+        dependencies: {
+          linkedPairs: linkedPairs.map((p) => p.id),
+          openOrdersCount: openOrders.length,
+          activeBotsCount: activeBots2.length,
+          activeEarnPositionsCount: activeEarnPositions.length,
+          holdersCount: holdersWithBalance.length
+        }
+      });
+    }
+    const now = Date.now();
+    let cancelledOrdersCount = 0;
+    for (const order of openOrders) {
+      try {
+        matchingEngine.cancelOrder(order.id, order.userId, order.pairId, "ADMIN");
+        cancelledOrdersCount++;
+      } catch (err) {
+        console.warn(`[Admin Delete Asset] Gagal batalkan order ${order.id}:`, err?.message || err);
+      }
+    }
+    let stoppedBotsCount = 0;
+    for (const bot of activeBots2) {
+      bot.status = "STOPPED";
+      bot.stoppedAt = now;
+      bot.updatedAt = now;
+      bot.lastExecutionResult = `Auto-stopped because asset ${sym} was deleted by admin`;
+      db.botInstances.set(bot.id, bot);
+      stoppedBotsCount++;
+    }
+    let removedPairsCount = 0;
+    for (const pair of linkedPairs) {
+      db.tradingPairs.delete(pair.id);
+      db.markets.delete(pair.id);
+      removedPairsCount++;
+    }
+    for (const [reqId, lr] of db.listingRequests.entries()) {
+      if (lr.assetId === asset.id || lr.quoteAssetId === asset.id) {
+        db.listingRequests.delete(reqId);
+      }
+    }
+    const purgedEarn = earnService.deleteVaultsByAsset(sym, adminUser?.id || "ADMIN", {
+      force,
+      throwIfEmpty: false,
+      reason: `Aset ${sym} dihapus permanen melalui Asset Management`
+    });
+    db.deletedAssetSymbols.add(sym);
+    db.assets.delete(asset.id);
+    db.auditLogs.push({
+      id: crypto19.randomUUID(),
+      actorId: adminUser?.id || "ADMIN",
+      action: "ASSET_DELETED",
+      resource: `asset:${sym}`,
+      details: `Token/Aset ${sym} (${asset.name}) dihapus permanen oleh ${adminUser?.email} (force=${force}, removedPairs=${removedPairsCount}, cancelledOrders=${cancelledOrdersCount}, stoppedBots=${stoppedBotsCount}, removedEarnVaults=${purgedEarn.deletedCount}, refundedEarnPositions=${purgedEarn.refundedPositionsCount}).`,
+      createdAt: now
+    });
+    db.saveToDisk();
+    const serializedList = Array.from(db.assets.values()).map(serializeAdminAsset);
+    marketWsService.broadcastAssetsUpdated(serializedList);
+    marketWsService.broadcastTickerSnapshot();
+    res.json({
+      success: true,
+      message: `Token ${sym} (${asset.name}) berhasil dihapus permanen${removedPairsCount > 0 ? ` beserta ${removedPairsCount} pair pasar` : ""}${purgedEarn.deletedCount > 0 ? ` dan ${purgedEarn.deletedCount} vault Earn` : ""}.`,
+      deletedSymbol: sym,
+      removedPairsCount,
+      cancelledOrdersCount,
+      stoppedBotsCount,
+      removedEarnVaultsCount: purgedEarn.deletedCount,
+      refundedEarnPositionsCount: purgedEarn.refundedPositionsCount
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal menghapus aset token" });
   }
 });
 adminRouter.post("/pairs/delist-schedule", requireAdmin, (req, res) => {
@@ -17786,7 +23483,7 @@ init_database();
 
 // server/services/listing/ListingService.ts
 init_database();
-import crypto19 from "crypto";
+import crypto20 from "crypto";
 var ListingService = class {
   /**
    * Validate network-specific contract address format
@@ -17835,7 +23532,7 @@ var ListingService = class {
       throw new Error(`Aset bertipe TOKEN pada jaringan ${input.network} wajib menyertakan contractAddress.`);
     }
     this.validateContractAddress(input.network, input.contractAddress);
-    const assetId = crypto19.randomUUID();
+    const assetId = crypto20.randomUUID();
     const now = Date.now();
     const asset = {
       id: assetId,
@@ -17963,7 +23660,7 @@ var ListingService = class {
       throw new Error(`Listing untuk pasangan ${baseAsset.symbol}/${quoteAsset.symbol} sudah ada (Status: ${existingListing.status})`);
     }
     this.validateFinancialParameters({ ...input, quoteSymbol: quoteAsset.symbol });
-    const listingId = crypto19.randomUUID();
+    const listingId = crypto20.randomUUID();
     const now = Date.now();
     const listing = {
       id: listingId,
@@ -18122,7 +23819,7 @@ var ListingService = class {
     if (existingApproval && existingApproval.configVersion === listing.version && existingApproval.decision === "APPROVED") {
       throw new Error(`Listing versi ${listing.version} sudah memiliki persetujuan aktif.`);
     }
-    const approvalId = crypto19.randomUUID();
+    const approvalId = crypto20.randomUUID();
     const approval = {
       id: approvalId,
       listingRequestId: listing.id,
@@ -18176,7 +23873,7 @@ var ListingService = class {
     if (!reason || reason.trim().length < 5) {
       throw new Error("Alasan penolakan (rejection reason) wajib diisi minimal 5 karakter.");
     }
-    const approvalId = crypto19.randomUUID();
+    const approvalId = crypto20.randomUUID();
     const approval = {
       id: approvalId,
       listingRequestId: listing.id,
@@ -18390,7 +24087,7 @@ var ListingService = class {
 
 // server/services/listingService.ts
 init_database();
-import crypto20 from "crypto";
+import crypto21 from "crypto";
 init_PrecisionMath();
 var ListingService2 = class {
   /**
@@ -18583,11 +24280,11 @@ var ListingService2 = class {
       throw new Error("Format simbol token harus 2-12 karakter alfanumerik huruf besar.");
     }
     ListingService.validateContractAddress(input.network, input.contractAddress);
-    const applicationId = `REQ-${Date.now().toString(36).toUpperCase()}-${crypto20.randomBytes(3).toString("hex").toUpperCase()}`;
+    const applicationId = `REQ-${Date.now().toString(36).toUpperCase()}-${crypto21.randomBytes(3).toString("hex").toUpperCase()}`;
     const now = Date.now();
     let asset = Array.from(db.assets.values()).find((a) => a.symbol === symbol);
     if (!asset) {
-      const assetId = crypto20.randomUUID();
+      const assetId = crypto21.randomUUID();
       asset = {
         id: assetId,
         symbol,
@@ -18606,7 +24303,7 @@ var ListingService2 = class {
     }
     const isUsdtQuote = (input.quoteCurrency || "").toUpperCase() === "USDT";
     const quoteAsset = ListingService.getQuoteAsset(isUsdtQuote ? "USDT" : "IDR");
-    const listingId = crypto20.randomUUID();
+    const listingId = crypto21.randomUUID();
     const tickSize = isUsdtQuote ? "10000" : "100";
     const baseLotDefault = asset.decimals >= 2 ? (10n ** BigInt(asset.decimals - 2)).toString() : "1";
     const lotSize = baseLotDefault;
@@ -19549,7 +25246,7 @@ marketsRouter.get("/:symbol", (req, res) => {
 
 // server/routes/risk.ts
 import { Router as Router9 } from "express";
-import crypto21 from "crypto";
+import crypto22 from "crypto";
 init_database();
 var riskRouter = Router9();
 riskRouter.get("/suspicious-activity", requireAdmin, (req, res) => {
@@ -19588,14 +25285,16 @@ riskRouter.post("/account-freeze", requireAdmin, (req, res) => {
     if (!targetUser) return res.status(404).json({ error: "User tidak ditemukan" });
     targetUser.status = freeze ? "frozen" : "active";
     targetUser.updatedAt = Date.now();
+    db.users.set(userId, targetUser);
     db.auditLogs.push({
-      id: crypto21.randomUUID(),
+      id: crypto22.randomUUID(),
       actorId: adminUser.id,
       action: freeze ? "ACCOUNT_FROZEN" : "ACCOUNT_UNFROZEN",
       resource: `user:${userId}`,
       details: `User status changed to ${targetUser.status}. Reason: ${reason || "AML/Compliance investigation"}`,
       createdAt: Date.now()
     });
+    db.scheduleSave();
     res.json({
       success: true,
       message: `Akun ${targetUser.email} berhasil ${freeze ? "DIBEKUKAN (FROZEN)" : "DIAKTIFKAN KEMBALI"}`,
@@ -19617,17 +25316,18 @@ riskRouter.get("/export-report", requireAdmin, (req, res) => {
     totalTrades: db.trades.length,
     totalFiatTransactions: db.fiatTransactions.size,
     totalCryptoTransactions: db.cryptoTransactions.size,
-    systemInvariantsValid: true
+    systemInvariantsValid: LedgerService.verifyGlobalInvariants().isConsistent
   };
   res.json(report);
 });
 
 // server/routes/bot.ts
 import { Router as Router10 } from "express";
-import crypto22 from "crypto";
+import crypto23 from "crypto";
 import fs3 from "fs";
 import path3 from "path";
 init_database();
+init_postgresStore();
 init_PrecisionMath();
 var botRouter = Router10();
 var requireAuthOrHmac = (req, res, next) => {
@@ -19673,43 +25373,120 @@ function getBotDataDirectory() {
 }
 var activeBots = /* @__PURE__ */ new Map();
 var botIntervals = /* @__PURE__ */ new Map();
-var saveBotsTimer = null;
-function scheduleSaveBots() {
-  if (saveBotsTimer) clearTimeout(saveBotsTimer);
-  saveBotsTimer = setTimeout(() => {
-    saveBotsToDisk();
-    saveBotsTimer = null;
-  }, 5e3);
+var botStartTimers = /* @__PURE__ */ new Set();
+var isBotEngineShuttingDown = false;
+function stopAllVolumeBots() {
+  isBotEngineShuttingDown = true;
+  for (const t of botStartTimers) {
+    clearTimeout(t);
+  }
+  botStartTimers.clear();
+  for (const timer of botIntervals.values()) {
+    clearInterval(timer);
+  }
+  botIntervals.clear();
 }
-function saveBotsToDisk() {
+var saveBotsTimer = null;
+var isBotsDirty = false;
+var isSavingBotsAsync = false;
+var lastBotsFlushedAt = 0;
+var lastBotsAsyncSavedAt = 0;
+function fastBotStringify(obj) {
   try {
-    const dir = getBotDataDirectory();
-    if (!fs3.existsSync(dir)) fs3.mkdirSync(dir, { recursive: true });
-    for (const bot of activeBots.values()) {
-      if (bot.deployedOrderIds && bot.deployedOrderIds.length > 80) {
-        bot.deployedOrderIds = bot.deployedOrderIds.slice(-80);
-      }
-      if (bot.logs && bot.logs.length > 80) {
-        bot.logs = bot.logs.slice(0, 80);
+    return JSON.stringify(obj);
+  } catch {
+    return JSON.stringify(
+      obj,
+      (_key, value) => typeof value === "bigint" ? value.toString() : value
+    );
+  }
+}
+function prepareBotsSnapshotPayload() {
+  const dir = getBotDataDirectory();
+  if (!fs3.existsSync(dir)) fs3.mkdirSync(dir, { recursive: true });
+  for (const bot of activeBots.values()) {
+    if (bot.deployedOrderIds && bot.deployedOrderIds.length > 80) {
+      bot.deployedOrderIds = bot.deployedOrderIds.slice(-80);
+    }
+    if (bot.logs && bot.logs.length > 80) {
+      bot.logs = bot.logs.slice(0, 80);
+    }
+  }
+  const botsArray = Array.from(activeBots.values());
+  const jsonStr = fastBotStringify(botsArray);
+  const targetFiles = [
+    path3.join(dir, "bots_state.json"),
+    path3.join(dir, "bot_state.json")
+  ];
+  const bundledDir = path3.resolve(process.cwd(), "server", "data");
+  if (path3.resolve(dir) !== path3.resolve(bundledDir) && fs3.existsSync(bundledDir)) {
+    targetFiles.push(path3.join(bundledDir, "bots_state.json"));
+    targetFiles.push(path3.join(bundledDir, "bot_state.json"));
+  }
+  return { jsonStr, targetFiles };
+}
+function scheduleSaveBots() {
+  isBotsDirty = true;
+  if (saveBotsTimer) return;
+  saveBotsTimer = setTimeout(() => {
+    saveBotsTimer = null;
+    void saveBotsToDiskAsync();
+  }, 18e3);
+  if (typeof saveBotsTimer.unref === "function") {
+    saveBotsTimer.unref();
+  }
+}
+async function saveBotsToDiskAsync() {
+  if (isSavingBotsAsync) return;
+  isSavingBotsAsync = true;
+  isBotsDirty = false;
+  lastBotsAsyncSavedAt = Date.now();
+  try {
+    const { jsonStr, targetFiles } = prepareBotsSnapshotPayload();
+    if (postgresStore.isReady()) {
+      await postgresStore.saveSnapshot("bots_state", jsonStr, Date.now());
+      if (process.env.ENABLE_DISK_MIRROR !== "true") {
+        return;
       }
     }
-    const botsArray = Array.from(activeBots.values());
-    const jsonStr = JSON.stringify(
-      botsArray,
-      (key, value) => typeof value === "bigint" ? value.toString() : value
-    );
-    const targetFiles = [
-      path3.join(dir, "bots_state.json"),
-      path3.join(dir, "bot_state.json")
-    ];
-    const bundledDir = path3.resolve(process.cwd(), "server", "data");
-    if (dir !== bundledDir && fs3.existsSync(bundledDir)) {
+    for (const filePath of targetFiles) {
       try {
-        targetFiles.push(path3.join(bundledDir, "bots_state.json"));
-        targetFiles.push(path3.join(bundledDir, "bot_state.json"));
+        const tempFile = `${filePath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+        await fs3.promises.writeFile(tempFile, jsonStr, "utf-8");
+        try {
+          await fs3.promises.rename(tempFile, filePath);
+        } catch {
+          await fs3.promises.copyFile(tempFile, filePath);
+          try {
+            await fs3.promises.unlink(tempFile);
+          } catch {
+          }
+        }
       } catch {
       }
     }
+  } catch (err) {
+    console.error("[DIMONEX Bot Engine] Gagal menyimpan bots asinkron ke disk:", err);
+  } finally {
+    isSavingBotsAsync = false;
+    if (isBotsDirty && !saveBotsTimer) {
+      scheduleSaveBots();
+    }
+  }
+}
+function flushBotsSync() {
+  if (saveBotsTimer) {
+    clearTimeout(saveBotsTimer);
+    saveBotsTimer = null;
+  }
+  const now = Date.now();
+  if (now - lastBotsFlushedAt < 1500) {
+    return;
+  }
+  lastBotsFlushedAt = now;
+  try {
+    isBotsDirty = false;
+    const { jsonStr, targetFiles } = prepareBotsSnapshotPayload();
     for (const filePath of targetFiles) {
       try {
         const tempFile = `${filePath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
@@ -19723,7 +25500,7 @@ function saveBotsToDisk() {
           } catch {
           }
         }
-      } catch (fErr) {
+      } catch {
       }
     }
   } catch (err) {
@@ -19763,7 +25540,7 @@ botRouter.get("/open-orders", requireAuthOrHmac, (req, res) => {
   const userBots = Array.from(activeBots.values()).filter((b) => b.userId === user.id);
   const botOrderIds = /* @__PURE__ */ new Set();
   userBots.forEach((b) => b.deployedOrderIds.forEach((id) => botOrderIds.add(id)));
-  const openOrders = Array.from(db.orders.values()).filter((o) => o.userId === user.id && (botOrderIds.has(o.id) || o.clientOrderId && o.clientOrderId.startsWith("bot-")) && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")).sort((a, b) => b.createdAt - a.createdAt);
+  const openOrders = db.getUserOpenOrders(user.id, false).filter((o) => botOrderIds.has(o.id) || o.clientOrderId && o.clientOrderId.startsWith("bot-")).sort((a, b) => b.createdAt - a.createdAt);
   res.json(openOrders);
 });
 botRouter.post("/grid/deploy", requireAuthOrHmac, (req, res) => {
@@ -19784,6 +25561,9 @@ botRouter.post("/grid/deploy", requireAuthOrHmac, (req, res) => {
       });
     }
     const reqInvestmentUnits = PrecisionMath.parseToUnits(totalInvestmentIdr, pair.quoteDecimals);
+    if (reqInvestmentUnits <= 0n) {
+      return res.status(400).json({ error: "Total investasi harus lebih besar dari 0" });
+    }
     const userQuoteAcc = db.createOrGetAccount(user.id, pair.quoteCurrency);
     const availableQuoteUnits = BigInt(userQuoteAcc.balanceAvailable);
     if (availableQuoteUnits < reqInvestmentUnits) {
@@ -19794,16 +25574,16 @@ botRouter.post("/grid/deploy", requireAuthOrHmac, (req, res) => {
     const lowerUnits = PrecisionMath.parseToUnits(lowerPrice, pair.quoteDecimals);
     const upperUnits = PrecisionMath.parseToUnits(upperPrice, pair.quoteDecimals);
     const currentPriceUnits = BigInt(pair.lastPrice);
-    if (lowerUnits >= upperUnits) {
-      return res.status(400).json({ error: "Batas harga bawah harus lebih kecil dari batas harga atas" });
+    if (lowerUnits <= 0n || lowerUnits >= upperUnits) {
+      return res.status(400).json({ error: "Batas harga bawah harus positif dan lebih kecil dari batas harga atas" });
     }
-    const count = parseInt(gridCount, 10);
-    if (count < 3 || count > 30) {
+    const count = parseInt(String(gridCount), 10);
+    if (!Number.isInteger(count) || count < 3 || count > 30) {
       return res.status(400).json({ error: "Jumlah grid harus di antara 3 sampai 30" });
     }
     const priceStep = (upperUnits - lowerUnits) / BigInt(count);
     const budgetPerGridIdr = PrecisionMath.parseToUnits(totalInvestmentIdr, 2) / BigInt(count);
-    const botId = `bot-grid-${crypto22.randomUUID().slice(0, 8)}`;
+    const botId = `bot-grid-${crypto23.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -19910,11 +25690,18 @@ botRouter.post("/layers/deploy", requireAuthOrHmac, (req, res) => {
         error: `Bot Tangga ${side} aktif untuk pair ${pairId} sudah berjalan (${duplicate.name}). Hentikan bot sebelumnya sebelum membuat ladder baru.`
       });
     }
+    if (side !== "BUY" && side !== "SELL") {
+      return res.status(400).json({ error: "Parameter side harus BUY atau SELL" });
+    }
     const baseStartPriceUnits = PrecisionMath.parseToUnits(startPrice, pair.quoteDecimals);
-    const count = parseInt(layerCount, 10);
-    const stepBps = Math.round(parseFloat(priceStepPercent) * 100);
+    const count = parseInt(String(layerCount), 10);
+    const stepPct = Number(priceStepPercent);
     const qtyUnits = PrecisionMath.parseToUnits(quantityPerLayer, pair.baseDecimals);
-    if (count < 2 || count > 20) {
+    if (baseStartPriceUnits <= 0n || qtyUnits <= 0n || !Number.isFinite(stepPct) || stepPct <= 0 || stepPct > 50) {
+      return res.status(400).json({ error: "Harga awal, kuantitas per layer, dan step persen (> 0% s/d 50%) harus positif valid" });
+    }
+    const stepBps = Math.max(1, Math.round(stepPct * 100));
+    if (!Number.isInteger(count) || count < 2 || count > 20) {
       return res.status(400).json({ error: "Jumlah layer order harus antara 2 sampai 20" });
     }
     const calculatedStepUnits = baseStartPriceUnits * BigInt(stepBps) / 10000n;
@@ -19943,7 +25730,7 @@ botRouter.post("/layers/deploy", requireAuthOrHmac, (req, res) => {
         });
       }
     }
-    const botId = `bot-layer-${crypto22.randomUUID().slice(0, 8)}`;
+    const botId = `bot-layer-${crypto23.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -20017,10 +25804,22 @@ botRouter.post("/smart-trade/deploy", requireAuthOrHmac, (req, res) => {
         error: `Bot Smart Trade aktif untuk pair ${pairId} sudah berjalan (${duplicate.name}). Hentikan bot sebelumnya sebelum meluncurkan baru.`
       });
     }
+    if (side !== "BUY" && side !== "SELL") {
+      return res.status(400).json({ error: "Parameter side harus BUY atau SELL" });
+    }
     const totalVolumeUnits = PrecisionMath.parseToUnits(totalVolume, pair.baseDecimals);
     const targetPriceUnits = PrecisionMath.parseToUnits(targetPrice, pair.quoteDecimals);
-    const slices = parseInt(sliceCount, 10);
+    const slices = parseInt(String(sliceCount), 10);
+    if (totalVolumeUnits <= 0n || targetPriceUnits <= 0n) {
+      return res.status(400).json({ error: "Target volume dan harga target harus lebih besar dari 0" });
+    }
+    if (!Number.isInteger(slices) || slices < 1 || slices > 50) {
+      return res.status(400).json({ error: "sliceCount harus bilangan bulat antara 1 sampai 50" });
+    }
     const sliceQtyUnits = totalVolumeUnits / BigInt(slices);
+    if (sliceQtyUnits <= 0n) {
+      return res.status(400).json({ error: "Volume per slice terlalu kecil setelah dibagi sliceCount" });
+    }
     if (side === "BUY") {
       const totalQuoteNeeded = PrecisionMath.calculateQuoteAmount(totalVolumeUnits, pair.baseDecimals, targetPriceUnits);
       const quoteAcc = db.createOrGetAccount(user.id, pair.quoteCurrency);
@@ -20039,7 +25838,7 @@ botRouter.post("/smart-trade/deploy", requireAuthOrHmac, (req, res) => {
         });
       }
     }
-    const botId = `bot-smart-${crypto22.randomUUID().slice(0, 8)}`;
+    const botId = `bot-smart-${crypto23.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -20099,6 +25898,7 @@ botRouter.post("/smart-trade/deploy", requireAuthOrHmac, (req, res) => {
   }
 });
 function startVolumeBotRunner(botId) {
+  if (isBotEngineShuttingDown) return;
   const bot = activeBots.get(botId);
   if (!bot || bot.status !== "RUNNING") return;
   const pair = db.tradingPairs.get(bot.pairId);
@@ -20224,6 +26024,7 @@ function startVolumeBotRunner(botId) {
   };
   executeTick();
   const interval = setInterval(executeTick, delayMs);
+  interval.unref?.();
   botIntervals.set(botId, interval);
 }
 function loadBotsFromDisk() {
@@ -20259,9 +26060,14 @@ function loadBotsFromDisk() {
                 if (bot.status === "RUNNING" && bot.strategy === "VOLUME_BOT") {
                   const delay = 2500 + volIdx * 250;
                   volIdx++;
-                  setTimeout(() => {
-                    startVolumeBotRunner(bot.id);
+                  const t = setTimeout(() => {
+                    botStartTimers.delete(t);
+                    if (!isBotEngineShuttingDown) {
+                      startVolumeBotRunner(bot.id);
+                    }
                   }, delay);
+                  t.unref?.();
+                  botStartTimers.add(t);
                 }
               }
               console.log(`[DIMONEX Bot Engine] Berhasil memuat ${activeBots.size} bot dari disk (${p}).`);
@@ -20278,13 +26084,54 @@ function loadBotsFromDisk() {
       }
     }
     const onExit = () => {
-      saveBotsToDisk();
+      flushBotsSync();
     };
     process.on("SIGINT", onExit);
     process.on("SIGTERM", onExit);
     process.on("beforeExit", onExit);
   } catch (err) {
     console.warn("[DIMONEX Bot Engine] Gagal memuat bots dari disk:", err);
+  }
+}
+async function bootstrapBotsFromPostgres() {
+  if (!postgresStore.isReady()) return;
+  try {
+    const snap = await postgresStore.loadSnapshot("bots_state");
+    if (snap && Array.isArray(snap.payload) && snap.payload.length >= activeBots.size && snap.payload.length > 0) {
+      for (const timer of botIntervals.values()) {
+        clearInterval(timer);
+      }
+      botIntervals.clear();
+      activeBots.clear();
+      let volIdx = 0;
+      for (const bot of snap.payload) {
+        if (bot.deployedOrderIds && bot.deployedOrderIds.length > 80) {
+          bot.deployedOrderIds = bot.deployedOrderIds.slice(-80);
+        }
+        if (bot.logs && bot.logs.length > 80) {
+          bot.logs = bot.logs.slice(0, 80);
+        }
+        activeBots.set(bot.id, bot);
+        if (bot.status === "RUNNING" && bot.strategy === "VOLUME_BOT") {
+          const delay = 2500 + volIdx * 250;
+          volIdx++;
+          const t = setTimeout(() => {
+            botStartTimers.delete(t);
+            if (!isBotEngineShuttingDown) {
+              startVolumeBotRunner(bot.id);
+            }
+          }, delay);
+          t.unref?.();
+          botStartTimers.add(t);
+        }
+      }
+      console.log(`[DIMONEX Bot Engine] Berhasil memuat ${activeBots.size} bot dari PostgreSQL.`);
+      return;
+    }
+    const { jsonStr } = prepareBotsSnapshotPayload();
+    await postgresStore.saveSnapshot("bots_state", jsonStr, Date.now());
+  } catch (err) {
+    console.warn("[DIMONEX Bot Engine] Sinkronisasi PostgreSQL gagal:", err?.message || err);
   }
 }
 loadBotsFromDisk();
@@ -20316,13 +26163,15 @@ botRouter.post("/volume/deploy", requireAuthOrHmac, (req, res) => {
         error: `Bot Volume Maker aktif untuk pair ${pairId} sudah berjalan (${duplicate.name}). Hentikan bot sebelumnya sebelum meluncurkan bot baru.`
       });
     }
+    const targetVolumeUnits = PrecisionMath.parseToUnits(targetVolumeReach, pair.baseDecimals);
     const minPriceUnits = PrecisionMath.parseToUnits(minPrice, pair.quoteDecimals);
     const maxPriceUnits = PrecisionMath.parseToUnits(maxPrice, pair.quoteDecimals);
-    if (minPriceUnits >= maxPriceUnits) {
-      return res.status(400).json({ error: "Harga minimum harus lebih kecil dari harga maksimum" });
+    if (targetVolumeUnits <= 0n || minPriceUnits <= 0n || minPriceUnits >= maxPriceUnits) {
+      return res.status(400).json({ error: "Target volume harus positif dan harga minimum harus positif serta lebih kecil dari harga maksimum" });
     }
-    const delaySec = Math.max(1, parseInt(String(delaySecondAmount || 3), 10));
-    const botId = `bot-vol-${crypto22.randomUUID().slice(0, 8)}`;
+    const rawDelay = parseInt(String(delaySecondAmount || 3), 10);
+    const delaySec = Number.isFinite(rawDelay) ? Math.max(1, Math.min(3600, rawDelay)) : 3;
+    const botId = `bot-vol-${crypto23.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -20464,7 +26313,7 @@ import { Router as Router11 } from "express";
 
 // server/services/bots/VolumeExecutionV2Service.ts
 init_database();
-import crypto23 from "crypto";
+import crypto24 from "crypto";
 init_PrecisionMath();
 var MAX_LOGS_PER_BOT = 120;
 var MAX_TRACKED_TRADE_IDS = 5e3;
@@ -20476,7 +26325,7 @@ function randomBigIntInRange(minUnits, maxUnits) {
   const byteLength = Math.max(1, Math.ceil(bitLength / 8));
   const mask = (1n << BigInt(bitLength)) - 1n;
   for (let attempt = 0; attempt < 64; attempt++) {
-    const bytes2 = crypto23.randomBytes(byteLength);
+    const bytes2 = crypto24.randomBytes(byteLength);
     let candidate = 0n;
     for (let i = 0; i < bytes2.length; i++) {
       candidate = candidate << 8n | BigInt(bytes2[i]);
@@ -20486,7 +26335,7 @@ function randomBigIntInRange(minUnits, maxUnits) {
       return minUnits + candidate;
     }
   }
-  const bytes = crypto23.randomBytes(byteLength);
+  const bytes = crypto24.randomBytes(byteLength);
   let fallback = 0n;
   for (let i = 0; i < bytes.length; i++) {
     fallback = fallback << 8n | BigInt(bytes[i]);
@@ -21071,7 +26920,7 @@ var VolumeExecutionV2Service = class {
       }
     }
     const now = Date.now();
-    const botId = `vx2-${crypto23.randomUUID().slice(0, 12)}`;
+    const botId = `vx2-${crypto24.randomUUID().slice(0, 12)}`;
     const defaultName = `${config.strategy} ${config.side} ${pair.baseCurrency} V2 (${config.mode})`;
     const bot = {
       id: botId,
@@ -21141,6 +26990,7 @@ var VolumeExecutionV2Service = class {
     const timer = setInterval(() => {
       this.executeTick(botId);
     }, intervalMs);
+    timer.unref?.();
     this.workers.set(botId, timer);
   }
   clearWorker(botId) {
@@ -21149,6 +26999,12 @@ var VolumeExecutionV2Service = class {
       clearInterval(existing);
       this.workers.delete(botId);
     }
+  }
+  shutdown() {
+    for (const timer of this.workers.values()) {
+      clearInterval(timer);
+    }
+    this.workers.clear();
   }
   /**
    * Risk-halt bot and automatically cancel any open bot-owned orders.
@@ -21979,14 +27835,14 @@ volumeExecutionV2Router.post("/:botId/reconcile", requireAuthOrHmac, (req, res) 
 import fs4 from "fs";
 import path4 from "path";
 import { Router as Router12 } from "express";
-import crypto25 from "crypto";
+import crypto26 from "crypto";
 init_database();
 init_PriceAggregatorService();
 init_FxConversionService();
 
 // server/services/backtest/HftBacktestEngine.ts
 init_database();
-import crypto24 from "crypto";
+import crypto25 from "crypto";
 init_PrecisionMath();
 var HftBacktestEngine = class {
   static {
@@ -22220,7 +28076,7 @@ var HftBacktestEngine = class {
     if (replayTicks.length === 0) {
       throw new Error(`Tidak ada event harga valid untuk disimulasikan pada ${req.pairId}.`);
     }
-    const hash = crypto24.createHash("sha256");
+    const hash = crypto25.createHash("sha256");
     hash.update(`${req.pairId}:${dataSourceMode}:${replayTicks.length}`);
     for (const tk of replayTicks) {
       hash.update(`|${tk.id}:${tk.journalId || "none"}:${tk.timestamp}:${tk.priceUnits.toString()}:${tk.qtyUnits.toString()}`);
@@ -22545,7 +28401,7 @@ var HftBacktestEngine = class {
       return a.level - b.level;
     });
     const result = {
-      runId: `bt-${Date.now()}-${crypto24.randomBytes(2).toString("hex")}`,
+      runId: `bt-${Date.now()}-${crypto25.randomBytes(2).toString("hex")}`,
       label: req.label?.trim() || `${pattern.replace(/_/g, " ")} (${timeframe}, \xB1${boundPct ?? "custom"}%)`,
       createdAt: Date.now(),
       pairId: pair.id,
@@ -23077,6 +28933,13 @@ var PortfolioRebalanceService = class _PortfolioRebalanceService {
         console.error("[PortfolioRebalance] Error in periodic rebalance cycle:", err);
       }
     }, 1e4);
+    this.checkIntervalTimer.unref?.();
+  }
+  stop() {
+    if (this.checkIntervalTimer) {
+      clearInterval(this.checkIntervalTimer);
+      this.checkIntervalTimer = null;
+    }
   }
 };
 var portfolioRebalanceService = PortfolioRebalanceService.getInstance();
@@ -23086,71 +28949,150 @@ init_PrecisionMath();
 var mmConsoleRouter = Router12();
 var requireMMOrAdmin = (req, res, next) => {
   const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    const token = authHeader.slice(7);
-    const user = AuthService.authenticateToken(token);
-    if (user) {
-      req.user = user;
-      req.token = token;
-      return next();
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ error: "Otorisasi diperlukan: Token tidak ditemukan" });
+  }
+  const token = authHeader.slice(7);
+  const user = AuthService.authenticateToken(token);
+  if (!user) {
+    return res.status(401).json({ error: "Sesi tidak valid atau kedaluwarsa" });
+  }
+  const role = (user.role || "").toUpperCase();
+  if (role !== "MM" && role !== "ADMIN" && role !== "SUPERADMIN") {
+    return res.status(403).json({ error: "Akses ditolak: Memerlukan hak akses Market Maker (MM) atau Administrator (ADMIN)" });
+  }
+  req.user = user;
+  req.token = token;
+  return next();
+};
+function buildMmOverviewData(user) {
+  const isSuper = (user.role || "").toUpperCase() === "ADMIN" || (user.role || "").toUpperCase() === "SUPERADMIN";
+  const allBots = [];
+  for (const b of db.botInstances.values()) {
+    if (isSuper || b.ownerUserId === user.id) {
+      allBots.push(b);
     }
   }
-  const mmUser = db.users.get("usr-mm-0000-0000-000000000001") || Array.from(db.users.values()).find((u) => (u.role || "").toUpperCase() === "MM" || (u.role || "").toUpperCase() === "ADMIN");
-  if (mmUser) {
-    req.user = mmUser;
-    return next();
-  }
-  return res.status(401).json({ error: "Otorisasi diperlukan: Token tidak ditemukan" });
-};
-mmConsoleRouter.get("/overview", requireMMOrAdmin, (req, res) => {
-  const user = req.user;
-  const isSuper = (user.role || "").toUpperCase() === "ADMIN" || (user.role || "").toUpperCase() === "SUPERADMIN";
-  const allBots = Array.from(db.botInstances.values()).filter((b) => isSuper || b.ownerUserId === user.id);
   let activeBotsCount = 0;
   let totalSubmitted = 0;
   let totalFilled = 0;
   let totalVolumeBaseUnits = 0n;
   let totalTradesCount = 0;
   const botOrderIds = /* @__PURE__ */ new Set();
-  allBots.forEach((b) => {
+  for (const b of allBots) {
     if (b.status === "RUNNING") activeBotsCount++;
     totalSubmitted += b.stats.ordersSubmitted;
     totalFilled += b.stats.ordersFilled;
     totalVolumeBaseUnits += BigInt(b.stats.executedVolume || "0");
     totalTradesCount += b.stats.totalTrades;
-    b.deployedOrderIds.forEach((id) => botOrderIds.add(id));
-  });
+    for (const id of b.deployedOrderIds) {
+      botOrderIds.add(id);
+    }
+  }
   const now = Date.now();
   const dayAgo = now - 24 * 60 * 60 * 1e3;
   let bot24hVolumeQuoteUnits = 0n;
   let bot24hTradesCount = 0;
-  for (const trade of db.trades) {
-    if (trade.createdAt >= dayAgo) {
-      const isBotTrade = botOrderIds.has(trade.makerOrderId) || botOrderIds.has(trade.takerOrderId) || trade.makerUserId?.startsWith("bot-") || trade.takerUserId?.startsWith("bot-") || trade.makerUserId === user.id || trade.takerUserId === user.id;
-      if (isBotTrade) {
-        bot24hTradesCount++;
-        const pair = db.tradingPairs.get(trade.pairId);
-        const baseDec = pair ? pair.baseDecimals : 8;
-        const tradeVal = BigInt(trade.price) * BigInt(trade.quantity) / 10n ** BigInt(baseDec);
-        bot24hVolumeQuoteUnits += tradeVal;
-      }
+  for (let i = db.trades.length - 1; i >= 0; i--) {
+    const trade = db.trades[i];
+    if (!trade) continue;
+    if (trade.createdAt < dayAgo) break;
+    const isBotTrade = botOrderIds.has(trade.makerOrderId) || botOrderIds.has(trade.takerOrderId) || trade.makerUserId?.startsWith("bot-") || trade.takerUserId?.startsWith("bot-") || trade.makerUserId === user.id || trade.takerUserId === user.id;
+    if (isBotTrade) {
+      bot24hTradesCount++;
+      const pair = db.tradingPairs.get(trade.pairId);
+      const baseDec = pair ? pair.baseDecimals : 8;
+      const tradeVal = BigInt(trade.price) * BigInt(trade.quantity) / 10n ** BigInt(baseDec);
+      bot24hVolumeQuoteUnits += tradeVal;
     }
   }
   const mmAccounts = db.getUserAccounts(user.id);
-  res.json({
-    totalBots: allBots.length,
-    activeBots: activeBotsCount,
-    ordersSubmitted: totalSubmitted,
-    ordersFilled: totalFilled,
-    executedVolumeBaseUnits: totalVolumeBaseUnits.toString(),
-    bot24hVolumeQuoteUnits: bot24hVolumeQuoteUnits.toString(),
-    bot24hVolumeFormattedIdr: PrecisionMath.formatIDRDisplay(bot24hVolumeQuoteUnits),
-    bot24hTradesCount,
-    totalTrades: totalTradesCount,
-    killSwitchActive: db.riskControls.isKillSwitchActive,
+  return {
+    allBots,
+    botOrderIds,
+    overview: {
+      totalBots: allBots.length,
+      activeBots: activeBotsCount,
+      ordersSubmitted: totalSubmitted,
+      ordersFilled: totalFilled,
+      executedVolumeBaseUnits: totalVolumeBaseUnits.toString(),
+      bot24hVolumeQuoteUnits: bot24hVolumeQuoteUnits.toString(),
+      bot24hVolumeFormattedIdr: PrecisionMath.formatIDRDisplay(bot24hVolumeQuoteUnits),
+      bot24hTradesCount,
+      totalTrades: totalTradesCount,
+      killSwitchActive: db.riskControls.isKillSwitchActive,
+      riskControls: db.riskControls,
+      balances: mmAccounts
+    }
+  };
+}
+function getBotOrdersFast(botOrderIds, limit = 200) {
+  const botOrders = [];
+  for (const o of db.orders.values()) {
+    if (botOrderIds.has(o.id) || o.clientOrderId && o.clientOrderId.startsWith("bot-")) {
+      botOrders.push(o);
+    }
+  }
+  botOrders.sort((a, b) => b.createdAt - a.createdAt);
+  return botOrders.slice(0, limit);
+}
+function getBotTradesFast(botOrderIds, limit = 100) {
+  const botTrades = [];
+  for (let i = db.trades.length - 1; i >= 0; i--) {
+    const t = db.trades[i];
+    if (!t) continue;
+    if (botOrderIds.has(t.makerOrderId) || botOrderIds.has(t.takerOrderId)) {
+      botTrades.push(t);
+      if (botTrades.length >= limit) break;
+    }
+  }
+  return botTrades;
+}
+var mmSnapshotCache = /* @__PURE__ */ new Map();
+mmConsoleRouter.get("/snapshot", requireMMOrAdmin, (req, res) => {
+  const user = req.user;
+  const environment = req.query.environment || void 0;
+  const selectedBotId = req.query.selectedBotId || "";
+  const includeLogs = req.query.includeLogs === "1" || req.query.includeLogs === "true";
+  const cacheKey = `${user.id}:${environment || "ALL"}:${selectedBotId}:${includeLogs ? "1" : "0"}`;
+  const now = Date.now();
+  const cached = mmSnapshotCache.get(cacheKey);
+  if (cached && now < cached.expiresAt) {
+    return res.json(cached.payload);
+  }
+  const { allBots, botOrderIds, overview } = buildMmOverviewData(user);
+  const instances = (environment ? allBots.filter((b) => b.environment === environment) : [...allBots]).sort((a, b) => b.createdAt - a.createdAt);
+  const orders = getBotOrdersFast(botOrderIds, 200);
+  const trades = getBotTradesFast(botOrderIds, 100);
+  const triggers = priceThresholdService.listTriggers(environment);
+  const events = priceThresholdService.listEvents(environment, 80);
+  let selectedBotLogs;
+  if (includeLogs) {
+    const targetId = selectedBotId || instances[0]?.id;
+    const targetBot = targetId ? db.botInstances.get(targetId) : void 0;
+    selectedBotLogs = targetBot?.logs || [];
+  }
+  const payload = {
+    overview,
+    instances,
+    orders,
+    trades,
     riskControls: db.riskControls,
-    balances: mmAccounts
-  });
+    thresholds: { success: true, triggers, events },
+    ...includeLogs ? { selectedBotLogs } : {}
+  };
+  mmSnapshotCache.set(cacheKey, { payload, expiresAt: now + 1e3 });
+  if (mmSnapshotCache.size > 32) {
+    for (const [k, v] of mmSnapshotCache.entries()) {
+      if (v.expiresAt <= now) mmSnapshotCache.delete(k);
+    }
+  }
+  res.json(payload);
+});
+mmConsoleRouter.get("/overview", requireMMOrAdmin, (req, res) => {
+  const user = req.user;
+  const { overview } = buildMmOverviewData(user);
+  res.json(overview);
 });
 mmConsoleRouter.get("/instances", requireMMOrAdmin, (req, res) => {
   const user = req.user;
@@ -23219,7 +29161,7 @@ mmConsoleRouter.post("/order-bot/create", requireMMOrAdmin, (req, res) => {
       jitter_timing_pct: Number(jitter_timing_pct || 10),
       jitter_price_pct: Number(jitter_price_pct || 2)
     };
-    const botId = `bot-ord-${crypto25.randomUUID().slice(0, 8)}`;
+    const botId = `bot-ord-${crypto26.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -23296,7 +29238,7 @@ mmConsoleRouter.post("/volume-bot/create", requireMMOrAdmin, (req, res) => {
       vol_idr_start_threshold: String(vol_idr_start_threshold || "0"),
       volume_sell_account_id: volume_sell_account_id || void 0
     };
-    const botId = `bot-vol-${crypto25.randomUUID().slice(0, 8)}`;
+    const botId = `bot-vol-${crypto26.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -23388,7 +29330,7 @@ mmConsoleRouter.post("/volume-spread-bot/create", requireMMOrAdmin, (req, res) =
       executedQuoteVolumeUnits: "0",
       spreadSelfTradesCount: 0
     };
-    const botId = `bot-vsp-${crypto25.randomUUID().slice(0, 8)}`;
+    const botId = `bot-vsp-${crypto26.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name: String(name).trim(),
@@ -23437,7 +29379,7 @@ mmConsoleRouter.post("/instance/clone", requireMMOrAdmin, (req, res) => {
     if (!sourceBot) {
       return res.status(404).json({ error: "Source bot tidak ditemukan." });
     }
-    const clonedId = `bot-${sourceBot.botType.toLowerCase().slice(0, 3)}-${crypto25.randomUUID().slice(0, 8)}`;
+    const clonedId = `bot-${sourceBot.botType.toLowerCase().slice(0, 3)}-${crypto26.randomUUID().slice(0, 8)}`;
     const clonedOrderConfig = sourceBot.orderBotConfig ? {
       ...JSON.parse(JSON.stringify(sourceBot.orderBotConfig)),
       ...overrides?.orderBotConfig || {}
@@ -23861,7 +29803,7 @@ mmConsoleRouter.post("/instance/:id/reset-anchor", requireMMOrAdmin, (req, res) 
       });
     }
     db.auditLogs.push({
-      id: crypto25.randomUUID(),
+      id: crypto26.randomUUID(),
       actorId: user.id,
       action: "MOVEMENT_BOT_ANCHOR_RESET",
       resource: `bot:${bot.id}`,
@@ -23913,20 +29855,24 @@ mmConsoleRouter.get("/activity-all", requireMMOrAdmin, (req, res) => {
 mmConsoleRouter.get("/orders", requireMMOrAdmin, (req, res) => {
   const user = req.user;
   const isSuper = (user.role || "").toUpperCase() === "ADMIN" || (user.role || "").toUpperCase() === "SUPERADMIN";
-  const userBots = Array.from(db.botInstances.values()).filter((b) => isSuper || b.ownerUserId === user.id);
   const botOrderIds = /* @__PURE__ */ new Set();
-  userBots.forEach((b) => b.deployedOrderIds.forEach((id) => botOrderIds.add(id)));
-  const botOrders = Array.from(db.orders.values()).filter((o) => botOrderIds.has(o.id) || o.clientOrderId && o.clientOrderId.startsWith("bot-")).sort((a, b) => b.createdAt - a.createdAt).slice(0, 200);
-  res.json(botOrders);
+  for (const b of db.botInstances.values()) {
+    if (isSuper || b.ownerUserId === user.id) {
+      for (const id of b.deployedOrderIds) botOrderIds.add(id);
+    }
+  }
+  res.json(getBotOrdersFast(botOrderIds, 200));
 });
 mmConsoleRouter.get("/trades", requireMMOrAdmin, (req, res) => {
   const user = req.user;
   const isSuper = (user.role || "").toUpperCase() === "ADMIN" || (user.role || "").toUpperCase() === "SUPERADMIN";
-  const userBots = Array.from(db.botInstances.values()).filter((b) => isSuper || b.ownerUserId === user.id);
   const botOrderIds = /* @__PURE__ */ new Set();
-  userBots.forEach((b) => b.deployedOrderIds.forEach((id) => botOrderIds.add(id)));
-  const botTrades = db.trades.filter((t) => botOrderIds.has(t.makerOrderId) || botOrderIds.has(t.takerOrderId)).slice(-100).reverse();
-  res.json(botTrades);
+  for (const b of db.botInstances.values()) {
+    if (isSuper || b.ownerUserId === user.id) {
+      for (const id of b.deployedOrderIds) botOrderIds.add(id);
+    }
+  }
+  res.json(getBotTradesFast(botOrderIds, 100));
 });
 mmConsoleRouter.get("/risk-controls", requireMMOrAdmin, (req, res) => {
   res.json(db.riskControls);
@@ -24016,7 +29962,7 @@ mmConsoleRouter.post("/csv/import-confirm", requireMMOrAdmin, (req, res) => {
     for (const r of rows) {
       const data = r.data || r;
       const bType = data.botType || defaultBotType || "ORDER_BOT";
-      const botId = `bot-${bType.toLowerCase().slice(0, 3)}-${crypto25.randomUUID().slice(0, 8)}`;
+      const botId = `bot-${bType.toLowerCase().slice(0, 3)}-${crypto26.randomUUID().slice(0, 8)}`;
       let orderCfg;
       let volCfg;
       if (bType === "ORDER_BOT") {
@@ -24281,6 +30227,7 @@ mmConsoleRouter.get("/fx-rate", requireMMOrAdmin, (req, res) => {
     const currentRate = fxConversionService.getCurrentRate();
     const history = fxConversionService.getAuditHistory();
     const config = fxConversionService.getConfig();
+    const providerDiagnostics = fxConversionService.getProviderDiagnostics();
     const btcRef = priceAggregatorService.getReferencePrice("BTC-IDR");
     const ethRef = priceAggregatorService.getReferencePrice("ETH-IDR");
     const usdtRef = priceAggregatorService.getReferencePrice("USDT-IDR");
@@ -24292,6 +30239,7 @@ mmConsoleRouter.get("/fx-rate", requireMMOrAdmin, (req, res) => {
       currentRate,
       history,
       config,
+      providerDiagnostics,
       spotFormulas: {
         "BTC-IDR": fxConversionService.convertSpotPair("BTC", btcUsdtPrice),
         "ETH-IDR": fxConversionService.convertSpotPair("ETH", ethUsdtPrice),
@@ -24312,6 +30260,7 @@ mmConsoleRouter.get("/fx-status", requireMMOrAdmin, (_req, res) => {
     const currentRate = fxConversionService.getCurrentRate();
     const config = fxConversionService.getConfig();
     const history = fxConversionService.getAuditHistory();
+    const providerDiagnostics = fxConversionService.getProviderDiagnostics();
     res.json({
       success: true,
       effectiveRateIdr: currentRate.rate,
@@ -24324,6 +30273,7 @@ mmConsoleRouter.get("/fx-status", requireMMOrAdmin, (_req, res) => {
       notes: currentRate.notes,
       currentRate,
       config,
+      providerDiagnostics,
       history
     });
   } catch (err) {
@@ -24357,21 +30307,40 @@ mmConsoleRouter.post("/fx-rate", requireAdmin, (req, res) => {
       source: result.rateRecord?.source,
       message: `Kurs USDT/IDR berhasil diperbarui menjadi Rp ${result.rateRecord?.rate.toLocaleString("id-ID")}. Kunci manual diaktifkan.`,
       rateRecord: result.rateRecord,
-      config: fxConversionService.getConfig()
+      config: fxConversionService.getConfig(),
+      providerDiagnostics: fxConversionService.getProviderDiagnostics()
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
 });
-mmConsoleRouter.post("/fx-rate/config", requireAdmin, (req, res) => {
+mmConsoleRouter.post("/fx-rate/config", requireAdmin, async (req, res) => {
   try {
     const user = req.user;
-    const { syncIntervalMinutes, isManualLocked } = req.body;
-    const config = fxConversionService.updateConfig({ syncIntervalMinutes, isManualLocked }, user.email);
+    const { syncIntervalMinutes, isManualLocked, preferredSource, syncNow } = req.body || {};
+    if (preferredSource !== void 0 && !["AUTO", "COINGECKO", "BINANCE_WS", "COINMARKETCAP"].includes(preferredSource)) {
+      return res.status(400).json({
+        error: "preferredSource harus salah satu dari AUTO, COINGECKO, BINANCE_WS, atau COINMARKETCAP."
+      });
+    }
+    const prevSource = fxConversionService.getConfig().preferredSource;
+    const config = fxConversionService.updateConfig(
+      { syncIntervalMinutes, isManualLocked, preferredSource },
+      user.email
+    );
+    let syncResult = null;
+    const shouldSyncImmediately = !config.isManualLocked && (Boolean(syncNow) || preferredSource !== void 0 && preferredSource !== prevSource);
+    if (shouldSyncImmediately) {
+      syncResult = await fxConversionService.fetchAndSyncLiveRate(user.email, 6, true);
+    }
+    const currentRate = fxConversionService.getCurrentRate();
     res.json({
       success: true,
-      message: `Pengaturan interval kurs FX berhasil diperbarui (Interval: ${config.syncIntervalMinutes}m, Kunci Manual: ${config.isManualLocked}).`,
-      config
+      message: syncResult?.success && syncResult.rateRecord ? `Sumber FX diatur ke ${config.preferredSource}. Kurs diperbarui dari ${syncResult.source || config.preferredSource}: Rp ${syncResult.rateRecord.rate.toLocaleString("id-ID")}.` : `Pengaturan FX diperbarui (Sumber: ${config.preferredSource}, Interval: ${config.syncIntervalMinutes}m, Kunci Manual: ${config.isManualLocked}).`,
+      config,
+      currentRate,
+      rateRecord: currentRate,
+      providerDiagnostics: fxConversionService.getProviderDiagnostics()
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -24398,36 +30367,45 @@ mmConsoleRouter.post("/fx-rate/update", requireAdmin, (req, res) => {
       success: true,
       message: `Kurs USDT/IDR berhasil diperbarui menjadi Rp ${result.rateRecord?.rate.toLocaleString("id-ID")}. Kunci manual diaktifkan.`,
       rateRecord: result.rateRecord,
-      config: fxConversionService.getConfig()
+      config: fxConversionService.getConfig(),
+      providerDiagnostics: fxConversionService.getProviderDiagnostics()
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
 });
-mmConsoleRouter.post("/fx-rate/sync-cmc", requireMMOrAdmin, async (req, res) => {
+var handleSyncLiveFxRate = async (req, res) => {
   try {
     const user = req.user;
-    const { validityHours, force } = req.body;
+    const { validityHours, force, source } = req.body || {};
+    const validOverride = source && ["AUTO", "COINGECKO", "BINANCE_WS", "COINMARKETCAP"].includes(source) ? source : void 0;
     const result = await fxConversionService.fetchAndSyncLiveRate(
       user.email,
       parseInt(String(validityHours || 6), 10),
-      Boolean(force)
+      force !== void 0 ? Boolean(force) : true,
+      validOverride
     );
     if (!result.success || !result.rateRecord) {
-      return res.status(502).json({ error: result.error || "Gagal memanggil API harga live USDT/IDR." });
+      return res.status(502).json({
+        error: result.error || "Gagal memanggil API harga live USDT/IDR.",
+        providerDiagnostics: fxConversionService.getProviderDiagnostics()
+      });
     }
     res.json({
       success: true,
       cached: result.cached,
       source: result.source,
-      message: result.cached ? result.message || "Menggunakan kurs ter-cache dari interval sebelumnya (Hemat Kuota API)." : `Kurs USDT/IDR berhasil disinkronkan dari ${result.source || "API"} menjadi Rp ${result.rateRecord.rate.toLocaleString("id-ID")}.`,
+      message: result.cached ? result.message || "Menggunakan kurs ter-cache dari interval sebelumnya." : `Kurs USDT/IDR berhasil disinkronkan dari ${result.source || "API"} menjadi Rp ${result.rateRecord.rate.toLocaleString("id-ID")}.`,
       rateRecord: result.rateRecord,
-      config: fxConversionService.getConfig()
+      config: fxConversionService.getConfig(),
+      providerDiagnostics: fxConversionService.getProviderDiagnostics()
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
-});
+};
+mmConsoleRouter.post("/fx-rate/sync-cmc", requireMMOrAdmin, handleSyncLiveFxRate);
+mmConsoleRouter.post("/fx-rate/sync-live", requireMMOrAdmin, handleSyncLiveFxRate);
 mmConsoleRouter.post("/price-follower/create", requireMMOrAdmin, (req, res) => {
   try {
     const user = req.user;
@@ -24487,7 +30465,7 @@ mmConsoleRouter.post("/price-follower/create", requireMMOrAdmin, (req, res) => {
       enabled: true,
       dry_run: Boolean(dry_run)
     };
-    const botId = `bot-fol-${crypto25.randomUUID().slice(0, 8)}`;
+    const botId = `bot-fol-${crypto26.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -24612,7 +30590,7 @@ mmConsoleRouter.post("/depth-liquidity/create", requireMMOrAdmin, (req, res) => 
       enabled: true,
       activeOrderIds: []
     };
-    const botId = `bot-dep-${crypto25.randomUUID().slice(0, 8)}`;
+    const botId = `bot-dep-${crypto26.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -24773,7 +30751,7 @@ mmConsoleRouter.post("/movement-depth/create", requireMMOrAdmin, (req, res) => {
       enabled: true,
       activeOrderIds: []
     };
-    const botId = `bot-mov-${crypto25.randomUUID().slice(0, 8)}`;
+    const botId = `bot-mov-${crypto26.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -24807,7 +30785,7 @@ mmConsoleRouter.post("/movement-depth/create", requireMMOrAdmin, (req, res) => {
     };
     db.botInstances.set(botId, bot);
     db.auditLogs.push({
-      id: crypto25.randomUUID(),
+      id: crypto26.randomUUID(),
       actorId: user.id,
       action: "MOVEMENT_DEPTH_BOT_CREATED",
       resource: `bot:${botId}`,
@@ -24880,7 +30858,7 @@ mmConsoleRouter.post("/quant-hft/create", requireMMOrAdmin, (req, res) => {
       reprice_interval_ms: Number(reprice_interval_ms || 1500),
       activeOrderIds: []
     };
-    const botId = `bot-qhft-${Date.now()}-${crypto25.randomBytes(2).toString("hex")}`;
+    const botId = `bot-qhft-${Date.now()}-${crypto26.randomBytes(2).toString("hex")}`;
     const bot = {
       id: botId,
       name,
@@ -25109,7 +31087,7 @@ mmConsoleRouter.post("/smart-hft/create", requireMMOrAdmin, (req, res) => {
       totalBars,
       lastRepriceTimestamp: 0
     };
-    const botId = `bot-shft-${Date.now()}-${crypto25.randomBytes(2).toString("hex")}`;
+    const botId = `bot-shft-${Date.now()}-${crypto26.randomBytes(2).toString("hex")}`;
     const bot = {
       id: botId,
       name,
@@ -25319,7 +31297,7 @@ mmConsoleRouter.post("/advanced-bot/create", requireMMOrAdmin, (req, res) => {
       activeOrderIds: [],
       riskWarnings: []
     };
-    const botId = `bot-amm-${Date.now()}-${crypto25.randomBytes(2).toString("hex")}`;
+    const botId = `bot-amm-${Date.now()}-${crypto26.randomBytes(2).toString("hex")}`;
     const bot = {
       id: botId,
       name,
@@ -25699,7 +31677,7 @@ import { Router as Router13 } from "express";
 
 // server/services/FuturesEngine.ts
 init_database();
-import crypto26 from "crypto";
+import crypto27 from "crypto";
 init_PrecisionMath();
 var FuturesEngineService = class {
   constructor() {
@@ -25711,6 +31689,7 @@ var FuturesEngineService = class {
     this.timer = setInterval(() => {
       this.evaluateMarkAndOrders();
     }, 1500);
+    this.timer.unref?.();
     console.log("[DIMONEX FuturesEngine] Real Perpetual Futures engine aktif (1500ms mark/order loop).");
   }
   stop() {
@@ -25731,8 +31710,10 @@ var FuturesEngineService = class {
   getLiveBookPrices(pair) {
     const book = matchingEngine.getOrderBook(pair.id);
     const lastUnits = BigInt(pair.lastPrice || "0");
-    const bestBidUnits = book.bids.length > 0 && BigInt(book.bids[0].price) > 0n ? BigInt(book.bids[0].price) : lastUnits;
-    const bestAskUnits = book.asks.length > 0 && BigInt(book.asks[0].price) > 0n ? BigInt(book.asks[0].price) : lastUnits;
+    const bestBid = book.bestBidPrice;
+    const bestAsk = book.bestAskPrice;
+    const bestBidUnits = bestBid !== null && bestBid > 0n ? bestBid : lastUnits;
+    const bestAskUnits = bestAsk !== null && bestAsk > 0n ? bestAsk : lastUnits;
     return { lastUnits, bestBidUnits, bestAskUnits };
   }
   calculateNotionalQuoteUnits(sizeUnits, baseDecimals, priceUnits) {
@@ -25915,7 +31896,7 @@ var FuturesEngineService = class {
     LedgerService.lockBalance(user.id, pair.quoteCurrency, totalLockNeeded);
     const now = Date.now();
     const order = {
-      id: `ford-${crypto26.randomUUID().slice(0, 8)}`,
+      id: `ford-${crypto27.randomUUID().slice(0, 8)}`,
       userId: user.id,
       pairId: pair.id,
       baseCurrency: pair.baseCurrency,
@@ -26007,7 +31988,7 @@ var FuturesEngineService = class {
         order.leverage
       );
       position = {
-        id: `fpos-${crypto26.randomUUID().slice(0, 8)}`,
+        id: `fpos-${crypto27.randomUUID().slice(0, 8)}`,
         userId: order.userId,
         pairId: order.pairId,
         baseCurrency: order.baseCurrency,
@@ -26175,44 +32156,100 @@ var FuturesEngineService = class {
     try {
       for (const ord of db.futuresOrders.values()) {
         if (ord.status !== "OPEN") continue;
-        const pair = db.tradingPairs.get(ord.pairId);
-        if (!pair || pair.isHalted || !pair.isActive) continue;
-        const { lastUnits, bestBidUnits, bestAskUnits } = this.getLiveBookPrices(pair);
-        const liveRef = ord.side === "LONG" ? bestAskUnits > 0n ? bestAskUnits : lastUnits : bestBidUnits > 0n ? bestBidUnits : lastUnits;
-        if (liveRef <= 0n) continue;
-        const limitUnits = BigInt(ord.limitPriceUnits);
-        const shouldFill = ord.side === "LONG" && liveRef <= limitUnits || ord.side === "SHORT" && liveRef >= limitUnits;
-        if (shouldFill) {
-          this.fillOrderIntoPosition(ord, limitUnits, pair);
-          db.futuresOrders.set(ord.id, ord);
-          db.scheduleSave();
-          marketWsService.broadcast("ticker", {
-            type: "futures_update",
-            userId: ord.userId,
-            pairId: ord.pairId
-          });
+        try {
+          const pair = db.tradingPairs.get(ord.pairId);
+          if (!pair || pair.isHalted || !pair.isActive) continue;
+          const { lastUnits, bestBidUnits, bestAskUnits } = this.getLiveBookPrices(pair);
+          const liveRef = ord.side === "LONG" ? bestAskUnits > 0n ? bestAskUnits : lastUnits : bestBidUnits > 0n ? bestBidUnits : lastUnits;
+          if (liveRef <= 0n) continue;
+          const limitUnits = BigInt(ord.limitPriceUnits);
+          const shouldFill = ord.side === "LONG" && liveRef <= limitUnits || ord.side === "SHORT" && liveRef >= limitUnits;
+          if (shouldFill) {
+            this.fillOrderIntoPosition(ord, limitUnits, pair);
+            db.futuresOrders.set(ord.id, ord);
+            db.scheduleSave();
+            marketWsService.broadcast("ticker", {
+              type: "futures_update",
+              userId: ord.userId,
+              pairId: ord.pairId
+            });
+          }
+        } catch (ordErr) {
+          console.error(`[FuturesEngine] Order evaluation failed for ${ord.id}:`, ordErr);
+        }
+      }
+      const crossEquityMap = /* @__PURE__ */ new Map();
+      for (const pos of db.futuresPositions.values()) {
+        if (pos.status !== "OPEN") continue;
+        try {
+          const pair = db.tradingPairs.get(pos.pairId);
+          if (!pair || !pair.lastPrice) continue;
+          const markUnits = BigInt(pair.lastPrice);
+          if (markUnits <= 0n) continue;
+          pos.markPriceUnits = markUnits.toString();
+          const { unrealizedPnlUnits, roePct } = this.computeUnrealizedPnl(pos, markUnits);
+          pos.unrealizedPnlUnits = unrealizedPnlUnits.toString();
+          pos.roePct = roePct;
+          if (pos.marginMode === "CROSS") {
+            const key = `${pos.userId}:${pos.quoteCurrency}`;
+            let agg = crossEquityMap.get(key);
+            if (!agg) {
+              const acc = db.getAccount(pos.userId, pos.quoteCurrency);
+              agg = {
+                availUnits: acc ? BigInt(acc.balanceAvailable) : 0n,
+                lockedUnits: 0n,
+                unrealizedPnlUnits: 0n,
+                maintRequiredUnits: 0n
+              };
+              crossEquityMap.set(key, agg);
+            }
+            const notional = this.calculateNotionalQuoteUnits(BigInt(pos.sizeUnits), pos.baseDecimals, markUnits);
+            agg.lockedUnits += BigInt(pos.marginLockedUnits);
+            agg.unrealizedPnlUnits += unrealizedPnlUnits;
+            agg.maintRequiredUnits += notional * 50n / 10000n;
+          }
+        } catch (markErr) {
+          console.error(`[FuturesEngine] Mark valuation failed for position ${pos.id}:`, markErr);
         }
       }
       for (const pos of db.futuresPositions.values()) {
         if (pos.status !== "OPEN") continue;
-        const pair = db.tradingPairs.get(pos.pairId);
-        if (!pair || !pair.lastPrice) continue;
-        const markUnits = BigInt(pair.lastPrice);
-        const liqUnits = BigInt(pos.liqPriceUnits);
-        pos.markPriceUnits = markUnits.toString();
-        const isLiquidated = pos.side === "LONG" && markUnits <= liqUnits || pos.side === "SHORT" && markUnits >= liqUnits;
-        if (isLiquidated) {
-          this.closePosition(pos.userId, pos.id, true);
-          marketWsService.broadcast("ticker", {
-            type: "futures_update",
-            userId: pos.userId,
-            pairId: pos.pairId
-          });
-        } else {
-          const { unrealizedPnlUnits, roePct } = this.computeUnrealizedPnl(pos, markUnits);
-          pos.unrealizedPnlUnits = unrealizedPnlUnits.toString();
-          pos.roePct = roePct;
-          db.futuresPositions.set(pos.id, pos);
+        try {
+          const pair = db.tradingPairs.get(pos.pairId);
+          if (!pair || !pair.lastPrice) continue;
+          const markUnits = BigInt(pair.lastPrice);
+          if (markUnits <= 0n) continue;
+          const liqUnits = BigInt(pos.liqPriceUnits);
+          const unrealizedPnlUnits = BigInt(pos.unrealizedPnlUnits || "0");
+          const marginLocked = BigInt(pos.marginLockedUnits);
+          const notional = this.calculateNotionalQuoteUnits(BigInt(pos.sizeUnits), pos.baseDecimals, markUnits);
+          const maintMargin = notional * 50n / 10000n;
+          let isLiquidated = false;
+          if (pos.marginMode === "ISOLATED") {
+            const priceBreached = pos.side === "LONG" && markUnits <= liqUnits || pos.side === "SHORT" && markUnits >= liqUnits;
+            const equityBreached = marginLocked + unrealizedPnlUnits <= maintMargin;
+            isLiquidated = priceBreached || equityBreached;
+          } else {
+            const cross = crossEquityMap.get(`${pos.userId}:${pos.quoteCurrency}`);
+            if (cross) {
+              const totalCrossEquity = cross.availUnits + cross.lockedUnits + cross.unrealizedPnlUnits;
+              isLiquidated = totalCrossEquity <= cross.maintRequiredUnits;
+            } else {
+              isLiquidated = pos.side === "LONG" && markUnits <= liqUnits || pos.side === "SHORT" && markUnits >= liqUnits;
+            }
+          }
+          if (isLiquidated) {
+            this.closePosition(pos.userId, pos.id, true);
+            marketWsService.broadcast("ticker", {
+              type: "futures_update",
+              userId: pos.userId,
+              pairId: pos.pairId
+            });
+          } else {
+            db.futuresPositions.set(pos.id, pos);
+          }
+        } catch (liqErr) {
+          console.error(`[FuturesEngine] Liquidation check failed for position ${pos.id}:`, liqErr);
         }
       }
     } catch (err) {
@@ -26227,6 +32264,12 @@ var futuresEngine = new FuturesEngineService();
 // server/routes/futures.ts
 init_database();
 var futuresRouter = Router13();
+var futuresOrderRateLimiter = createRateLimiter({
+  prefix: "futures-order",
+  limit: 60,
+  windowMs: 1e4,
+  keyByUser: true
+});
 futuresRouter.get("/markets", (_req, res) => {
   try {
     const markets = futuresEngine.getFuturesMarkets();
@@ -26250,20 +32293,41 @@ futuresRouter.get("/state", requireAuth, (req, res) => {
     res.status(500).json({ error: err?.message || "Gagal memuat status akun Futures." });
   }
 });
-futuresRouter.post("/order", requireAuth, (req, res) => {
+futuresRouter.post("/order", requireAuth, futuresOrderRateLimiter, async (req, res) => {
   try {
     const user = req.user;
     const { pairId, side, orderType, marginMode, leverage, quantity, limitPrice } = req.body;
     if (!pairId || !side || !orderType || !quantity) {
       return res.status(400).json({ error: "Parameter pairId, side, orderType, dan quantity wajib diisi." });
     }
+    if (side !== "LONG" && side !== "SHORT") {
+      return res.status(400).json({ error: "Parameter side harus LONG atau SHORT." });
+    }
+    if (orderType !== "LIMIT" && orderType !== "MARKET") {
+      return res.status(400).json({ error: "Parameter orderType harus LIMIT atau MARKET." });
+    }
+    const resolvedMarginMode = marginMode === void 0 ? "CROSS" : marginMode;
+    if (resolvedMarginMode !== "CROSS" && resolvedMarginMode !== "ISOLATED") {
+      return res.status(400).json({ error: "Parameter marginMode harus CROSS atau ISOLATED." });
+    }
+    const resolvedLeverage = leverage === void 0 ? 10 : Number(leverage);
+    if (!Number.isFinite(resolvedLeverage) || resolvedLeverage < 1 || resolvedLeverage > 125) {
+      return res.status(400).json({ error: "Parameter leverage harus bernilai angka antara 1 sampai 125." });
+    }
+    const idempKey = req.headers["x-idempotency-key"];
+    if (idempKey && idempKey.trim()) {
+      const acquired = await redisClient.acquireIdempotencyLock(`futures-ord:${user.id}:${idempKey.trim()}`, 1e4);
+      if (!acquired) {
+        return res.status(409).json({ error: "Duplicate futures order request detected (idempotency protection)." });
+      }
+    }
     const result = futuresEngine.placeOrder({
       userId: user.id,
       pairId: String(pairId),
-      side: side === "SHORT" ? "SHORT" : "LONG",
-      orderType: orderType === "MARKET" ? "MARKET" : "LIMIT",
-      marginMode: marginMode === "ISOLATED" ? "ISOLATED" : "CROSS",
-      leverage: Number(leverage || 10),
+      side,
+      orderType,
+      marginMode: resolvedMarginMode,
+      leverage: Math.round(resolvedLeverage),
       quantity: String(quantity),
       limitPrice: limitPrice !== void 0 ? String(limitPrice) : void 0
     });
@@ -26278,7 +32342,7 @@ futuresRouter.post("/order", requireAuth, (req, res) => {
     res.status(400).json({ error: err?.message || "Gagal menempatkan order Futures." });
   }
 });
-futuresRouter.delete("/order/:orderId", requireAuth, (req, res) => {
+futuresRouter.delete("/order/:orderId", requireAuth, futuresOrderRateLimiter, (req, res) => {
   try {
     const user = req.user;
     const order = futuresEngine.cancelOrder(user.id, req.params.orderId);
@@ -26293,10 +32357,15 @@ futuresRouter.delete("/order/:orderId", requireAuth, (req, res) => {
     res.status(400).json({ error: err?.message || "Gagal membatalkan order Futures." });
   }
 });
-futuresRouter.post("/position/:positionId/close", requireAuth, (req, res) => {
+futuresRouter.post("/position/:positionId/close", requireAuth, futuresOrderRateLimiter, async (req, res) => {
   try {
     const user = req.user;
-    const position = futuresEngine.closePosition(user.id, req.params.positionId, false);
+    const posId = req.params.positionId;
+    const lockAcquired = await redisClient.acquireIdempotencyLock(`futures-close:${user.id}:${posId}`, 5e3);
+    if (!lockAcquired) {
+      return res.status(409).json({ error: "Permintaan penutupan posisi sedang diproses." });
+    }
+    const position = futuresEngine.closePosition(user.id, posId, false);
     const state = futuresEngine.getUserFuturesState(user.id);
     res.json({
       success: true,
@@ -26312,9 +32381,38 @@ futuresRouter.post("/position/:positionId/close", requireAuth, (req, res) => {
 // server/routes/observability.ts
 init_database();
 import { Router as Router14 } from "express";
+import { monitorEventLoopDelay, performance as performance2 } from "node:perf_hooks";
+init_postgresStore();
 var observabilityRouter = Router14();
-observabilityRouter.get("/health", (req, res) => {
+var loopHistogram = monitorEventLoopDelay({ resolution: 20 });
+loopHistogram.enable();
+var lastElu = performance2.eventLoopUtilization();
+function getPerformanceSnapshot() {
+  const mem = process.memoryUsage();
+  const elu = performance2.eventLoopUtilization(lastElu);
+  lastElu = performance2.eventLoopUtilization();
+  const elP50Ms = Number((loopHistogram.percentile(50) / 1e6).toFixed(3));
+  const elP95Ms = Number((loopHistogram.percentile(95) / 1e6).toFixed(3));
+  const elP99Ms = Number((loopHistogram.percentile(99) / 1e6).toFixed(3));
+  loopHistogram.reset();
+  return {
+    rssBytes: mem.rss,
+    heapUsedBytes: mem.heapUsed,
+    heapTotalBytes: mem.heapTotal,
+    externalBytes: mem.external,
+    eventLoopUtilization: Number((elu.utilization || 0).toFixed(4)),
+    eventLoopDelayMs: {
+      p50: Number.isFinite(elP50Ms) ? elP50Ms : 0,
+      p95: Number.isFinite(elP95Ms) ? elP95Ms : 0,
+      p99: Number.isFinite(elP99Ms) ? elP99Ms : 0
+    }
+  };
+}
+observabilityRouter.get("/health", (_req, res) => {
   const invariantCheck = LedgerService.verifyGlobalInvariants();
+  const perf = getPerformanceSnapshot();
+  const wsStats = marketWsService.getConnectionStats();
+  const pgSummary = postgresStore.getHealthSummary();
   res.json({
     status: invariantCheck.isConsistent ? "HEALTHY" : "DEGRADED",
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
@@ -26325,15 +32423,26 @@ observabilityRouter.get("/health", (req, res) => {
     },
     engine: {
       pairsActive: Array.from(db.tradingPairs.values()).filter((p) => p.isActive && !p.isHalted).length,
-      openOrders: Array.from(db.orders.values()).filter((o) => o.status === "NEW" || o.status === "PARTIALLY_FILLED").length,
+      openOrders: matchingEngine.getOpenOrderCount(),
       totalTradesExecuted: db.trades.length
+    },
+    websocket: wsStats,
+    runtime: perf,
+    infrastructure: {
+      postgres: pgSummary,
+      redis: redisClient.getHealthSummary()
     }
   });
 });
-observabilityRouter.get("/metrics", (req, res) => {
-  const openOrdersCount = Array.from(db.orders.values()).filter((o) => o.status === "NEW" || o.status === "PARTIALLY_FILLED").length;
+observabilityRouter.get("/metrics", (_req, res) => {
+  const openOrdersCount = matchingEngine.getOpenOrderCount();
   const invariant = LedgerService.verifyGlobalInvariants();
-  let metrics = `# HELP dimonex_uptime_seconds Process uptime in seconds
+  const perf = getPerformanceSnapshot();
+  const wsStats = marketWsService.getConnectionStats();
+  const pgSummary = postgresStore.getHealthSummary();
+  const tel = engineTelemetry.getTelemetry(60, "ALL").summary;
+  const pgQueueDepth = pgSummary.pendingBatchQueue.orders + pgSummary.pendingBatchQueue.trades + pgSummary.pendingBatchQueue.accounts + pgSummary.pendingBatchQueue.ledgerEntries + pgSummary.pendingBatchQueue.journals + pgSummary.pendingBatchQueue.auditLogs;
+  const metrics = `# HELP dimonex_uptime_seconds Process uptime in seconds
 # TYPE dimonex_uptime_seconds gauge
 dimonex_uptime_seconds ${Math.floor(process.uptime())}
 
@@ -26356,11 +32465,71 @@ dimonex_ledger_accounts_total ${db.ledgerAccounts.size}
 # HELP dimonex_invariants_valid 1 if sum(debit)==sum(credit) and zero overdraft, 0 otherwise
 # TYPE dimonex_invariants_valid gauge
 dimonex_invariants_valid ${invariant.isConsistent ? 1 : 0}
+
+# HELP dimonex_engine_ops_current Current matching engine orders per second
+# TYPE dimonex_engine_ops_current gauge
+dimonex_engine_ops_current ${tel.currentOps}
+
+# HELP dimonex_engine_tps_current Current matching engine trades per second
+# TYPE dimonex_engine_tps_current gauge
+dimonex_engine_tps_current ${tel.currentTradesPerSec}
+
+# HELP dimonex_matching_latency_p50_ms Matching engine 50th percentile latency in ms
+# TYPE dimonex_matching_latency_p50_ms gauge
+dimonex_matching_latency_p50_ms ${tel.p50LatencyMs}
+
+# HELP dimonex_matching_latency_p95_ms Matching engine 95th percentile latency in ms
+# TYPE dimonex_matching_latency_p95_ms gauge
+dimonex_matching_latency_p95_ms ${tel.p95LatencyMs}
+
+# HELP dimonex_matching_latency_p99_ms Matching engine 99th percentile latency in ms
+# TYPE dimonex_matching_latency_p99_ms gauge
+dimonex_matching_latency_p99_ms ${tel.p99LatencyMs}
+
+# HELP dimonex_event_loop_utilization Node.js event loop utilization ratio (0..1)
+# TYPE dimonex_event_loop_utilization gauge
+dimonex_event_loop_utilization ${perf.eventLoopUtilization}
+
+# HELP dimonex_event_loop_delay_p95_ms Node.js event loop delay p95 in ms
+# TYPE dimonex_event_loop_delay_p95_ms gauge
+dimonex_event_loop_delay_p95_ms ${perf.eventLoopDelayMs.p95}
+
+# HELP dimonex_event_loop_delay_p99_ms Node.js event loop delay p99 in ms
+# TYPE dimonex_event_loop_delay_p99_ms gauge
+dimonex_event_loop_delay_p99_ms ${perf.eventLoopDelayMs.p99}
+
+# HELP dimonex_process_rss_bytes Resident Set Size memory in bytes
+# TYPE dimonex_process_rss_bytes gauge
+dimonex_process_rss_bytes ${perf.rssBytes}
+
+# HELP dimonex_process_heap_used_bytes V8 heap used in bytes
+# TYPE dimonex_process_heap_used_bytes gauge
+dimonex_process_heap_used_bytes ${perf.heapUsedBytes}
+
+# HELP dimonex_ws_connections_active Active WebSocket connections
+# TYPE dimonex_ws_connections_active gauge
+dimonex_ws_connections_active ${wsStats.activeConnections}
+
+# HELP dimonex_ws_slow_clients_dropped_total Slow WebSocket clients evicted due to backpressure
+# TYPE dimonex_ws_slow_clients_dropped_total counter
+dimonex_ws_slow_clients_dropped_total ${wsStats.slowClientsDropped}
+
+# HELP dimonex_pg_queue_depth Pending vectorized write-behind rows awaiting Postgres flush
+# TYPE dimonex_pg_queue_depth gauge
+dimonex_pg_queue_depth ${pgQueueDepth}
+
+# HELP dimonex_pg_batches_committed_total Total committed PostgreSQL batches
+# TYPE dimonex_pg_batches_committed_total counter
+dimonex_pg_batches_committed_total ${pgSummary.totalBatchesCommitted}
+
+# HELP dimonex_pg_rows_persisted_total Total rows persisted to PostgreSQL
+# TYPE dimonex_pg_rows_persisted_total counter
+dimonex_pg_rows_persisted_total ${pgSummary.totalRowsPersisted}
 `;
   res.setHeader("Content-Type", "text/plain; version=0.0.4");
   res.send(metrics);
 });
-observabilityRouter.get("/api/ledger/verify-invariants", (req, res) => {
+observabilityRouter.get("/api/ledger/verify-invariants", requireAdmin, (_req, res) => {
   const check = LedgerService.verifyGlobalInvariants();
   res.json(check);
 });
@@ -26368,6 +32537,7 @@ observabilityRouter.get("/api/ledger/verify-invariants", (req, res) => {
 // server/serverApp.ts
 init_FxConversionService();
 init_database();
+init_postgresStore();
 init_PriceAggregatorService();
 
 // server/routes/newsAdmin.ts
@@ -26376,7 +32546,7 @@ init_database();
 
 // server/services/cms/NewsCmsService.ts
 init_database();
-import crypto29 from "crypto";
+import crypto30 from "crypto";
 
 // server/services/cms/HtmlSanitizer.ts
 var ALLOWED_TAGS = /* @__PURE__ */ new Set([
@@ -26552,11 +32722,11 @@ function generateSlug(title) {
 
 // server/services/cms/CmsAuditService.ts
 init_database();
-import crypto27 from "crypto";
+import crypto28 from "crypto";
 function recordCmsAudit(input) {
   const prev = db.cmsAuditLogs.length > 0 ? db.cmsAuditLogs[db.cmsAuditLogs.length - 1].currentHash : "0".repeat(64);
   const createdAt = Date.now();
-  const id = crypto27.randomUUID();
+  const id = crypto28.randomUUID();
   const canonical = JSON.stringify({
     id,
     entityType: input.entityType,
@@ -26568,7 +32738,7 @@ function recordCmsAudit(input) {
     previousHash: prev,
     createdAt
   });
-  const currentHash = crypto27.createHash("sha256").update(canonical).digest("hex");
+  const currentHash = crypto28.createHash("sha256").update(canonical).digest("hex");
   const log = {
     id,
     entityType: input.entityType,
@@ -26585,7 +32755,7 @@ function recordCmsAudit(input) {
   };
   db.cmsAuditLogs.push(log);
   db.auditLogs.push({
-    id: crypto27.randomUUID(),
+    id: crypto28.randomUUID(),
     actorId: input.actorId,
     action: `CMS_${input.action}`,
     resource: `${input.entityType}:${input.entityId}`,
@@ -26602,7 +32772,7 @@ function getAuditLogsForEntity(entityType, entityId) {
 
 // server/services/cms/NotificationBroadcastService.ts
 init_database();
-import crypto28 from "crypto";
+import crypto29 from "crypto";
 var NotificationBroadcastService = class {
   constructor() {
     this.workerInterval = null;
@@ -26625,6 +32795,7 @@ var NotificationBroadcastService = class {
     this.workerInterval = setInterval(() => {
       void this.tick();
     }, this.pollIntervalMs);
+    this.workerInterval.unref?.();
   }
   stop() {
     if (this.workerInterval) {
@@ -26662,7 +32833,7 @@ var NotificationBroadcastService = class {
         );
         if (!hasActiveJob && campaign.queuedCount > 0) {
           const recoveryJob = {
-            id: crypto28.randomUUID(),
+            id: crypto29.randomUUID(),
             campaignId: campaign.id,
             idempotencyKey: `recover:${campaign.id}:${now}`,
             eventType: "CAMPAIGN_DISPATCH",
@@ -26776,7 +32947,7 @@ var NotificationBroadcastService = class {
     const targetSegment = options.targetSegment || announcement.targetSegment || "ALL_USERS";
     const targetConfig = options.targetConfig || announcement.targetConfig;
     const eligibleUsers = this.resolveEligibleUsers(targetSegment, targetConfig);
-    const campaignId = crypto28.randomUUID();
+    const campaignId = crypto29.randomUUID();
     let queuedDeliveries = 0;
     for (const user of eligibleUsers) {
       for (const channel of requestedChannels) {
@@ -26785,7 +32956,7 @@ var NotificationBroadcastService = class {
         }
         const deliveryKey = `${campaignId}:${user.id}:${channel}`;
         const record = {
-          id: crypto28.randomUUID(),
+          id: crypto29.randomUUID(),
           campaignId,
           userId: user.id,
           channel,
@@ -26827,7 +32998,7 @@ var NotificationBroadcastService = class {
     db.notificationCampaigns.set(campaign.id, campaign);
     if (queuedDeliveries > 0) {
       const outboxJob = {
-        id: crypto28.randomUUID(),
+        id: crypto29.randomUUID(),
         campaignId: campaign.id,
         idempotencyKey: `outbox:${campaignIdempotencyKey}`,
         eventType: "CAMPAIGN_DISPATCH",
@@ -27008,7 +33179,7 @@ var NotificationBroadcastService = class {
         const existing = this.findUserNotificationByIdempotencyKey(delivery.idempotencyKey);
         if (!existing) {
           const notif = {
-            id: crypto28.randomUUID(),
+            id: crypto29.randomUUID(),
             userId: user.id,
             campaignId: campaign.id,
             announcementId: campaign.announcementId,
@@ -27172,7 +33343,7 @@ var NotificationBroadcastService = class {
     campaign.updatedAt = now;
     this.recomputeCampaignMetrics(campaignId);
     const retryJob = {
-      id: crypto28.randomUUID(),
+      id: crypto29.randomUUID(),
       campaignId: campaign.id,
       idempotencyKey: `retry:${campaign.id}:${now}`,
       eventType: "CAMPAIGN_RETRY",
@@ -27340,6 +33511,7 @@ var NewsCmsService = class {
     this.schedulerInterval = setInterval(() => {
       this.processScheduledPublications();
     }, this.pollIntervalMs);
+    this.schedulerInterval.unref?.();
   }
   stopScheduler() {
     if (this.schedulerInterval) {
@@ -27377,7 +33549,7 @@ var NewsCmsService = class {
   }
   recordVersionSnapshot(announcement, editedBy, changeSummary) {
     const snapshot = {
-      id: crypto29.randomUUID(),
+      id: crypto30.randomUUID(),
       announcementId: announcement.id,
       version: announcement.version,
       title: announcement.title,
@@ -27419,7 +33591,7 @@ var NewsCmsService = class {
     const authorUser = db.users.get(actor.id);
     const authorKyc = db.kyc.get(actor.id);
     const announcement = {
-      id: crypto29.randomUUID(),
+      id: crypto30.randomUUID(),
       title,
       slug,
       category,
@@ -27932,7 +34104,7 @@ var newsCmsService = new NewsCmsService();
 
 // server/services/cms/MediaValidationService.ts
 init_database();
-import crypto30 from "crypto";
+import crypto31 from "crypto";
 import fs5 from "fs";
 import path5 from "path";
 var MAX_MEDIA_UPLOAD_BYTES = 5 * 1024 * 1024;
@@ -28029,7 +34201,7 @@ function validateImagePayload(base64Data, declaredMimeType) {
   if (containsEmbeddedScriptPayload(buffer)) {
     throw new Error("Security check failed: suspicious script or markup payload detected in image.");
   }
-  const sha256Hash = crypto30.createHash("sha256").update(buffer).digest("hex");
+  const sha256Hash = crypto31.createHash("sha256").update(buffer).digest("hex");
   return {
     buffer,
     mimeType: detectedMime,
@@ -28054,7 +34226,7 @@ function resolveSafeMediaPath(filename) {
 }
 function saveUploadedMedia(input) {
   const validated = validateImagePayload(input.base64Data, input.declaredMimeType);
-  const id = crypto30.randomUUID();
+  const id = crypto31.randomUUID();
   const safeFilename = `${id.replace(/-/g, "")}.${validated.ext}`;
   const resolved = resolveSafeMediaPath(safeFilename);
   if (!resolved) {
@@ -28792,9 +34964,4820 @@ earnRouter.post("/positions/:id/auto-compound", requireAuth, rateLimitEarn("earn
   }
 });
 
+// server/routes/copyTrading.ts
+import { Router as Router21 } from "express";
+init_database();
+var copyTradingRouter = Router21();
+copyTradingRouter.get("/masters", (_req, res) => {
+  try {
+    const masters = copyTradingService.listPublicMasters();
+    res.json({ success: true, masters });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || "Gagal memuat daftar Master Trader" });
+  }
+});
+copyTradingRouter.get("/masters/:id", (req, res) => {
+  try {
+    const id = String(req.params.id || "").trim();
+    if (!/^[a-zA-Z0-9_-]{3,80}$/.test(id)) {
+      return res.status(400).json({ error: "ID master tidak valid" });
+    }
+    const detail = copyTradingService.getMasterDetail(id);
+    res.json({ success: true, ...detail });
+  } catch (err) {
+    res.status(404).json({ error: err?.message || "Master trader tidak ditemukan" });
+  }
+});
+copyTradingRouter.get("/my-copies", requireAuth, (req, res) => {
+  try {
+    const user = req.user;
+    const copies = copyTradingService.getUserCopyRelationships(user.id);
+    const myMasterRaw = Array.from(db.copyMasters.values()).find((m) => m.userId === user.id);
+    const myMaster = myMasterRaw ? copyTradingService.computeMasterMetrics(myMasterRaw) : null;
+    res.json({ success: true, copies, myMaster });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || "Gagal memuat portofolio copy trading" });
+  }
+});
+copyTradingRouter.post("/follow", requireAuth, (req, res) => {
+  try {
+    const user = req.user;
+    const { masterId, allocationCurrency, amount, stopLossPct, takeProfitPct, maxPerTradePct } = req.body || {};
+    const relationship = copyTradingService.followMaster(user.id, {
+      masterId,
+      allocationCurrency,
+      amount,
+      stopLossPct,
+      takeProfitPct,
+      maxPerTradePct
+    });
+    res.status(201).json({
+      success: true,
+      message: "Copy Trading aktif. Modal telah diisolasi ke sleeve copy trading secara atomik.",
+      relationship
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal memulai copy trading" });
+  }
+});
+copyTradingRouter.post("/pause", requireAuth, (req, res) => {
+  try {
+    const user = req.user;
+    const relationshipId = String(req.body?.relationshipId || "").trim();
+    if (!relationshipId) return res.status(400).json({ error: "relationshipId wajib diisi" });
+    const relationship = copyTradingService.pauseCopy(relationshipId, user.id);
+    res.json({ success: true, message: "Copy trading dijeda sementara.", relationship });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal menjeda copy trading" });
+  }
+});
+copyTradingRouter.post("/resume", requireAuth, (req, res) => {
+  try {
+    const user = req.user;
+    const relationshipId = String(req.body?.relationshipId || "").trim();
+    if (!relationshipId) return res.status(400).json({ error: "relationshipId wajib diisi" });
+    const relationship = copyTradingService.resumeCopy(relationshipId, user.id);
+    res.json({ success: true, message: "Copy trading diaktifkan kembali.", relationship });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal melanjutkan copy trading" });
+  }
+});
+copyTradingRouter.post("/stop", requireAuth, (req, res) => {
+  try {
+    const user = req.user;
+    const relationshipId = String(req.body?.relationshipId || "").trim();
+    if (!relationshipId) return res.status(400).json({ error: "relationshipId wajib diisi" });
+    const result = copyTradingService.stopCopy(relationshipId, user.id, "Dihentikan oleh pengguna");
+    res.json({
+      success: true,
+      message: "Copy trading dihentikan. Seluruh posisi dilikuidasi & sisa dana bersih dikembalikan ke Spot Wallet.",
+      ...result
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal menghentikan copy trading" });
+  }
+});
+copyTradingRouter.post("/apply-master", requireAuth, (req, res) => {
+  try {
+    const user = req.user;
+    const { name, handle, strategySummary, primaryPair, profitSharePct, minCopyUsdt } = req.body || {};
+    const master = copyTradingService.applyAsMaster(user.id, {
+      name,
+      handle,
+      strategySummary,
+      primaryPair,
+      profitSharePct,
+      minCopyUsdt
+    });
+    res.status(201).json({
+      success: true,
+      message: "Pengajuan Master Trader berhasil dikirim dan sedang menunggu persetujuan Admin.",
+      master
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal mengajukan pendaftaran Master Trader" });
+  }
+});
+copyTradingRouter.post("/master/signal", requireAuth, (req, res) => {
+  try {
+    const user = req.user;
+    const master = Array.from(db.copyMasters.values()).find((m) => m.userId === user.id);
+    if (!master) {
+      return res.status(403).json({ error: "Akun Anda belum terdaftar sebagai Master Trader." });
+    }
+    const { pairId, side, quantity, price, orderType } = req.body || {};
+    if (side !== "BUY" && side !== "SELL") {
+      return res.status(400).json({ error: "Side order harus BUY atau SELL." });
+    }
+    const result = copyTradingService.executeMasterSignal(master.id, {
+      pairId: String(pairId || master.primaryPair),
+      side,
+      quantity: String(quantity || ""),
+      price: price ? String(price) : void 0,
+      orderType: orderType === "LIMIT" ? "LIMIT" : "MARKET"
+    });
+    res.json({
+      success: true,
+      message: `Sinyal ${side} berhasil dieksekusi & di-mirror ke ${result.mirroredOrdersCount} pengikut aktif.`,
+      ...result
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal mengeksekusi sinyal Master Trader" });
+  }
+});
+
+// server/routes/modularBot.ts
+init_database();
+import { Router as Router22 } from "express";
+
+// server/services/modularBot/StrategyRegistry.ts
+var StrategyRegistry = class {
+  constructor() {
+    this.plugins = /* @__PURE__ */ new Map();
+  }
+  register(factory) {
+    const sample = factory();
+    const meta = sample.getMetadata();
+    if (!meta || !meta.strategyId) {
+      throw new Error("Cannot register strategy plugin without a valid strategyId");
+    }
+    this.plugins.set(meta.strategyId, { metadata: meta, factory });
+  }
+  has(strategyId) {
+    return this.plugins.has(strategyId);
+  }
+  createController(strategyId) {
+    const entry = this.plugins.get(strategyId);
+    if (!entry) {
+      throw new Error(`Strategy plugin "${strategyId}" tidak terdaftar pada StrategyRegistry.`);
+    }
+    return entry.factory();
+  }
+  getMetadata(strategyId) {
+    return this.plugins.get(strategyId)?.metadata || null;
+  }
+  listStrategies() {
+    return Array.from(this.plugins.values()).map((p) => p.metadata);
+  }
+};
+var strategyRegistry = new StrategyRegistry();
+
+// server/services/modularBot/strategies/BollingerRsiStrategy.ts
+import crypto32 from "crypto";
+
+// server/services/modularBot/IndicatorEngine.ts
+var IndicatorEngine = class {
+  static smaSeries(values, period) {
+    const out = [];
+    const p = Math.max(1, Math.trunc(period));
+    let sum = 0;
+    for (let i = 0; i < values.length; i++) {
+      sum += values[i];
+      if (i >= p) sum -= values[i - p];
+      const count = Math.min(i + 1, p);
+      out.push(sum / count);
+    }
+    return out;
+  }
+  static sma(values, period) {
+    if (values.length === 0) return 0;
+    const p = Math.max(1, Math.trunc(period));
+    const slice = values.slice(-p);
+    return slice.reduce((a, b) => a + b, 0) / slice.length;
+  }
+  static emaSeries(values, period) {
+    if (values.length === 0) return [];
+    const p = Math.max(1, Math.trunc(period));
+    const k = 2 / (p + 1);
+    const out = [values[0]];
+    let ema = values[0];
+    for (let i = 1; i < values.length; i++) {
+      ema = values[i] * k + ema * (1 - k);
+      out.push(ema);
+    }
+    return out;
+  }
+  static ema(values, period) {
+    const s = this.emaSeries(values, period);
+    return s.length > 0 ? s[s.length - 1] : 0;
+  }
+  static rsiSeries(closes, period = 14) {
+    if (closes.length === 0) return [];
+    const p = Math.max(2, Math.trunc(period));
+    const out = new Array(closes.length).fill(50);
+    if (closes.length <= p) return out;
+    let avgGain = 0;
+    let avgLoss = 0;
+    for (let i = 1; i <= p; i++) {
+      const diff = closes[i] - closes[i - 1];
+      if (diff >= 0) avgGain += diff;
+      else avgLoss += Math.abs(diff);
+    }
+    avgGain /= p;
+    avgLoss /= p;
+    const toRsi = (g, l) => {
+      if (l === 0) return g === 0 ? 50 : 100;
+      const rs = g / l;
+      return 100 - 100 / (1 + rs);
+    };
+    out[p] = toRsi(avgGain, avgLoss);
+    for (let i = p + 1; i < closes.length; i++) {
+      const diff = closes[i] - closes[i - 1];
+      const gain = diff > 0 ? diff : 0;
+      const loss = diff < 0 ? Math.abs(diff) : 0;
+      avgGain = (avgGain * (p - 1) + gain) / p;
+      avgLoss = (avgLoss * (p - 1) + loss) / p;
+      out[i] = toRsi(avgGain, avgLoss);
+    }
+    return out;
+  }
+  static rsi(closes, period = 14) {
+    const s = this.rsiSeries(closes, period);
+    return s.length > 0 ? s[s.length - 1] : 50;
+  }
+  static macdSeries(closes, fast = 12, slow = 26, signal = 9) {
+    if (closes.length === 0) return [];
+    const fastEma = this.emaSeries(closes, fast);
+    const slowEma = this.emaSeries(closes, slow);
+    const macdArr = closes.map((_, i) => fastEma[i] - slowEma[i]);
+    const sigArr = this.emaSeries(macdArr, signal);
+    return macdArr.map((m, i) => ({
+      macdLine: m,
+      signalLine: sigArr[i],
+      histogram: m - sigArr[i]
+    }));
+  }
+  static macd(closes, fast = 12, slow = 26, signal = 9) {
+    const s = this.macdSeries(closes, fast, slow, signal);
+    return s.length > 0 ? s[s.length - 1] : { macdLine: 0, signalLine: 0, histogram: 0 };
+  }
+  static bollingerSeries(closes, period = 20, stdDevMult = 2) {
+    const out = [];
+    const p = Math.max(2, Math.trunc(period));
+    for (let i = 0; i < closes.length; i++) {
+      const start = Math.max(0, i - p + 1);
+      const win = closes.slice(start, i + 1);
+      const mean = win.reduce((a, b) => a + b, 0) / win.length;
+      const variance = win.reduce((acc, v) => acc + (v - mean) ** 2, 0) / win.length;
+      const sd = Math.sqrt(variance);
+      const upper = mean + stdDevMult * sd;
+      const lower = Math.max(0, mean - stdDevMult * sd);
+      const bandwidthPct = mean > 0 ? (upper - lower) / mean * 100 : 0;
+      out.push({ upper, middle: mean, lower, bandwidthPct });
+    }
+    return out;
+  }
+  static bollinger(closes, period = 20, stdDevMult = 2) {
+    const s = this.bollingerSeries(closes, period, stdDevMult);
+    return s.length > 0 ? s[s.length - 1] : { upper: 0, middle: 0, lower: 0, bandwidthPct: 0 };
+  }
+  static atrSeries(candles, period = 14) {
+    if (candles.length === 0) return [];
+    const p = Math.max(1, Math.trunc(period));
+    const tr = [];
+    for (let i = 0; i < candles.length; i++) {
+      if (i === 0) {
+        tr.push(Math.max(0, candles[0].high - candles[0].low));
+      } else {
+        const c = candles[i];
+        const pc = candles[i - 1].close;
+        tr.push(Math.max(c.high - c.low, Math.abs(c.high - pc), Math.abs(c.low - pc)));
+      }
+    }
+    const atr = [];
+    let current = tr[0];
+    for (let i = 0; i < tr.length; i++) {
+      if (i < p) {
+        const sub = tr.slice(0, i + 1);
+        current = sub.reduce((a, b) => a + b, 0) / sub.length;
+      } else {
+        current = (current * (p - 1) + tr[i]) / p;
+      }
+      atr.push(current);
+    }
+    return atr;
+  }
+  static atr(candles, period = 14) {
+    if (candles.length === 0) return { value: 0, pctOfPrice: 0 };
+    const s = this.atrSeries(candles, period);
+    const val = s[s.length - 1] || 0;
+    const price = candles[candles.length - 1].close;
+    return { value: val, pctOfPrice: price > 0 ? val / price * 100 : 0 };
+  }
+  static adxSeries(candles, period = 14) {
+    if (candles.length === 0) return [];
+    const p = Math.max(2, Math.trunc(period));
+    const n = candles.length;
+    const out = new Array(n).fill(null).map(() => ({ adx: 0, plusDi: 0, minusDi: 0 }));
+    if (n < 3) return out;
+    const tr = [candles[0].high - candles[0].low];
+    const plusDm = [0];
+    const minusDm = [0];
+    for (let i = 1; i < n; i++) {
+      const curr = candles[i];
+      const prev = candles[i - 1];
+      const upMove = curr.high - prev.high;
+      const downMove = prev.low - curr.low;
+      plusDm.push(upMove > downMove && upMove > 0 ? upMove : 0);
+      minusDm.push(downMove > upMove && downMove > 0 ? downMove : 0);
+      tr.push(Math.max(curr.high - curr.low, Math.abs(curr.high - prev.close), Math.abs(curr.low - prev.close)));
+    }
+    let smoothTr = 0;
+    let smoothPlus = 0;
+    let smoothMinus = 0;
+    let adxSmooth = 0;
+    const dxArr = new Array(n).fill(0);
+    for (let i = 1; i < n; i++) {
+      if (i <= p) {
+        smoothTr += tr[i];
+        smoothPlus += plusDm[i];
+        smoothMinus += minusDm[i];
+      } else {
+        smoothTr = smoothTr - smoothTr / p + tr[i];
+        smoothPlus = smoothPlus - smoothPlus / p + plusDm[i];
+        smoothMinus = smoothMinus - smoothMinus / p + minusDm[i];
+      }
+      if (i >= p && smoothTr > 0) {
+        const pdi = smoothPlus / smoothTr * 100;
+        const mdi = smoothMinus / smoothTr * 100;
+        const denom = pdi + mdi;
+        const dx = denom > 0 ? Math.abs(pdi - mdi) / denom * 100 : 0;
+        dxArr[i] = dx;
+        if (i < 2 * p) {
+          adxSmooth += dx / p;
+        } else {
+          adxSmooth = (adxSmooth * (p - 1) + dx) / p;
+        }
+        out[i] = {
+          adx: i >= 2 * p - 1 ? adxSmooth : dx,
+          plusDi: pdi,
+          minusDi: mdi
+        };
+      }
+    }
+    return out;
+  }
+  static adx(candles, period = 14) {
+    const s = this.adxSeries(candles, period);
+    return s.length > 0 ? s[s.length - 1] : { adx: 0, plusDi: 0, minusDi: 0 };
+  }
+  static stochasticSeries(candles, kPeriod = 14, dPeriod = 3) {
+    const kp = Math.max(2, Math.trunc(kPeriod));
+    const dp = Math.max(1, Math.trunc(dPeriod));
+    const kVals = [];
+    for (let i = 0; i < candles.length; i++) {
+      const start = Math.max(0, i - kp + 1);
+      const win = candles.slice(start, i + 1);
+      const low = Math.min(...win.map((c) => c.low));
+      const high = Math.max(...win.map((c) => c.high));
+      const range = high - low;
+      const k = range > 0 ? (candles[i].close - low) / range * 100 : 50;
+      kVals.push(k);
+    }
+    const dVals = this.smaSeries(kVals, dp);
+    return kVals.map((k, i) => ({ k, d: dVals[i] }));
+  }
+  static stochRsiSeries(closes, rsiPeriod = 14, stochPeriod = 14, kSmooth = 3, dSmooth = 3) {
+    const rsis = this.rsiSeries(closes, rsiPeriod);
+    const sp = Math.max(2, Math.trunc(stochPeriod));
+    const raw = [];
+    for (let i = 0; i < rsis.length; i++) {
+      const start = Math.max(0, i - sp + 1);
+      const win = rsis.slice(start, i + 1);
+      const minR = Math.min(...win);
+      const maxR = Math.max(...win);
+      raw.push(maxR > minR ? (rsis[i] - minR) / (maxR - minR) * 100 : 50);
+    }
+    const kArr = this.smaSeries(raw, Math.max(1, Math.trunc(kSmooth)));
+    const dArr = this.smaSeries(kArr, Math.max(1, Math.trunc(dSmooth)));
+    return kArr.map((k, i) => ({ k, d: dArr[i] }));
+  }
+  static vwapSeries(candles) {
+    let cumPv = 0;
+    let cumVol = 0;
+    return candles.map((c) => {
+      const tp = (c.high + c.low + c.close) / 3;
+      const v = c.volume > 0 ? c.volume : 1;
+      cumPv += tp * v;
+      cumVol += v;
+      return cumVol > 0 ? cumPv / cumVol : c.close;
+    });
+  }
+  static obvSeries(candles) {
+    let obv = 0;
+    const out = [];
+    for (let i = 0; i < candles.length; i++) {
+      if (i > 0) {
+        if (candles[i].close > candles[i - 1].close) obv += candles[i].volume;
+        else if (candles[i].close < candles[i - 1].close) obv -= candles[i].volume;
+      }
+      out.push(obv);
+    }
+    return out;
+  }
+  static mfiSeries(candles, period = 14) {
+    const p = Math.max(2, Math.trunc(period));
+    const out = new Array(candles.length).fill(50);
+    if (candles.length <= p) return out;
+    const tp = candles.map((c) => (c.high + c.low + c.close) / 3);
+    const mf = candles.map((c, i) => tp[i] * c.volume);
+    for (let i = p; i < candles.length; i++) {
+      let posFlow = 0;
+      let negFlow = 0;
+      for (let j = i - p + 1; j <= i; j++) {
+        if (tp[j] > tp[j - 1]) posFlow += mf[j];
+        else if (tp[j] < tp[j - 1]) negFlow += mf[j];
+      }
+      if (negFlow === 0) out[i] = posFlow > 0 ? 100 : 50;
+      else {
+        const mfr = posFlow / negFlow;
+        out[i] = 100 - 100 / (1 + mfr);
+      }
+    }
+    return out;
+  }
+  static supertrendSeries(candles, atrPeriod = 10, multiplier = 3) {
+    if (candles.length === 0) return [];
+    const atrs = this.atrSeries(candles, atrPeriod);
+    const out = [];
+    let finalUpper = 0;
+    let finalLower = 0;
+    let trend = "UP";
+    for (let i = 0; i < candles.length; i++) {
+      const c = candles[i];
+      const atr = atrs[i] || 0;
+      const hl2 = (c.high + c.low) / 2;
+      const basicUpper = hl2 + multiplier * atr;
+      const basicLower = Math.max(0, hl2 - multiplier * atr);
+      if (i === 0) {
+        finalUpper = basicUpper;
+        finalLower = basicLower;
+        trend = c.close >= hl2 ? "UP" : "DOWN";
+      } else {
+        const prevClose = candles[i - 1].close;
+        finalUpper = basicUpper < finalUpper || prevClose > finalUpper ? basicUpper : finalUpper;
+        finalLower = basicLower > finalLower || prevClose < finalLower ? basicLower : finalLower;
+        if (trend === "UP" && c.close < finalLower) {
+          trend = "DOWN";
+        } else if (trend === "DOWN" && c.close > finalUpper) {
+          trend = "UP";
+        }
+      }
+      out.push({
+        trend,
+        supertrend: trend === "UP" ? finalLower : finalUpper,
+        upperBand: finalUpper,
+        lowerBand: finalLower,
+        atr
+      });
+    }
+    return out;
+  }
+  /**
+   * Evaluate a single operand on `candles` ending at `barIdx` (no look-ahead bias!).
+   */
+  static resolveOperandAt(operand, candles, barIdx) {
+    if (barIdx < 0 || barIdx >= candles.length) return 0;
+    if (operand.kind === "CONSTANT") return Number(operand.value ?? 0);
+    const c = candles[barIdx];
+    if (operand.kind === "PRICE") {
+      switch (operand.priceField || "close") {
+        case "open":
+          return c.open;
+        case "high":
+          return c.high;
+        case "low":
+          return c.low;
+        case "volume":
+          return c.volume;
+        default:
+          return c.close;
+      }
+    }
+    const slice = candles.slice(0, barIdx + 1);
+    const closes = slice.map((x) => x.close);
+    const params = operand.params || {};
+    const field = operand.field || "value";
+    switch (operand.indicator) {
+      case "SMA":
+        return this.sma(closes, params.period || 20);
+      case "EMA":
+        return this.ema(closes, params.period || 20);
+      case "RSI":
+        return this.rsi(closes, params.period || 14);
+      case "MACD": {
+        const res = this.macd(closes, params.fast || 12, params.slow || 26, params.signal || 9);
+        if (field === "signalLine") return res.signalLine;
+        if (field === "histogram") return res.histogram;
+        return res.macdLine;
+      }
+      case "BOLLINGER_BANDS": {
+        const res = this.bollinger(closes, params.period || 20, params.stdDev || 2);
+        if (field === "upper") return res.upper;
+        if (field === "lower") return res.lower;
+        if (field === "bandwidthPct") return res.bandwidthPct;
+        return res.middle;
+      }
+      case "ATR": {
+        const res = this.atr(slice, params.period || 14);
+        return field === "pctOfPrice" ? res.pctOfPrice : res.value;
+      }
+      case "ADX": {
+        const res = this.adx(slice, params.period || 14);
+        if (field === "plusDi") return res.plusDi;
+        if (field === "minusDi") return res.minusDi;
+        return res.adx;
+      }
+      case "STOCHASTIC": {
+        const arr = this.stochasticSeries(slice, params.kPeriod || 14, params.dPeriod || 3);
+        const last = arr[arr.length - 1] || { k: 50, d: 50 };
+        return field === "d" ? last.d : last.k;
+      }
+      case "STOCHASTIC_RSI": {
+        const arr = this.stochRsiSeries(
+          closes,
+          params.rsiPeriod || 14,
+          params.stochPeriod || 14,
+          params.kSmooth || 3,
+          params.dSmooth || 3
+        );
+        const last = arr[arr.length - 1] || { k: 50, d: 50 };
+        return field === "d" ? last.d : last.k;
+      }
+      case "VWAP": {
+        const arr = this.vwapSeries(slice);
+        return arr[arr.length - 1] ?? c.close;
+      }
+      case "VOLUME_MA": {
+        const vols = slice.map((x) => x.volume);
+        const vma = this.sma(vols, params.period || 20);
+        if (field === "ratio") return vma > 0 ? c.volume / vma : 1;
+        return vma;
+      }
+      case "OBV": {
+        const arr = this.obvSeries(slice);
+        return arr[arr.length - 1] ?? 0;
+      }
+      case "MFI": {
+        const arr = this.mfiSeries(slice, params.period || 14);
+        return arr[arr.length - 1] ?? 50;
+      }
+      default:
+        return 0;
+    }
+  }
+  /**
+   * Declarative Safe Rule Evaluator (AST). Never compiles or executes JS strings.
+   */
+  static evaluateRuleNode(node, candles) {
+    const idx = candles.length - 1;
+    if (idx < 0) return { matched: false, values: {} };
+    const values = {};
+    const evalRecursive = (n) => {
+      if (n.type === "GROUP") {
+        if (n.operator === "AND") return n.children.every((c) => evalRecursive(c));
+        if (n.operator === "OR") return n.children.some((c) => evalRecursive(c));
+        if (n.operator === "NOT") return n.children.length > 0 ? !evalRecursive(n.children[0]) : false;
+        return false;
+      }
+      const lNow = this.resolveOperandAt(n.left, candles, idx);
+      const rNow = this.resolveOperandAt(n.right, candles, idx);
+      const lKey = n.left.indicator ? `${n.left.indicator}_${n.left.field || "val"}` : n.left.priceField || "left";
+      values[lKey] = Number(lNow.toFixed(6));
+      switch (n.operator) {
+        case "GREATER_THAN":
+          return lNow > rNow;
+        case "LESS_THAN":
+          return lNow < rNow;
+        case "EQUAL":
+          return Math.abs(lNow - rNow) <= Math.max(1e-8, Math.abs(rNow) * 1e-6);
+        case "BETWEEN": {
+          const upper = n.rightUpper ? this.resolveOperandAt(n.rightUpper, candles, idx) : rNow;
+          const lo = Math.min(rNow, upper);
+          const hi = Math.max(rNow, upper);
+          return lNow >= lo && lNow <= hi;
+        }
+        case "CROSS_ABOVE": {
+          if (idx < 1) return false;
+          const lPrev = this.resolveOperandAt(n.left, candles, idx - 1);
+          const rPrev = this.resolveOperandAt(n.right, candles, idx - 1);
+          return lPrev <= rPrev && lNow > rNow;
+        }
+        case "CROSS_BELOW": {
+          if (idx < 1) return false;
+          const lPrev = this.resolveOperandAt(n.left, candles, idx - 1);
+          const rPrev = this.resolveOperandAt(n.right, candles, idx - 1);
+          return lPrev >= rPrev && lNow < rNow;
+        }
+        default:
+          return false;
+      }
+    };
+    const matched = evalRecursive(node);
+    return { matched, values };
+  }
+};
+
+// server/services/modularBot/strategies/BollingerRsiStrategy.ts
+var BollingerRsiStrategy = class {
+  constructor() {
+    this.config = null;
+    this.lastSignalAt = 0;
+    this.lastCandleTs = 0;
+  }
+  getMetadata() {
+    return {
+      strategyId: "bollinger_rsi",
+      name: "Bollinger Bands + RSI Mean Reversion",
+      version: "1.0.0",
+      category: "DIRECTIONAL",
+      description: "Deteksi jenuh jual/jenuh beli berbasis deviasi Bollinger Bands dan momentum RSI dengan konfirmasi candle serta cooldown deterministik.",
+      supportedMarketTypes: ["SPOT"],
+      supportedTimeframes: ["1m", "5m", "15m", "30m", "1h", "4h", "1D"],
+      requiredIndicators: ["BOLLINGER_BANDS", "RSI", "ATR"],
+      configurationSchema: [
+        { key: "bollingerPeriod", label: "Bollinger Period", type: "number", defaultValue: 20, min: 5, max: 100, step: 1, description: "Periode Moving Average Bollinger Bands." },
+        { key: "bollingerStdDev", label: "Bollinger StdDev", type: "number", defaultValue: 2, min: 0.5, max: 5, step: 0.1, description: "Pengali standar deviasi band atas dan bawah." },
+        { key: "rsiPeriod", label: "RSI Period", type: "number", defaultValue: 14, min: 2, max: 50, step: 1, description: "Periode perhitungan Relative Strength Index." },
+        { key: "rsiOversold", label: "RSI Oversold", type: "number", defaultValue: 30, min: 5, max: 50, step: 1, description: "Ambang RSI oversold untuk sinyal beli." },
+        { key: "rsiOverbought", label: "RSI Overbought", type: "number", defaultValue: 70, min: 50, max: 95, step: 1, description: "Ambang RSI overbought untuk sinyal keluar." },
+        { key: "rsiExitThreshold", label: "RSI Exit Threshold", type: "number", defaultValue: 58, min: 40, max: 90, step: 1, description: "Ambang RSI untuk exit posisi long." },
+        { key: "entryConfirmation", label: "Entry Confirmation Candle", type: "boolean", defaultValue: true, description: "Wajibkan candle konfirmasi pantulan bullish sebelum entry." },
+        {
+          key: "exitCondition",
+          label: "Exit Band Target",
+          type: "select",
+          defaultValue: "MIDDLE_OR_UPPER_BB",
+          options: ["MIDDLE_OR_UPPER_BB", "UPPER_BB_OR_RSI"],
+          description: "Target band Bollinger untuk sinyal exit posisi."
+        },
+        { key: "signalCooldownSec", label: "Signal Cooldown (sec)", type: "number", defaultValue: 60, min: 0, max: 86400, step: 5, description: "Jeda minimum antar sinyal." }
+      ],
+      riskCompatibility: {
+        supportsTripleBarrier: true,
+        supportsTrailingStop: true,
+        requiresQuoteLevelRisk: false
+      },
+      status: "ACTIVE"
+    };
+  }
+  initialize(config) {
+    this.config = config;
+    this.lastSignalAt = 0;
+    this.lastCandleTs = 0;
+  }
+  validateConfig(config) {
+    const errors = [];
+    const warnings = [];
+    const ind = config.strategy?.indicators || {};
+    const bbPeriod = Number(ind.bollingerPeriod ?? 20);
+    const bbStd = Number(ind.bollingerStdDev ?? 2);
+    const rsiPeriod = Number(ind.rsiPeriod ?? 14);
+    const rsiOversold = Number(ind.rsiOversold ?? 30);
+    const rsiOverbought = Number(ind.rsiOverbought ?? 70);
+    if (!Number.isFinite(bbPeriod) || bbPeriod < 5 || bbPeriod > 200) {
+      errors.push("bollingerPeriod harus antara 5 dan 200.");
+    }
+    if (!Number.isFinite(bbStd) || bbStd <= 0 || bbStd > 6) {
+      errors.push("bollingerStdDev harus antara 0.1 dan 6.");
+    }
+    if (!Number.isFinite(rsiPeriod) || rsiPeriod < 2 || rsiPeriod > 100) {
+      errors.push("rsiPeriod harus antara 2 dan 100.");
+    }
+    if (rsiOversold >= rsiOverbought) {
+      errors.push("rsiOversold harus lebih kecil daripada rsiOverbought.");
+    }
+    if (rsiOversold < 10) {
+      warnings.push("rsiOversold sangat rendah (< 10) sehingga frekuensi sinyal bisa jarang.");
+    }
+    return { valid: errors.length === 0, errors, warnings };
+  }
+  onMarketData(data) {
+    if (data.candles.length > 0) {
+      this.lastCandleTs = data.candles[data.candles.length - 1].time;
+    }
+  }
+  onPositionUpdate(_position) {
+  }
+  onExecutionUpdate(_execution) {
+  }
+  reset() {
+    this.lastSignalAt = 0;
+    this.lastCandleTs = 0;
+  }
+  generateSignal(context) {
+    const cfg = this.config || context.config;
+    const ind = cfg.strategy.indicators || {};
+    const candles = context.marketData.candles;
+    const now = context.now;
+    const bbPeriod = Math.max(5, Number(ind.bollingerPeriod ?? 20));
+    const bbStd = Math.max(0.5, Number(ind.bollingerStdDev ?? 2));
+    const rsiPeriod = Math.max(2, Number(ind.rsiPeriod ?? 14));
+    const rsiOversold = Number(ind.rsiOversold ?? 30);
+    const rsiOverbought = Number(ind.rsiOverbought ?? 70);
+    const rsiExitThreshold = Number(ind.rsiExitThreshold ?? 58);
+    const entryConfirmation = ind.entryConfirmation !== false;
+    const exitCondition = String(ind.exitCondition || "MIDDLE_OR_UPPER_BB");
+    const cooldownMs = Math.max(0, Number(ind.signalCooldownSec ?? 60)) * 1e3;
+    const minBars = Math.max(bbPeriod, rsiPeriod) + 2;
+    const refPrice = context.marketData.referencePrice;
+    const makeHold = (reason, indicatorValues2 = {}) => ({
+      signalId: crypto32.randomUUID(),
+      strategyId: "bollinger_rsi",
+      botInstanceId: context.botId,
+      tradingPair: context.marketData.pairId,
+      signalTimestamp: now,
+      signalExpiration: now + 3e4,
+      category: "DIRECTIONAL",
+      signalType: "HOLD",
+      confidenceScore: 0,
+      indicatorValues: indicatorValues2,
+      referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+      referenceMarketPrice: refPrice,
+      strategyExplanation: reason,
+      riskMetadata: {
+        regime: context.marketData.volatility.regime,
+        volatilityAtrPct: context.marketData.volatility.atrPct,
+        isEligibleForTripleBarrier: false
+      }
+    });
+    if (candles.length < minBars) {
+      return makeHold(`Menunggu minimal ${minBars} candle untuk Bollinger + RSI (tersedia ${candles.length}).`);
+    }
+    const closes = candles.map((c) => c.close);
+    const bbSeries = IndicatorEngine.bollingerSeries(closes, bbPeriod, bbStd);
+    const rsiSeries = IndicatorEngine.rsiSeries(closes, rsiPeriod);
+    const atrInfo = IndicatorEngine.atr(candles, 14);
+    const lastIdx = candles.length - 1;
+    const prevIdx = lastIdx - 1;
+    const currCandle = candles[lastIdx];
+    const prevCandle = candles[prevIdx];
+    const currBb = bbSeries[lastIdx];
+    const prevBb = bbSeries[prevIdx];
+    const currRsi = rsiSeries[lastIdx];
+    const prevRsi = rsiSeries[prevIdx];
+    const indicatorValues = {
+      bbUpper: Number(currBb.upper.toFixed(4)),
+      bbMiddle: Number(currBb.middle.toFixed(4)),
+      bbLower: Number(currBb.lower.toFixed(4)),
+      bbBandwidthPct: Number(currBb.bandwidthPct.toFixed(3)),
+      rsi: Number(currRsi.toFixed(2)),
+      atrPct: Number(atrInfo.pctOfPrice.toFixed(3)),
+      close: currCandle.close
+    };
+    if (cooldownMs > 0 && now - this.lastSignalAt < cooldownMs) {
+      return makeHold("Menunggu jendela signal cooldown selesai.", indicatorValues);
+    }
+    const isFlat = context.position.side === "FLAT" || BigInt(context.position.baseQtyUnits || "0") <= 0n;
+    if (!isFlat) {
+      const targetBand = exitCondition === "UPPER_BB_OR_RSI" ? currBb.upper : currBb.middle;
+      const bandReached = currCandle.close >= targetBand || currCandle.high >= currBb.upper;
+      const rsiExit = currRsi >= rsiOverbought || bandReached && currRsi >= rsiExitThreshold;
+      if (bandReached || rsiExit) {
+        this.lastSignalAt = now;
+        return {
+          signalId: crypto32.randomUUID(),
+          strategyId: "bollinger_rsi",
+          botInstanceId: context.botId,
+          tradingPair: context.marketData.pairId,
+          signalTimestamp: now,
+          signalExpiration: now + 3e4,
+          category: "DIRECTIONAL",
+          signalType: "EXIT",
+          confidenceScore: Math.min(98, Math.round(65 + Math.max(0, currRsi - rsiExitThreshold))),
+          indicatorValues,
+          referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+          referenceMarketPrice: refPrice,
+          strategyExplanation: `EXIT Long: Harga (${currCandle.close.toFixed(2)}) mencapai target BB (${targetBand.toFixed(2)}) / RSI ${currRsi.toFixed(1)}.`,
+          riskMetadata: {
+            regime: context.marketData.volatility.regime,
+            volatilityAtrPct: atrInfo.pctOfPrice,
+            isEligibleForTripleBarrier: false
+          }
+        };
+      }
+      return makeHold(
+        `Menahan posisi LONG (RSI ${currRsi.toFixed(1)}, target BB ${targetBand.toFixed(2)}).`,
+        indicatorValues
+      );
+    }
+    const touchedLower = currCandle.low <= currBb.lower || currCandle.close <= currBb.lower || prevCandle.close <= prevBb.lower;
+    const rsiIsOversold = currRsi <= rsiOversold || prevRsi <= rsiOversold && currRsi <= rsiOversold + 5;
+    const confirmedBounce = !entryConfirmation || currCandle.close >= currCandle.open && currCandle.close >= prevCandle.close;
+    if (touchedLower && rsiIsOversold && confirmedBounce) {
+      this.lastSignalAt = now;
+      const oversoldDepth = Math.max(0, rsiOversold - currRsi);
+      const confidence = Math.min(95, Math.round(68 + oversoldDepth * 1.4));
+      return {
+        signalId: crypto32.randomUUID(),
+        strategyId: "bollinger_rsi",
+        botInstanceId: context.botId,
+        tradingPair: context.marketData.pairId,
+        signalTimestamp: now,
+        signalExpiration: now + 3e4,
+        category: "DIRECTIONAL",
+        signalType: "BUY",
+        confidenceScore: confidence,
+        indicatorValues,
+        referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+        referenceMarketPrice: refPrice,
+        strategyExplanation: `BUY Mean Reversion: Harga menyentuh Lower BB (${currBb.lower.toFixed(2)}) dengan RSI oversold (${currRsi.toFixed(1)} <= ${rsiOversold}).`,
+        riskMetadata: {
+          regime: context.marketData.volatility.regime,
+          volatilityAtrPct: atrInfo.pctOfPrice,
+          suggestedStopDistanceBps: Math.max(50, Math.round(atrInfo.pctOfPrice * 150)),
+          isEligibleForTripleBarrier: true
+        }
+      };
+    }
+    return makeHold(
+      `Menunggu konvergensi Lower BB (${currBb.lower.toFixed(2)}) & RSI <= ${rsiOversold} (RSI saat ini ${currRsi.toFixed(1)}).`,
+      indicatorValues
+    );
+  }
+};
+
+// server/services/modularBot/strategies/EmaMacdStrategy.ts
+import crypto33 from "crypto";
+var EmaMacdStrategy = class {
+  constructor() {
+    this.config = null;
+    this.lastSignalAt = 0;
+  }
+  getMetadata() {
+    return {
+      strategyId: "ema_macd",
+      name: "EMA + MACD Trend Following",
+      version: "1.0.0",
+      category: "DIRECTIONAL",
+      description: "Mengikuti tren primer menggunakan persilangan Fast/Slow EMA yang divalidasi oleh momentum histogram MACD.",
+      supportedMarketTypes: ["SPOT"],
+      supportedTimeframes: ["1m", "5m", "15m", "30m", "1h", "4h", "1D"],
+      requiredIndicators: ["EMA", "MACD", "ATR"],
+      configurationSchema: [
+        { key: "fastEmaPeriod", label: "Fast EMA Period", type: "number", defaultValue: 12, min: 2, max: 100, step: 1, description: "Periode EMA cepat." },
+        { key: "slowEmaPeriod", label: "Slow EMA Period", type: "number", defaultValue: 26, min: 5, max: 250, step: 1, description: "Periode EMA lambat." },
+        { key: "macdFast", label: "MACD Fast", type: "number", defaultValue: 12, min: 2, max: 100, step: 1, description: "Periode EMA cepat MACD." },
+        { key: "macdSlow", label: "MACD Slow", type: "number", defaultValue: 26, min: 5, max: 200, step: 1, description: "Periode EMA lambat MACD." },
+        { key: "macdSignal", label: "MACD Signal", type: "number", defaultValue: 9, min: 2, max: 50, step: 1, description: "Periode garis sinyal MACD." },
+        { key: "confirmationPeriod", label: "Confirmation Bars", type: "number", defaultValue: 2, min: 1, max: 10, step: 1, description: "Jendela bar pasca-crossover untuk validasi momentum." },
+        { key: "minMomentumThreshold", label: "Min Histogram Threshold", type: "number", defaultValue: 0, min: 0, max: 1e6, step: 0.01, description: "Ambang minimum histogram MACD bullish." },
+        { key: "signalCooldownSec", label: "Signal Cooldown (sec)", type: "number", defaultValue: 60, min: 0, max: 86400, step: 5, description: "Jeda minimum antar sinyal." }
+      ],
+      riskCompatibility: {
+        supportsTripleBarrier: true,
+        supportsTrailingStop: true,
+        requiresQuoteLevelRisk: false
+      },
+      status: "ACTIVE"
+    };
+  }
+  initialize(config) {
+    this.config = config;
+    this.lastSignalAt = 0;
+  }
+  validateConfig(config) {
+    const errors = [];
+    const warnings = [];
+    const ind = config.strategy?.indicators || {};
+    const fastEma = Number(ind.fastEmaPeriod ?? 12);
+    const slowEma = Number(ind.slowEmaPeriod ?? 26);
+    const macdFast = Number(ind.macdFast ?? 12);
+    const macdSlow = Number(ind.macdSlow ?? 26);
+    const macdSig = Number(ind.macdSignal ?? 9);
+    if (fastEma >= slowEma) errors.push("fastEmaPeriod harus lebih kecil daripada slowEmaPeriod.");
+    if (macdFast >= macdSlow) errors.push("macdFast harus lebih kecil daripada macdSlow.");
+    if (macdSig < 2) errors.push("macdSignal minimal 2.");
+    if (slowEma - fastEma < 3) warnings.push("Jarak Fast & Slow EMA sangat sempit; berpotensi noise whipsaw.");
+    return { valid: errors.length === 0, errors, warnings };
+  }
+  onMarketData(_data) {
+  }
+  onPositionUpdate(_position) {
+  }
+  onExecutionUpdate(_execution) {
+  }
+  reset() {
+    this.lastSignalAt = 0;
+  }
+  generateSignal(context) {
+    const cfg = this.config || context.config;
+    const ind = cfg.strategy.indicators || {};
+    const candles = context.marketData.candles;
+    const now = context.now;
+    const fastPeriod = Math.max(2, Number(ind.fastEmaPeriod ?? 12));
+    const slowPeriod = Math.max(fastPeriod + 1, Number(ind.slowEmaPeriod ?? 26));
+    const macdFast = Math.max(2, Number(ind.macdFast ?? 12));
+    const macdSlow = Math.max(macdFast + 1, Number(ind.macdSlow ?? 26));
+    const macdSignal = Math.max(2, Number(ind.macdSignal ?? 9));
+    const confBars = Math.max(1, Math.trunc(Number(ind.confirmationPeriod ?? 2)));
+    const minHist = Math.max(0, Number(ind.minMomentumThreshold ?? 0));
+    const cooldownMs = Math.max(0, Number(ind.signalCooldownSec ?? 60)) * 1e3;
+    const minBars = Math.max(slowPeriod, macdSlow + macdSignal) + confBars;
+    const refPrice = context.marketData.referencePrice;
+    const makeHold = (reason, vals = {}) => ({
+      signalId: crypto33.randomUUID(),
+      strategyId: "ema_macd",
+      botInstanceId: context.botId,
+      tradingPair: context.marketData.pairId,
+      signalTimestamp: now,
+      signalExpiration: now + 3e4,
+      category: "DIRECTIONAL",
+      signalType: "HOLD",
+      confidenceScore: 0,
+      indicatorValues: vals,
+      referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+      referenceMarketPrice: refPrice,
+      strategyExplanation: reason,
+      riskMetadata: {
+        regime: context.marketData.volatility.regime,
+        volatilityAtrPct: context.marketData.volatility.atrPct,
+        isEligibleForTripleBarrier: false
+      }
+    });
+    if (candles.length < minBars) {
+      return makeHold(`Menunggu minimal ${minBars} candle untuk EMA + MACD (tersedia ${candles.length}).`);
+    }
+    const closes = candles.map((c) => c.close);
+    const fastArr = IndicatorEngine.emaSeries(closes, fastPeriod);
+    const slowArr = IndicatorEngine.emaSeries(closes, slowPeriod);
+    const macdArr = IndicatorEngine.macdSeries(closes, macdFast, macdSlow, macdSignal);
+    const atrInfo = IndicatorEngine.atr(candles, 14);
+    const last = candles.length - 1;
+    const fNow = fastArr[last];
+    const sNow = slowArr[last];
+    const mNow = macdArr[last];
+    const mPrev = macdArr[last - 1];
+    const indicatorValues = {
+      fastEma: Number(fNow.toFixed(4)),
+      slowEma: Number(sNow.toFixed(4)),
+      macdLine: Number(mNow.macdLine.toFixed(6)),
+      macdSignal: Number(mNow.signalLine.toFixed(6)),
+      macdHistogram: Number(mNow.histogram.toFixed(6)),
+      atrPct: Number(atrInfo.pctOfPrice.toFixed(3))
+    };
+    if (cooldownMs > 0 && now - this.lastSignalAt < cooldownMs) {
+      return makeHold("Dalam periode signal cooldown.", indicatorValues);
+    }
+    const isFlat = context.position.side === "FLAT" || BigInt(context.position.baseQtyUnits || "0") <= 0n;
+    let recentBullCross = false;
+    let recentBearCross = false;
+    for (let k = Math.max(1, last - confBars + 1); k <= last; k++) {
+      if (fastArr[k - 1] <= slowArr[k - 1] && fastArr[k] > slowArr[k]) recentBullCross = true;
+      if (fastArr[k - 1] >= slowArr[k - 1] && fastArr[k] < slowArr[k]) recentBearCross = true;
+    }
+    if (!isFlat) {
+      const macdReversed = mNow.histogram < -minHist && mNow.histogram < mPrev.histogram && mNow.macdLine < mNow.signalLine;
+      if (recentBearCross || fNow < sNow && macdReversed) {
+        this.lastSignalAt = now;
+        return {
+          signalId: crypto33.randomUUID(),
+          strategyId: "ema_macd",
+          botInstanceId: context.botId,
+          tradingPair: context.marketData.pairId,
+          signalTimestamp: now,
+          signalExpiration: now + 3e4,
+          category: "DIRECTIONAL",
+          signalType: "EXIT",
+          confidenceScore: 80,
+          indicatorValues,
+          referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+          referenceMarketPrice: refPrice,
+          strategyExplanation: recentBearCross ? `EXIT: Fast EMA (${fNow.toFixed(2)}) memotong ke bawah Slow EMA (${sNow.toFixed(2)}).` : `EXIT: Pembalikan momentum MACD histogram (${mNow.histogram.toFixed(4)}).`,
+          riskMetadata: {
+            regime: context.marketData.volatility.regime,
+            volatilityAtrPct: atrInfo.pctOfPrice,
+            isEligibleForTripleBarrier: false
+          }
+        };
+      }
+      return makeHold("Tren EMA/MACD masih bullish; menahan posisi.", indicatorValues);
+    }
+    const bullishMomentum = mNow.histogram > minHist && mNow.macdLine >= mNow.signalLine;
+    const trendAligned = fNow > sNow;
+    const macdFreshCross = mPrev.histogram <= minHist && mNow.histogram > minHist;
+    if (recentBullCross && bullishMomentum || trendAligned && macdFreshCross) {
+      this.lastSignalAt = now;
+      return {
+        signalId: crypto33.randomUUID(),
+        strategyId: "ema_macd",
+        botInstanceId: context.botId,
+        tradingPair: context.marketData.pairId,
+        signalTimestamp: now,
+        signalExpiration: now + 3e4,
+        category: "DIRECTIONAL",
+        signalType: "BUY",
+        confidenceScore: recentBullCross ? 84 : 74,
+        indicatorValues,
+        referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+        referenceMarketPrice: refPrice,
+        strategyExplanation: `BUY Trend Following: Fast EMA (${fNow.toFixed(2)}) > Slow EMA (${sNow.toFixed(2)}) & MACD Hist +${mNow.histogram.toFixed(4)}.`,
+        riskMetadata: {
+          regime: context.marketData.volatility.regime,
+          volatilityAtrPct: atrInfo.pctOfPrice,
+          suggestedStopDistanceBps: Math.max(60, Math.round(atrInfo.pctOfPrice * 180)),
+          isEligibleForTripleBarrier: true
+        }
+      };
+    }
+    return makeHold("Menunggu crossover EMA bullish & konfirmasi histogram MACD.", indicatorValues);
+  }
+};
+
+// server/services/modularBot/strategies/SupertrendStrategy.ts
+import crypto34 from "crypto";
+var SupertrendStrategy = class {
+  constructor() {
+    this.config = null;
+    this.lastSignalAt = 0;
+  }
+  getMetadata() {
+    return {
+      strategyId: "supertrend",
+      name: "Supertrend ATR Trend",
+      version: "1.0.0",
+      category: "DIRECTIONAL",
+      description: "Deteksi pembalikan dan kelanjutan tren dinamis berbasis Average True Range (ATR) dengan konfirmasi jumlah candle.",
+      supportedMarketTypes: ["SPOT"],
+      supportedTimeframes: ["1m", "5m", "15m", "30m", "1h", "4h", "1D"],
+      requiredIndicators: ["ATR"],
+      configurationSchema: [
+        { key: "atrPeriod", label: "ATR Period", type: "number", defaultValue: 10, min: 3, max: 50, step: 1, description: "Periode volatilitas ATR." },
+        { key: "atrMultiplier", label: "ATR Multiplier", type: "number", defaultValue: 3, min: 0.5, max: 8, step: 0.1, description: "Faktor pengali band Supertrend." },
+        { key: "trendConfirmation", label: "Trend Confirmation Bars", type: "number", defaultValue: 1, min: 1, max: 6, step: 1, description: "Jumlah candle UP berturut-turut untuk entry." },
+        { key: "reversalConfirmation", label: "Reversal Confirmation Bars", type: "number", defaultValue: 1, min: 1, max: 6, step: 1, description: "Jumlah candle DOWN berturut-turut untuk exit." },
+        { key: "signalCooldownSec", label: "Signal Cooldown (sec)", type: "number", defaultValue: 60, min: 0, max: 86400, step: 5, description: "Jeda minimum antar sinyal." }
+      ],
+      riskCompatibility: {
+        supportsTripleBarrier: true,
+        supportsTrailingStop: true,
+        requiresQuoteLevelRisk: false
+      },
+      status: "ACTIVE"
+    };
+  }
+  initialize(config) {
+    this.config = config;
+    this.lastSignalAt = 0;
+  }
+  validateConfig(config) {
+    const errors = [];
+    const warnings = [];
+    const ind = config.strategy?.indicators || {};
+    const atrPeriod = Number(ind.atrPeriod ?? 10);
+    const atrMult = Number(ind.atrMultiplier ?? 3);
+    if (!Number.isFinite(atrPeriod) || atrPeriod < 3 || atrPeriod > 100) {
+      errors.push("atrPeriod harus antara 3 dan 100.");
+    }
+    if (!Number.isFinite(atrMult) || atrMult <= 0 || atrMult > 10) {
+      errors.push("atrMultiplier harus antara 0.1 dan 10.");
+    }
+    if (atrMult < 1.2) {
+      warnings.push("atrMultiplier < 1.2 meningkatkan sensitivitas false flip.");
+    }
+    return { valid: errors.length === 0, errors, warnings };
+  }
+  onMarketData(_data) {
+  }
+  onPositionUpdate(_position) {
+  }
+  onExecutionUpdate(_execution) {
+  }
+  reset() {
+    this.lastSignalAt = 0;
+  }
+  generateSignal(context) {
+    const cfg = this.config || context.config;
+    const ind = cfg.strategy.indicators || {};
+    const candles = context.marketData.candles;
+    const now = context.now;
+    const atrPeriod = Math.max(3, Number(ind.atrPeriod ?? 10));
+    const atrMult = Math.max(0.5, Number(ind.atrMultiplier ?? 3));
+    const trendConf = Math.max(1, Math.trunc(Number(ind.trendConfirmation ?? 1)));
+    const revConf = Math.max(1, Math.trunc(Number(ind.reversalConfirmation ?? 1)));
+    const cooldownMs = Math.max(0, Number(ind.signalCooldownSec ?? 60)) * 1e3;
+    const minBars = atrPeriod + Math.max(trendConf, revConf) + 2;
+    const refPrice = context.marketData.referencePrice;
+    const makeHold = (reason, vals2 = {}) => ({
+      signalId: crypto34.randomUUID(),
+      strategyId: "supertrend",
+      botInstanceId: context.botId,
+      tradingPair: context.marketData.pairId,
+      signalTimestamp: now,
+      signalExpiration: now + 3e4,
+      category: "DIRECTIONAL",
+      signalType: "HOLD",
+      confidenceScore: 0,
+      indicatorValues: vals2,
+      referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+      referenceMarketPrice: refPrice,
+      strategyExplanation: reason,
+      riskMetadata: {
+        regime: context.marketData.volatility.regime,
+        volatilityAtrPct: context.marketData.volatility.atrPct,
+        isEligibleForTripleBarrier: false
+      }
+    });
+    if (candles.length < minBars) {
+      return makeHold(`Menunggu minimal ${minBars} candle untuk Supertrend (tersedia ${candles.length}).`);
+    }
+    const stSeries = IndicatorEngine.supertrendSeries(candles, atrPeriod, atrMult);
+    const last = stSeries.length - 1;
+    const curr = stSeries[last];
+    const close = candles[last].close;
+    const atrPct = close > 0 ? curr.atr / close * 100 : context.marketData.volatility.atrPct;
+    const vals = {
+      supertrendTrend: curr.trend,
+      supertrendLevel: Number(curr.supertrend.toFixed(4)),
+      upperBand: Number(curr.upperBand.toFixed(4)),
+      lowerBand: Number(curr.lowerBand.toFixed(4)),
+      atr: Number(curr.atr.toFixed(6)),
+      atrPct: Number(atrPct.toFixed(3))
+    };
+    if (cooldownMs > 0 && now - this.lastSignalAt < cooldownMs) {
+      return makeHold("Menunggu cooldown sinyal Supertrend.", vals);
+    }
+    const isFlat = context.position.side === "FLAT" || BigInt(context.position.baseQtyUnits || "0") <= 0n;
+    if (!isFlat) {
+      const consecutiveDown = stSeries.slice(Math.max(0, stSeries.length - revConf)).every((s) => s.trend === "DOWN");
+      if (consecutiveDown) {
+        this.lastSignalAt = now;
+        return {
+          signalId: crypto34.randomUUID(),
+          strategyId: "supertrend",
+          botInstanceId: context.botId,
+          tradingPair: context.marketData.pairId,
+          signalTimestamp: now,
+          signalExpiration: now + 3e4,
+          category: "DIRECTIONAL",
+          signalType: "EXIT",
+          confidenceScore: 85,
+          indicatorValues: vals,
+          referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+          referenceMarketPrice: refPrice,
+          strategyExplanation: `EXIT Supertrend Reversal: ${revConf} bar terkonfirmasi DOWN di bawah level ${curr.supertrend.toFixed(2)}.`,
+          riskMetadata: {
+            regime: context.marketData.volatility.regime,
+            volatilityAtrPct: atrPct,
+            isEligibleForTripleBarrier: false
+          }
+        };
+      }
+      return makeHold(`Supertrend masih UP (support ${curr.supertrend.toFixed(2)}).`, vals);
+    }
+    const consecutiveUp = stSeries.slice(Math.max(0, stSeries.length - trendConf)).every((s) => s.trend === "UP");
+    const priorIdx = stSeries.length - trendConf - 1;
+    const flippedRecently = priorIdx >= 0 ? stSeries[priorIdx].trend === "DOWN" : true;
+    if (consecutiveUp && (flippedRecently || close > curr.lowerBand)) {
+      this.lastSignalAt = now;
+      return {
+        signalId: crypto34.randomUUID(),
+        strategyId: "supertrend",
+        botInstanceId: context.botId,
+        tradingPair: context.marketData.pairId,
+        signalTimestamp: now,
+        signalExpiration: now + 3e4,
+        category: "DIRECTIONAL",
+        signalType: "BUY",
+        confidenceScore: flippedRecently ? 86 : 75,
+        indicatorValues: vals,
+        referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+        referenceMarketPrice: refPrice,
+        strategyExplanation: `BUY Supertrend UP: ${trendConf} bar konfirmasi bullish di atas band ${curr.supertrend.toFixed(2)}.`,
+        riskMetadata: {
+          regime: context.marketData.volatility.regime,
+          volatilityAtrPct: atrPct,
+          suggestedStopDistanceBps: Math.max(60, Math.round(atrPct * atrMult * 100)),
+          isEligibleForTripleBarrier: true
+        }
+      };
+    }
+    return makeHold(`Supertrend dalam fase ${curr.trend} (level ${curr.supertrend.toFixed(2)}).`, vals);
+  }
+};
+
+// server/services/modularBot/strategies/CustomRuleBuilderStrategy.ts
+import crypto35 from "crypto";
+
+// server/services/modularBot/ConfigValidator.ts
+init_PrecisionMath();
+var SUPPORTED_INDICATORS = /* @__PURE__ */ new Set([
+  "SMA",
+  "EMA",
+  "RSI",
+  "MACD",
+  "BOLLINGER_BANDS",
+  "ATR",
+  "ADX",
+  "STOCHASTIC",
+  "STOCHASTIC_RSI",
+  "VWAP",
+  "VOLUME_MA",
+  "OBV",
+  "MFI"
+]);
+var LOGICAL_OPS = /* @__PURE__ */ new Set(["AND", "OR", "NOT"]);
+var COMPARISON_OPS = /* @__PURE__ */ new Set([
+  "GREATER_THAN",
+  "LESS_THAN",
+  "CROSS_ABOVE",
+  "CROSS_BELOW",
+  "EQUAL",
+  "BETWEEN"
+]);
+var ALLOWED_INDICATOR_FIELDS = {
+  SMA: /* @__PURE__ */ new Set(["value"]),
+  EMA: /* @__PURE__ */ new Set(["value"]),
+  RSI: /* @__PURE__ */ new Set(["value"]),
+  MACD: /* @__PURE__ */ new Set(["macdLine", "signalLine", "histogram"]),
+  BOLLINGER_BANDS: /* @__PURE__ */ new Set(["upper", "middle", "lower", "bandwidthPct"]),
+  ATR: /* @__PURE__ */ new Set(["value", "pctOfPrice"]),
+  ADX: /* @__PURE__ */ new Set(["adx", "plusDi", "minusDi"]),
+  STOCHASTIC: /* @__PURE__ */ new Set(["k", "d"]),
+  STOCHASTIC_RSI: /* @__PURE__ */ new Set(["k", "d"]),
+  VWAP: /* @__PURE__ */ new Set(["value"]),
+  VOLUME_MA: /* @__PURE__ */ new Set(["value", "ratio"]),
+  OBV: /* @__PURE__ */ new Set(["value"]),
+  MFI: /* @__PURE__ */ new Set(["value"])
+};
+function normalizePairId(rawPair) {
+  return String(rawPair || "").trim().toUpperCase().replace("/", "-");
+}
+function isValidPositiveDecimalString(val) {
+  if (typeof val !== "string" && typeof val !== "number") return false;
+  const s = String(val).trim();
+  if (!/^\d+(\.\d+)?$/.test(s)) return false;
+  return parseFloat(s) > 0;
+}
+function validateRuleNode(node, path7, errors) {
+  if (!node || typeof node !== "object") {
+    errors.push(`${path7}: Rule node tidak valid.`);
+    return;
+  }
+  if (node.type === "GROUP") {
+    if (!LOGICAL_OPS.has(node.operator)) {
+      errors.push(`${path7}.operator: Operator logika tidak didukung (${String(node.operator)}).`);
+    }
+    if (!Array.isArray(node.children) || node.children.length === 0) {
+      errors.push(`${path7}.children: Grup aturan harus memiliki minimal 1 kondisi.`);
+      return;
+    }
+    if (node.operator === "NOT" && node.children.length !== 1) {
+      errors.push(`${path7}.children: Operator NOT hanya boleh memiliki tepat 1 child node.`);
+    }
+    node.children.forEach((child, idx) => validateRuleNode(child, `${path7}.children[${idx}]`, errors));
+    return;
+  }
+  if (node.type === "CONDITION") {
+    if (!COMPARISON_OPS.has(node.operator)) {
+      errors.push(`${path7}.operator: Operator perbandingan tidak valid (${String(node.operator)}).`);
+    }
+    const validateOperand = (op, label) => {
+      if (!op || typeof op !== "object") {
+        errors.push(`${path7}.${label}: Operand hilang.`);
+        return;
+      }
+      if (op.kind === "INDICATOR") {
+        if (!op.indicator || !SUPPORTED_INDICATORS.has(op.indicator)) {
+          errors.push(`${path7}.${label}: Indikator tidak dikenali (${String(op.indicator)}).`);
+          return;
+        }
+        const field = op.field || "value";
+        const allowed = ALLOWED_INDICATOR_FIELDS[op.indicator];
+        if (allowed && !allowed.has(field)) {
+          errors.push(`${path7}.${label}: Field "${field}" tidak kompatibel dengan indikator ${op.indicator}.`);
+        }
+        if (op.params) {
+          for (const [pk, pv] of Object.entries(op.params)) {
+            if (typeof pv !== "number" || !Number.isFinite(pv) || pv <= 0) {
+              errors.push(`${path7}.${label}.params.${pk}: Parameter indikator harus angka positif.`);
+            }
+          }
+        }
+      } else if (op.kind === "PRICE") {
+        if (!["close", "open", "high", "low", "volume"].includes(op.priceField || "close")) {
+          errors.push(`${path7}.${label}.priceField: Field harga tidak valid.`);
+        }
+      } else if (op.kind === "CONSTANT") {
+        if (typeof op.value !== "number" || !Number.isFinite(op.value)) {
+          errors.push(`${path7}.${label}.value: Nilai konstanta harus numerik valid.`);
+        }
+      } else {
+        errors.push(`${path7}.${label}.kind: Jenis operand tidak didukung.`);
+      }
+    };
+    validateOperand(node.left, "left");
+    validateOperand(node.right, "right");
+    if (node.operator === "BETWEEN") {
+      validateOperand(node.rightUpper, "rightUpper");
+    }
+    return;
+  }
+  errors.push(`${path7}.type: Tipe rule node harus GROUP atau CONDITION.`);
+}
+var ConfigValidator = class {
+  static validate(rawConfig, constraints) {
+    const errors = [];
+    const warnings = [];
+    if (!rawConfig || typeof rawConfig !== "object") {
+      return { valid: false, errors: ["Konfigurasi JSON tidak valid."], warnings };
+    }
+    if (rawConfig.schemaVersion !== "1.0") {
+      errors.push(`schemaVersion harus "1.0" (diterima: "${String(rawConfig.schemaVersion)}").`);
+    }
+    const bot = rawConfig.bot;
+    if (!bot || typeof bot !== "object") {
+      errors.push('Section "bot" wajib diisi.');
+    } else {
+      if (!bot.name || String(bot.name).trim().length < 2) {
+        errors.push("bot.name minimal 2 karakter.");
+      }
+      if (!["DIRECTIONAL", "MARKET_MAKING", "HYBRID"].includes(bot.category)) {
+        errors.push(`bot.category tidak valid: ${String(bot.category)}`);
+      }
+      if (!bot.strategyId || !strategyRegistry.has(bot.strategyId)) {
+        errors.push(`bot.strategyId "${String(bot.strategyId)}" tidak terdaftar.`);
+      } else {
+        const meta = strategyRegistry.getMetadata(bot.strategyId);
+        if (meta.category !== bot.category && !(meta.category === "HYBRID" && bot.category === "MARKET_MAKING")) {
+          errors.push(`Kategori "${bot.category}" tidak sesuai dengan strategi "${bot.strategyId}" (${meta.category}).`);
+        }
+        if (bot.strategyVersion && bot.strategyVersion !== meta.version) {
+          warnings.push(`Versi strategi dikonfigurasi (${bot.strategyVersion}) berbeda dengan plugin aktif (${meta.version}).`);
+        }
+      }
+      if (!["BACKTEST", "PAPER", "LIVE"].includes(bot.mode)) {
+        errors.push(`bot.mode tidak valid: ${String(bot.mode)}`);
+      }
+      if (!bot.tradingPair || !normalizePairId(bot.tradingPair)) {
+        errors.push("bot.tradingPair wajib diisi.");
+      }
+    }
+    const market = rawConfig.market;
+    if (!market || typeof market !== "object") {
+      errors.push('Section "market" wajib diisi.');
+    } else {
+      const strategyMeta = bot?.strategyId ? strategyRegistry.getMetadata(bot.strategyId) : null;
+      if (strategyMeta && !strategyMeta.supportedTimeframes.includes(market.timeframe)) {
+        errors.push(`Timeframe ${market.timeframe} tidak didukung oleh strategi ${strategyMeta.name}.`);
+      }
+      if (market.dataSource !== "DIMONEX") {
+        errors.push(`Sumber data "${String(market.dataSource)}" belum tersedia; gunakan "DIMONEX".`);
+      }
+      if (!["LAST_TRADE", "MIDPOINT", "BEST_BID", "BEST_ASK"].includes(market.priceReference)) {
+        errors.push(`market.priceReference tidak valid: ${String(market.priceReference)}`);
+      }
+      if (market.maxDataAgeMs !== void 0 && (market.maxDataAgeMs < 1e3 || market.maxDataAgeMs > 3e5)) {
+        errors.push("market.maxDataAgeMs harus antara 1000 ms dan 300000 ms.");
+      }
+    }
+    const exec = rawConfig.execution;
+    if (!exec || typeof exec !== "object") {
+      errors.push('Section "execution" wajib diisi.');
+    } else {
+      if (!["POST_ONLY", "LIMIT", "IOC", "FOK", "MARKET"].includes(exec.orderType)) {
+        errors.push(`execution.orderType tidak valid: ${String(exec.orderType)}`);
+      }
+      if (!["GTC", "IOC", "FOK"].includes(exec.timeInForce)) {
+        errors.push(`execution.timeInForce tidak valid: ${String(exec.timeInForce)}`);
+      }
+      if (exec.maxSlippageBps < 0 || exec.maxSlippageBps > 2e3) {
+        errors.push("execution.maxSlippageBps harus di antara 0 dan 2000 bps.");
+      }
+      if (exec.orderTimeoutSeconds < 1 || exec.orderTimeoutSeconds > 86400) {
+        errors.push("execution.orderTimeoutSeconds harus di antara 1 detik dan 86400 detik.");
+      }
+      if (constraints) {
+        if (!constraints.isActive || constraints.isHalted) {
+          errors.push(`Market ${constraints.pairId} saat ini tidak aktif atau di-halt.`);
+        }
+        if (exec.orderType === "POST_ONLY" && !constraints.supportsPostOnly) {
+          errors.push(`Market ${constraints.pairId} tidak mendukung POST_ONLY.`);
+        }
+        if (exec.orderType === "FOK" && !constraints.supportsFok) {
+          warnings.push(`MatchingEngine mengeksekusi FOK melalui verifikasi fillability penuh sisi-lawan sebelum commit.`);
+        }
+      }
+    }
+    const risk = rawConfig.risk;
+    if (!risk || typeof risk !== "object") {
+      errors.push('Section "risk" wajib diisi.');
+    } else {
+      if (!risk.positionSizing || !["FIXED_QTY", "FIXED_QUOTE", "PERCENT_BALANCE", "RISK_PER_TRADE"].includes(risk.positionSizing.method)) {
+        errors.push("risk.positionSizing.method tidak valid.");
+      } else if (!isValidPositiveDecimalString(risk.positionSizing.value)) {
+        errors.push("risk.positionSizing.value harus angka desimal positif.");
+      } else if (risk.positionSizing.method === "PERCENT_BALANCE" && parseFloat(risk.positionSizing.value) > 100) {
+        errors.push("risk.positionSizing.value (PERCENT_BALANCE) tidak boleh melebihi 100%.");
+      }
+      if (risk.tripleBarrier?.enabled) {
+        if (bot?.category === "MARKET_MAKING") {
+          warnings.push("Triple Barrier position TP/SL tidak diterapkan ke order kuotasi Market Making; kontrol risiko level-kuotasi dan batas inventori yang digunakan.");
+        }
+        if (risk.tripleBarrier.takeProfitBps <= 0 && !risk.tripleBarrier.takeProfitAbsPrice) {
+          errors.push("tripleBarrier.takeProfitBps harus > 0 ketika Triple Barrier aktif.");
+        }
+        if (risk.tripleBarrier.stopLossBps <= 0 && !risk.tripleBarrier.stopLossAbsPrice) {
+          errors.push("tripleBarrier.stopLossBps harus > 0 ketika Triple Barrier aktif.");
+        }
+        if (risk.tripleBarrier.maxHoldingSeconds < 10) {
+          errors.push("tripleBarrier.maxHoldingSeconds minimal 10 detik.");
+        }
+      }
+      if (risk.trailingStop?.enabled) {
+        if (risk.trailingStop.activationBps <= 0 || risk.trailingStop.distanceBps <= 0) {
+          errors.push("trailingStop.activationBps dan distanceBps harus > 0.");
+        }
+      }
+      if (!risk.limits) {
+        errors.push("risk.limits wajib diisi.");
+      } else {
+        if (risk.limits.maxOpenOrders < 1 || risk.limits.maxOpenOrders > 100) {
+          errors.push("risk.limits.maxOpenOrders harus antara 1 dan 100.");
+        }
+        if (!isValidPositiveDecimalString(risk.limits.maxNotional)) {
+          errors.push("risk.limits.maxNotional harus angka positif (string desimal).");
+        }
+        if (!isValidPositiveDecimalString(risk.limits.maxDailyLoss)) {
+          errors.push("risk.limits.maxDailyLoss harus angka positif (string desimal).");
+        }
+        if (risk.limits.maxPositionBase && !isValidPositiveDecimalString(risk.limits.maxPositionBase)) {
+          errors.push("risk.limits.maxPositionBase harus angka desimal positif.");
+        }
+        if (risk.limits.maxDrawdownPct !== void 0 && (risk.limits.maxDrawdownPct <= 0 || risk.limits.maxDrawdownPct > 100)) {
+          errors.push("risk.limits.maxDrawdownPct harus di antara 0 dan 100.");
+        }
+      }
+    }
+    if (Array.isArray(rawConfig.strategy?.entryRules)) {
+      rawConfig.strategy.entryRules.forEach((n, idx) => validateRuleNode(n, `strategy.entryRules[${idx}]`, errors));
+    }
+    if (Array.isArray(rawConfig.strategy?.exitRules)) {
+      rawConfig.strategy.exitRules.forEach((n, idx) => validateRuleNode(n, `strategy.exitRules[${idx}]`, errors));
+    }
+    if (constraints && risk?.positionSizing?.method === "FIXED_QTY" && isValidPositiveDecimalString(risk.positionSizing.value)) {
+      try {
+        const qtyUnits = PrecisionMath.parseToUnits(risk.positionSizing.value, constraints.baseDecimals);
+        const minUnits = BigInt(constraints.minOrderSizeUnits);
+        const maxUnits = BigInt(constraints.maxOrderSizeUnits);
+        if (qtyUnits < minUnits) {
+          errors.push(
+            `positionSizing FIXED_QTY (${risk.positionSizing.value} ${constraints.baseCurrency}) di bawah minimum market (${PrecisionMath.formatFromUnits(minUnits, constraints.baseDecimals, true)} ${constraints.baseCurrency}).`
+          );
+        }
+        if (qtyUnits > maxUnits) {
+          errors.push(`positionSizing FIXED_QTY melebihi batas maksimum market.`);
+        }
+      } catch (e) {
+        errors.push(`Presisi FIXED_QTY tidak sesuai desimal base (${constraints.baseDecimals}): ${e?.message}`);
+      }
+    }
+    if (bot?.strategyId && strategyRegistry.has(bot.strategyId)) {
+      try {
+        const controller = strategyRegistry.createController(bot.strategyId);
+        const stratCheck = controller.validateConfig(rawConfig, constraints || void 0);
+        errors.push(...stratCheck.errors);
+        warnings.push(...stratCheck.warnings);
+      } catch (e) {
+        errors.push(`Validasi plugin gagal: ${e?.message}`);
+      }
+    }
+    return {
+      valid: errors.length === 0,
+      errors,
+      warnings
+    };
+  }
+};
+
+// server/services/modularBot/strategies/CustomRuleBuilderStrategy.ts
+var CustomRuleBuilderStrategy = class {
+  constructor() {
+    this.config = null;
+    this.lastSignalAt = 0;
+  }
+  getMetadata() {
+    return {
+      strategyId: "custom_rule_builder",
+      name: "Custom Strategy Rule Builder (AST)",
+      version: "1.0.0",
+      category: "DIRECTIONAL",
+      description: "Mesin aturan deklaratif berbasis pohon kondisi (AST) mendukung 13 indikator teknikal serta operator logika/persilangan tanpa eksekusi kode dinamis.",
+      supportedMarketTypes: ["SPOT"],
+      supportedTimeframes: ["1m", "5m", "15m", "30m", "1h", "4h", "1D"],
+      requiredIndicators: [
+        "SMA",
+        "EMA",
+        "RSI",
+        "MACD",
+        "BOLLINGER_BANDS",
+        "ATR",
+        "ADX",
+        "STOCHASTIC",
+        "STOCHASTIC_RSI",
+        "VWAP",
+        "VOLUME_MA",
+        "OBV",
+        "MFI"
+      ],
+      configurationSchema: [
+        {
+          key: "combineMode",
+          label: "Top-Level Rule Combiner",
+          type: "select",
+          defaultValue: "ALL_AND",
+          options: ["ALL_AND", "ANY_OR"],
+          description: "Menggabungkan daftar entryRules/exitRules dengan AND atau OR."
+        },
+        { key: "signalCooldownSec", label: "Signal Cooldown (sec)", type: "number", defaultValue: 45, min: 0, max: 86400, step: 5, description: "Jeda minimum antar sinyal." },
+        { key: "minCandlesRequired", label: "Minimum Warmup Candles", type: "number", defaultValue: 30, min: 5, max: 300, step: 1, description: "Jumlah candle minimum sebelum aturan dievaluasi." }
+      ],
+      riskCompatibility: {
+        supportsTripleBarrier: true,
+        supportsTrailingStop: true,
+        requiresQuoteLevelRisk: false
+      },
+      status: "ACTIVE"
+    };
+  }
+  initialize(config) {
+    this.config = config;
+    this.lastSignalAt = 0;
+  }
+  validateConfig(config) {
+    const errors = [];
+    const warnings = [];
+    const entryRules = config.strategy?.entryRules || [];
+    const exitRules = config.strategy?.exitRules || [];
+    if (!Array.isArray(entryRules) || entryRules.length === 0) {
+      errors.push("Custom Rule Builder wajib memiliki minimal 1 entryRule.");
+    } else {
+      entryRules.forEach((r, i) => validateRuleNode(r, `entryRules[${i}]`, errors));
+    }
+    if (!Array.isArray(exitRules) || exitRules.length === 0) {
+      warnings.push("Belum ada exitRule; bot akan bergantung pada Triple Barrier / Trailing Stop.");
+    } else {
+      exitRules.forEach((r, i) => validateRuleNode(r, `exitRules[${i}]`, errors));
+    }
+    return { valid: errors.length === 0, errors, warnings };
+  }
+  onMarketData(_data) {
+  }
+  onPositionUpdate(_position) {
+  }
+  onExecutionUpdate(_execution) {
+  }
+  reset() {
+    this.lastSignalAt = 0;
+  }
+  evaluateRuleList(rules, combineMode, context) {
+    if (!rules || rules.length === 0) return { matched: false, values: {} };
+    const aggregated = {};
+    const outcomes = rules.map((rule) => {
+      const res = IndicatorEngine.evaluateRuleNode(rule, context.marketData.candles);
+      Object.assign(aggregated, res.values);
+      return res.matched;
+    });
+    const matched = combineMode === "ANY_OR" ? outcomes.some(Boolean) : outcomes.every(Boolean);
+    return { matched, values: aggregated };
+  }
+  generateSignal(context) {
+    const cfg = this.config || context.config;
+    const ind = cfg.strategy.indicators || {};
+    const candles = context.marketData.candles;
+    const now = context.now;
+    const combineMode = String(ind.combineMode || "ALL_AND");
+    const cooldownMs = Math.max(0, Number(ind.signalCooldownSec ?? 45)) * 1e3;
+    const minWarmup = Math.max(5, Number(ind.minCandlesRequired ?? 30));
+    const refPrice = context.marketData.referencePrice;
+    const makeHold = (reason, vals = {}) => ({
+      signalId: crypto35.randomUUID(),
+      strategyId: "custom_rule_builder",
+      botInstanceId: context.botId,
+      tradingPair: context.marketData.pairId,
+      signalTimestamp: now,
+      signalExpiration: now + 3e4,
+      category: "DIRECTIONAL",
+      signalType: "HOLD",
+      confidenceScore: 0,
+      indicatorValues: vals,
+      referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+      referenceMarketPrice: refPrice,
+      strategyExplanation: reason,
+      riskMetadata: {
+        regime: context.marketData.volatility.regime,
+        volatilityAtrPct: context.marketData.volatility.atrPct,
+        isEligibleForTripleBarrier: false
+      }
+    });
+    if (candles.length < minWarmup) {
+      return makeHold(`Menunggu ${minWarmup} warmup candles (tersedia ${candles.length}).`);
+    }
+    if (cooldownMs > 0 && now - this.lastSignalAt < cooldownMs) {
+      return makeHold("Menunggu cooldown aturan kustom.");
+    }
+    const isFlat = context.position.side === "FLAT" || BigInt(context.position.baseQtyUnits || "0") <= 0n;
+    if (!isFlat) {
+      const exitEval = this.evaluateRuleList(cfg.strategy.exitRules || [], combineMode, context);
+      if (exitEval.matched) {
+        this.lastSignalAt = now;
+        return {
+          signalId: crypto35.randomUUID(),
+          strategyId: "custom_rule_builder",
+          botInstanceId: context.botId,
+          tradingPair: context.marketData.pairId,
+          signalTimestamp: now,
+          signalExpiration: now + 3e4,
+          category: "DIRECTIONAL",
+          signalType: "EXIT",
+          confidenceScore: 82,
+          indicatorValues: exitEval.values,
+          referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+          referenceMarketPrice: refPrice,
+          strategyExplanation: `EXIT Custom Rule Builder terpenuhi (${cfg.strategy.exitRules.length} rule ${combineMode}).`,
+          riskMetadata: {
+            regime: context.marketData.volatility.regime,
+            volatilityAtrPct: context.marketData.volatility.atrPct,
+            isEligibleForTripleBarrier: false
+          }
+        };
+      }
+      return makeHold("Aturan exit kustom belum terpenuhi; menahan posisi.", exitEval.values);
+    }
+    const entryEval = this.evaluateRuleList(cfg.strategy.entryRules || [], combineMode, context);
+    if (entryEval.matched) {
+      this.lastSignalAt = now;
+      return {
+        signalId: crypto35.randomUUID(),
+        strategyId: "custom_rule_builder",
+        botInstanceId: context.botId,
+        tradingPair: context.marketData.pairId,
+        signalTimestamp: now,
+        signalExpiration: now + 3e4,
+        category: "DIRECTIONAL",
+        signalType: "BUY",
+        confidenceScore: 80,
+        indicatorValues: entryEval.values,
+        referenceMarketPriceUnits: context.marketData.referencePriceUnits,
+        referenceMarketPrice: refPrice,
+        strategyExplanation: `BUY Custom Rule Builder terpenuhi (${cfg.strategy.entryRules.length} rule ${combineMode}).`,
+        riskMetadata: {
+          regime: context.marketData.volatility.regime,
+          volatilityAtrPct: context.marketData.volatility.atrPct,
+          suggestedStopDistanceBps: Math.max(50, Math.round(context.marketData.volatility.atrPct * 150)),
+          isEligibleForTripleBarrier: true
+        }
+      };
+    }
+    return makeHold("Aturan entry kustom belum terpenuhi.", entryEval.values);
+  }
+};
+
+// server/services/modularBot/strategies/DirectionalMarketMakerStrategy.ts
+init_PrecisionMath();
+import crypto36 from "crypto";
+function alignToTick(priceUnits, tickUnits, roundUp) {
+  if (tickUnits <= 1n) return priceUnits > 0n ? priceUnits : 1n;
+  const rem = priceUnits % tickUnits;
+  if (rem === 0n) return priceUnits;
+  return roundUp ? priceUnits + (tickUnits - rem) : priceUnits - rem;
+}
+var DirectionalMarketMakerStrategy = class {
+  constructor() {
+    this.config = null;
+    this.lastQuoteTimestamp = 0;
+  }
+  getMetadata() {
+    return {
+      strategyId: "directional_market_making",
+      name: "Directional Market Making Strategy",
+      version: "1.0.0",
+      category: "MARKET_MAKING",
+      description: "Menempatkan kuotasi dua arah (Bid & Ask) Post-Only dengan skew inventori, pelebaran spread berbasis volatilitas ATR, dan bias tren EMA/RSI.",
+      supportedMarketTypes: ["SPOT"],
+      supportedTimeframes: ["1m", "5m", "15m", "30m", "1h"],
+      requiredIndicators: ["EMA", "RSI", "ATR"],
+      configurationSchema: [
+        { key: "baseSpreadBps", label: "Base Spread (bps)", type: "number", defaultValue: 35, min: 5, max: 1e3, step: 1, description: "Spread dasar total antara bid dan ask dalam basis poin." },
+        { key: "minSpreadBps", label: "Minimum Spread (bps)", type: "number", defaultValue: 15, min: 2, max: 500, step: 1, description: "Batas minimum spread yang diizinkan." },
+        { key: "maxSpreadBps", label: "Maximum Spread (bps)", type: "number", defaultValue: 250, min: 20, max: 2e3, step: 5, description: "Batas maksimum spread saat volatilitas tinggi." },
+        { key: "levelsPerSide", label: "Quote Levels Per Side", type: "number", defaultValue: 2, min: 1, max: 6, step: 1, description: "Jumlah level order bid & ask." },
+        { key: "levelStepBps", label: "Level Step (bps)", type: "number", defaultValue: 15, min: 2, max: 200, step: 1, description: "Jarak antar level ladder dalam bps." },
+        { key: "inventoryTargetPct", label: "Target Base Inventory (%)", type: "number", defaultValue: 50, min: 10, max: 90, step: 5, description: "Rasio ideal nilai aset base vs total alokasi." },
+        { key: "inventorySkewFactor", label: "Inventory Skew Factor", type: "number", defaultValue: 1.5, min: 0, max: 5, step: 0.1, description: "Agresivitas pergeseran quote akibat ketidakseimbangan inventori." },
+        { key: "volatilityMultiplier", label: "Volatility Spread Multiplier", type: "number", defaultValue: 1, min: 0, max: 5, step: 0.1, description: "Pelebaran spread proporsional terhadap ATR%." },
+        { key: "trendSkewBps", label: "Directional Bias Skew (bps)", type: "number", defaultValue: 12, min: 0, max: 100, step: 1, description: "Pergeseran midpoint mengikuti bias tren EMA/RSI." },
+        { key: "repriceThresholdBps", label: "Stale Quote Reprice Threshold (bps)", type: "number", defaultValue: 10, min: 1, max: 200, step: 1, description: "Selisih harga minimum sebelum quote lama dibatalkan & diganti." },
+        { key: "minRepriceIntervalMs", label: "Min Reprice Interval (ms)", type: "number", defaultValue: 2e3, min: 500, max: 6e4, step: 500, description: "Jeda minimum cancel/replace kuotasi." }
+      ],
+      riskCompatibility: {
+        supportsTripleBarrier: false,
+        supportsTrailingStop: false,
+        requiresQuoteLevelRisk: true
+      },
+      status: "ACTIVE"
+    };
+  }
+  initialize(config) {
+    this.config = config;
+    this.lastQuoteTimestamp = 0;
+  }
+  validateConfig(config) {
+    const errors = [];
+    const warnings = [];
+    const ind = config.strategy?.indicators || {};
+    const minSpread = Number(ind.minSpreadBps ?? 15);
+    const maxSpread = Number(ind.maxSpreadBps ?? 250);
+    const baseSpread = Number(ind.baseSpreadBps ?? 35);
+    const levels = Number(ind.levelsPerSide ?? 2);
+    if (minSpread > baseSpread || baseSpread > maxSpread) {
+      errors.push("Pastikan minSpreadBps <= baseSpreadBps <= maxSpreadBps.");
+    }
+    if (levels < 1 || levels > 8) {
+      errors.push("levelsPerSide harus antara 1 dan 8.");
+    }
+    if (!config.execution.postOnly && config.execution.orderType === "MARKET") {
+      warnings.push("Market Making disarankan menggunakan POST_ONLY atau LIMIT GTC agar bertindak sebagai pembuat likuiditas.");
+    }
+    return { valid: errors.length === 0, errors, warnings };
+  }
+  onMarketData(_data) {
+  }
+  onPositionUpdate(_position) {
+  }
+  onExecutionUpdate(_execution) {
+  }
+  reset() {
+    this.lastQuoteTimestamp = 0;
+  }
+  generateSignal(context) {
+    const cfg = this.config || context.config;
+    const ind = cfg.strategy.indicators || {};
+    const now = context.now;
+    const mkt = context.marketData;
+    const constraints = mkt.constraints;
+    const baseSpreadBps = Number(ind.baseSpreadBps ?? 35);
+    const minSpreadBps = Number(ind.minSpreadBps ?? 15);
+    const maxSpreadBps = Number(ind.maxSpreadBps ?? 250);
+    const levelsPerSide = Math.max(1, Math.min(6, Math.trunc(Number(ind.levelsPerSide ?? 2))));
+    const levelStepBps = Math.max(2, Number(ind.levelStepBps ?? 15));
+    const inventoryTargetPct = Number(ind.inventoryTargetPct ?? 50);
+    const inventorySkewFactor = Number(ind.inventorySkewFactor ?? 1.5);
+    const volMult = Number(ind.volatilityMultiplier ?? 1);
+    const trendSkewBps = Number(ind.trendSkewBps ?? 12);
+    const repriceThresholdBps = Number(ind.repriceThresholdBps ?? 10);
+    const minRepriceMs = Math.max(500, Number(ind.minRepriceIntervalMs ?? 2e3));
+    const candles = mkt.candles;
+    const closes = candles.map((c) => c.close);
+    const emaFast = closes.length >= 9 ? IndicatorEngine.ema(closes, 9) : mkt.referencePrice;
+    const emaSlow = closes.length >= 21 ? IndicatorEngine.ema(closes, 21) : mkt.referencePrice;
+    const rsiVal = closes.length >= 15 ? IndicatorEngine.rsi(closes, 14) : 50;
+    const atrPct = mkt.volatility.atrPct || 0.25;
+    let directionalBias = "NEUTRAL";
+    let biasSkewBps = 0;
+    if (emaFast > emaSlow * 1.0005 && rsiVal < 70) {
+      directionalBias = "BULLISH";
+      biasSkewBps = trendSkewBps;
+    } else if (emaFast < emaSlow * 0.9995 && rsiVal > 30) {
+      directionalBias = "BEARISH";
+      biasSkewBps = -trendSkewBps;
+    }
+    const baseUnits = BigInt(context.availableBaseUnits || "0");
+    const quoteUnits = BigInt(context.availableQuoteUnits || "0");
+    const refUnits = BigInt(mkt.referencePriceUnits || "0");
+    const baseValueQuote = refUnits > 0n ? PrecisionMath.calculateQuoteAmount(baseUnits, constraints.baseDecimals, refUnits) : 0n;
+    const totalQuoteEq = baseValueQuote + quoteUnits;
+    const actualBasePct = totalQuoteEq > 0n ? Number(baseValueQuote * 10000n / totalQuoteEq) / 100 : inventoryTargetPct;
+    const inventoryDeviationPct = actualBasePct - inventoryTargetPct;
+    const inventorySkewBps = Math.round(-inventoryDeviationPct * inventorySkewFactor);
+    const volAdjustmentBps = Math.round(atrPct * 10 * volMult);
+    const targetSpreadBps = Math.max(
+      minSpreadBps,
+      Math.min(maxSpreadBps, baseSpreadBps + volAdjustmentBps)
+    );
+    const indicatorValues = {
+      targetSpreadBps,
+      inventorySkewBps,
+      actualBasePct: Number(actualBasePct.toFixed(2)),
+      directionalBias,
+      emaFast: Number(emaFast.toFixed(4)),
+      emaSlow: Number(emaSlow.toFixed(4)),
+      rsi: Number(rsiVal.toFixed(2)),
+      atrPct: Number(atrPct.toFixed(3))
+    };
+    if (refUnits <= 0n) {
+      return {
+        signalId: crypto36.randomUUID(),
+        strategyId: "directional_market_making",
+        botInstanceId: context.botId,
+        tradingPair: mkt.pairId,
+        signalTimestamp: now,
+        signalExpiration: now + 15e3,
+        category: "MARKET_MAKING",
+        signalType: "HOLD",
+        confidenceScore: 0,
+        indicatorValues,
+        referenceMarketPriceUnits: mkt.referencePriceUnits,
+        referenceMarketPrice: mkt.referencePrice,
+        strategyExplanation: "Reference price tidak tersedia (0); menunggu market data valid.",
+        riskMetadata: {
+          regime: mkt.volatility.regime,
+          volatilityAtrPct: atrPct,
+          isEligibleForTripleBarrier: false
+        }
+      };
+    }
+    if (now - this.lastQuoteTimestamp < minRepriceMs && context.openOrders.length > 0) {
+      return {
+        signalId: crypto36.randomUUID(),
+        strategyId: "directional_market_making",
+        botInstanceId: context.botId,
+        tradingPair: mkt.pairId,
+        signalTimestamp: now,
+        signalExpiration: now + 1e4,
+        category: "MARKET_MAKING",
+        signalType: "HOLD",
+        confidenceScore: 50,
+        indicatorValues,
+        referenceMarketPriceUnits: mkt.referencePriceUnits,
+        referenceMarketPrice: mkt.referencePrice,
+        strategyExplanation: "Kuotasi aktif masih dalam jendela minRepriceIntervalMs.",
+        riskMetadata: {
+          regime: mkt.volatility.regime,
+          volatilityAtrPct: atrPct,
+          isEligibleForTripleBarrier: false
+        }
+      };
+    }
+    const tickUnits = BigInt(constraints.tickSizeUnits || "1");
+    const netSkewBps = biasSkewBps + inventorySkewBps;
+    const halfSpreadBps = Math.max(Math.ceil(minSpreadBps / 2), Math.floor(targetSpreadBps / 2));
+    const skewedMid = refUnits * BigInt(1e4 + netSkewBps) / 10000n;
+    let bestAllowedBid = BigInt(mkt.orderBook.bestAskUnits || "0") > tickUnits ? BigInt(mkt.orderBook.bestAskUnits) - tickUnits : refUnits;
+    let bestAllowedAsk = BigInt(mkt.orderBook.bestBidUnits || "0") > 0n ? BigInt(mkt.orderBook.bestBidUnits) + tickUnits : refUnits;
+    let rawBid0 = skewedMid * BigInt(1e4 - halfSpreadBps) / 10000n;
+    let rawAsk0 = skewedMid * BigInt(1e4 + halfSpreadBps) / 10000n;
+    if (cfg.execution.postOnly || cfg.execution.orderType === "POST_ONLY") {
+      if (BigInt(mkt.orderBook.bestAskUnits || "0") > 0n && rawBid0 >= BigInt(mkt.orderBook.bestAskUnits)) {
+        rawBid0 = bestAllowedBid;
+      }
+      if (BigInt(mkt.orderBook.bestBidUnits || "0") > 0n && rawAsk0 <= BigInt(mkt.orderBook.bestBidUnits)) {
+        rawAsk0 = bestAllowedAsk;
+      }
+    }
+    rawBid0 = alignToTick(rawBid0, tickUnits, false);
+    rawAsk0 = alignToTick(rawAsk0, tickUnits, true);
+    if (rawAsk0 <= rawBid0) {
+      rawAsk0 = rawBid0 + tickUnits;
+    }
+    let baseOrderUnits = BigInt(constraints.minOrderSizeUnits);
+    try {
+      if (cfg.risk.positionSizing.method === "FIXED_QTY") {
+        baseOrderUnits = PrecisionMath.parseToUnits(cfg.risk.positionSizing.value, constraints.baseDecimals);
+      } else if (cfg.risk.positionSizing.method === "FIXED_QUOTE") {
+        const qVal = PrecisionMath.parseToUnits(cfg.risk.positionSizing.value, constraints.quoteDecimals);
+        baseOrderUnits = PrecisionMath.calculateBaseQuantity(qVal, constraints.baseDecimals, refUnits);
+      }
+    } catch {
+      baseOrderUnits = BigInt(constraints.minOrderSizeUnits);
+    }
+    if (baseOrderUnits < BigInt(constraints.minOrderSizeUnits)) {
+      baseOrderUnits = BigInt(constraints.minOrderSizeUnits);
+    }
+    const bidSizeMultPct = Math.max(40, Math.min(140, Math.round(100 - inventoryDeviationPct * 0.8)));
+    const askSizeMultPct = Math.max(40, Math.min(140, Math.round(100 + inventoryDeviationPct * 0.8)));
+    const recBidQty = baseOrderUnits * BigInt(bidSizeMultPct) / 100n;
+    const recAskQty = baseOrderUnits * BigInt(askSizeMultPct) / 100n;
+    const quotes = [];
+    for (let lvl = 0; lvl < levelsPerSide; lvl++) {
+      const stepBps = BigInt(lvl * levelStepBps);
+      const bPrice = alignToTick(rawBid0 * (10000n - stepBps) / 10000n, tickUnits, false);
+      const aPrice = alignToTick(rawAsk0 * (10000n + stepBps) / 10000n, tickUnits, true);
+      if (bPrice > 0n && recBidQty >= BigInt(constraints.minOrderSizeUnits)) {
+        quotes.push({
+          level: lvl,
+          side: "BUY",
+          priceUnits: bPrice.toString(),
+          quantityUnits: recBidQty.toString(),
+          postOnly: true,
+          clientTag: `mm-b-${lvl}`
+        });
+      }
+      if (aPrice > bPrice && recAskQty >= BigInt(constraints.minOrderSizeUnits)) {
+        quotes.push({
+          level: lvl,
+          side: "SELL",
+          priceUnits: aPrice.toString(),
+          quantityUnits: recAskQty.toString(),
+          postOnly: true,
+          clientTag: `mm-s-${lvl}`
+        });
+      }
+    }
+    const cancelStaleOrderIds = [];
+    for (const open of context.openOrders) {
+      const matchingQuote = quotes.find((q) => q.side === open.side && open.clientOrderId.includes(q.clientTag));
+      if (!matchingQuote) {
+        cancelStaleOrderIds.push(open.orderId);
+        continue;
+      }
+      const openP = BigInt(open.priceUnits || "0");
+      const targetP = BigInt(matchingQuote.priceUnits || "0");
+      if (targetP > 0n) {
+        const diff = openP >= targetP ? openP - targetP : targetP - openP;
+        const devBps = Number(diff * 10000n / targetP);
+        if (devBps >= repriceThresholdBps) {
+          cancelStaleOrderIds.push(open.orderId);
+        }
+      }
+    }
+    this.lastQuoteTimestamp = now;
+    return {
+      signalId: crypto36.randomUUID(),
+      strategyId: "directional_market_making",
+      botInstanceId: context.botId,
+      tradingPair: mkt.pairId,
+      signalTimestamp: now,
+      signalExpiration: now + 15e3,
+      category: "MARKET_MAKING",
+      signalType: "MARKET_MAKE_QUOTES",
+      confidenceScore: 85,
+      indicatorValues,
+      referenceMarketPriceUnits: mkt.referencePriceUnits,
+      referenceMarketPrice: mkt.referencePrice,
+      strategyExplanation: `MM Quote: Spread ${targetSpreadBps} bps | Skew Inv ${inventorySkewBps} bps | Bias ${directionalBias}.`,
+      riskMetadata: {
+        regime: mkt.volatility.regime,
+        volatilityAtrPct: atrPct,
+        isEligibleForTripleBarrier: false
+      },
+      marketMaking: {
+        bidTargetPriceUnits: rawBid0.toString(),
+        askTargetPriceUnits: rawAsk0.toString(),
+        targetSpreadBps,
+        inventorySkewBps,
+        recommendedBidQtyUnits: recBidQty.toString(),
+        recommendedAskQtyUnits: recAskQty.toString(),
+        quotes,
+        cancelStaleOrderIds,
+        directionalBias
+      }
+    };
+  }
+};
+
+// server/services/modularBot/strategies/DynamicGridDcaStrategy.ts
+init_PrecisionMath();
+import crypto37 from "crypto";
+function alignToTick2(priceUnits, tickUnits) {
+  if (tickUnits <= 1n) return priceUnits > 0n ? priceUnits : 1n;
+  const rem = priceUnits % tickUnits;
+  return rem === 0n ? priceUnits : priceUnits - rem;
+}
+var DynamicGridDcaStrategy = class {
+  constructor() {
+    this.config = null;
+    this.anchorPrice = 0;
+  }
+  getMetadata() {
+    return {
+      strategyId: "dynamic_grid_dca",
+      name: "Dynamic Grid & DCA Strategy",
+      version: "1.0.0",
+      category: "HYBRID",
+      description: "Strategi grid adaptif & Dollar-Cost Averaging berjenjang berbasis saldo tersedia riil, spasi ATR opsional, filter tren ADX/RSI, dan emergency stop.",
+      supportedMarketTypes: ["SPOT"],
+      supportedTimeframes: ["5m", "15m", "30m", "1h", "4h", "1D"],
+      requiredIndicators: ["ATR", "ADX", "RSI"],
+      configurationSchema: [
+        { key: "gridLevels", label: "Grid Levels", type: "number", defaultValue: 6, min: 2, max: 20, step: 1, description: "Total level grid beli dan jual." },
+        { key: "gridSpacingPct", label: "Static Grid Spacing (%)", type: "number", defaultValue: 0.8, min: 0.1, max: 15, step: 0.1, description: "Jarak persentase antar level grid jika ATR mode nonaktif." },
+        { key: "useAtrSpacing", label: "Use ATR Dynamic Spacing", type: "boolean", defaultValue: false, description: "Sesuaikan jarak grid otomatis mengikuti volatilitas ATR%." },
+        { key: "atrMultiplier", label: "ATR Spacing Multiplier", type: "number", defaultValue: 1.2, min: 0.3, max: 5, step: 0.1, description: "Pengali ATR% untuk jarak antar level grid." },
+        { key: "lowerPrice", label: "Lower Grid Bound (0=Auto)", type: "number", defaultValue: 0, min: 0, max: 1e12, step: 1, description: "Batas harga bawah grid (0 = otomatis dari harga referensi)." },
+        { key: "upperPrice", label: "Upper Grid Bound (0=Auto)", type: "number", defaultValue: 0, min: 0, max: 1e12, step: 1, description: "Batas harga atas grid (0 = otomatis dari harga referensi)." },
+        { key: "dcaMultiplier", label: "DCA Scale Multiplier", type: "number", defaultValue: 1.15, min: 1, max: 3, step: 0.05, description: "Pengali ukuran order pada level beli lebih rendah." },
+        { key: "maxInventoryBase", label: "Max Base Inventory", type: "number", defaultValue: 5, min: 1e-4, max: 1e6, step: 0.01, description: "Batas maksimum aset base yang boleh ditahan grid." },
+        { key: "trendFilterEnabled", label: "ADX/RSI Trend Filter", type: "boolean", defaultValue: true, description: "Tahan pembelian DCA agresif saat tren turun ekstrem (ADX tinggi & RSI sangat rendah)." },
+        { key: "adxMaxThreshold", label: "Max ADX Trend Threshold", type: "number", defaultValue: 38, min: 15, max: 80, step: 1, description: "Batas ADX sebelum filter tren menahan entry grid beli." },
+        { key: "emergencyStopDropPct", label: "Emergency Stop Drop (%)", type: "number", defaultValue: 12, min: 1, max: 80, step: 1, description: "Persentase penurunan tajam dari anchor/entry yang memicu sinyal EXIT darurat." }
+      ],
+      riskCompatibility: {
+        supportsTripleBarrier: false,
+        supportsTrailingStop: false,
+        requiresQuoteLevelRisk: true
+      },
+      status: "ACTIVE"
+    };
+  }
+  initialize(config) {
+    this.config = config;
+    this.anchorPrice = 0;
+  }
+  validateConfig(config) {
+    const errors = [];
+    const warnings = [];
+    const ind = config.strategy?.indicators || {};
+    const levels = Number(ind.gridLevels ?? 6);
+    const spacing = Number(ind.gridSpacingPct ?? 0.8);
+    const lo = Number(ind.lowerPrice ?? 0);
+    const hi = Number(ind.upperPrice ?? 0);
+    const dcaMult = Number(ind.dcaMultiplier ?? 1.15);
+    if (levels < 2 || levels > 30) errors.push("gridLevels harus antara 2 dan 30.");
+    if (spacing <= 0 || spacing > 25) errors.push("gridSpacingPct harus antara 0.05% dan 25%.");
+    if (lo > 0 && hi > 0 && lo >= hi) errors.push("lowerPrice harus lebih kecil dari upperPrice.");
+    if (dcaMult < 1 || dcaMult > 5) errors.push("dcaMultiplier harus antara 1.0 dan 5.0.");
+    return { valid: errors.length === 0, errors, warnings };
+  }
+  onMarketData(_data) {
+  }
+  onPositionUpdate(_position) {
+  }
+  onExecutionUpdate(_execution) {
+  }
+  reset() {
+    this.anchorPrice = 0;
+  }
+  generateSignal(context) {
+    const cfg = this.config || context.config;
+    const ind = cfg.strategy.indicators || {};
+    const mkt = context.marketData;
+    const constraints = mkt.constraints;
+    const now = context.now;
+    const totalLevels = Math.max(2, Math.min(20, Math.trunc(Number(ind.gridLevels ?? 6))));
+    const staticSpacingPct = Math.max(0.1, Number(ind.gridSpacingPct ?? 0.8));
+    const useAtr = Boolean(ind.useAtrSpacing);
+    const atrMult = Math.max(0.3, Number(ind.atrMultiplier ?? 1.2));
+    const cfgLower = Number(ind.lowerPrice ?? 0);
+    const cfgUpper = Number(ind.upperPrice ?? 0);
+    const dcaMultiplier = Math.max(1, Number(ind.dcaMultiplier ?? 1.15));
+    const trendFilter = ind.trendFilterEnabled !== false;
+    const adxMax = Number(ind.adxMaxThreshold ?? 38);
+    const emergencyDropPct = Math.max(1, Number(ind.emergencyStopDropPct ?? 12));
+    const refPrice = mkt.referencePrice;
+    const refUnits = BigInt(mkt.referencePriceUnits || "0");
+    if (refPrice > 0 && this.anchorPrice <= 0) {
+      this.anchorPrice = refPrice;
+    }
+    const candles = mkt.candles;
+    const closes = candles.map((c) => c.close);
+    const adxOut = candles.length >= 20 ? IndicatorEngine.adx(candles, 14) : { adx: 18, plusDi: 20, minusDi: 20 };
+    const rsiVal = closes.length >= 15 ? IndicatorEngine.rsi(closes, 14) : 50;
+    const atrPct = mkt.volatility.atrPct > 0 ? mkt.volatility.atrPct : staticSpacingPct;
+    const effectiveSpacingPct = useAtr ? Math.max(0.15, Math.min(10, atrPct * atrMult)) : staticSpacingPct;
+    const indicatorValues = {
+      effectiveSpacingPct: Number(effectiveSpacingPct.toFixed(3)),
+      adx: Number(adxOut.adx.toFixed(2)),
+      rsi: Number(rsiVal.toFixed(2)),
+      atrPct: Number(atrPct.toFixed(3)),
+      anchorPrice: Number(this.anchorPrice.toFixed(4))
+    };
+    if (refUnits <= 0n || refPrice <= 0) {
+      return {
+        signalId: crypto37.randomUUID(),
+        strategyId: "dynamic_grid_dca",
+        botInstanceId: context.botId,
+        tradingPair: mkt.pairId,
+        signalTimestamp: now,
+        signalExpiration: now + 15e3,
+        category: "HYBRID",
+        signalType: "HOLD",
+        confidenceScore: 0,
+        indicatorValues,
+        referenceMarketPriceUnits: mkt.referencePriceUnits,
+        referenceMarketPrice: refPrice,
+        strategyExplanation: "Menunggu harga referensi valid untuk sinkronisasi grid.",
+        riskMetadata: { regime: mkt.volatility.regime, volatilityAtrPct: atrPct, isEligibleForTripleBarrier: false }
+      };
+    }
+    const heldBase = BigInt(context.position.baseQtyUnits || "0");
+    if (heldBase > 0n && this.anchorPrice > 0) {
+      const dropPct = (this.anchorPrice - refPrice) / this.anchorPrice * 100;
+      if (dropPct >= emergencyDropPct) {
+        return {
+          signalId: crypto37.randomUUID(),
+          strategyId: "dynamic_grid_dca",
+          botInstanceId: context.botId,
+          tradingPair: mkt.pairId,
+          signalTimestamp: now,
+          signalExpiration: now + 2e4,
+          category: "HYBRID",
+          signalType: "EXIT",
+          confidenceScore: 95,
+          indicatorValues: { ...indicatorValues, dropFromAnchorPct: Number(dropPct.toFixed(2)) },
+          referenceMarketPriceUnits: mkt.referencePriceUnits,
+          referenceMarketPrice: refPrice,
+          strategyExplanation: `EMERGENCY STOP GRID: Harga turun ${dropPct.toFixed(2)}% melampaui batas ${emergencyDropPct}%.`,
+          riskMetadata: { regime: mkt.volatility.regime, volatilityAtrPct: atrPct, isEligibleForTripleBarrier: false }
+        };
+      }
+    }
+    const maxInvStr = String(ind.maxInventoryBase || cfg.risk.limits.maxPositionBase || "1000000");
+    let maxInvUnits = BigInt(constraints.maxOrderSizeUnits);
+    try {
+      maxInvUnits = PrecisionMath.parseToUnits(maxInvStr, constraints.baseDecimals);
+    } catch {
+    }
+    const inventoryFull = heldBase >= maxInvUnits;
+    const strongDowntrendPause = trendFilter && adxOut.adx > adxMax && adxOut.minusDi > adxOut.plusDi && rsiVal < 32;
+    let baseLevelQty = BigInt(constraints.minOrderSizeUnits);
+    try {
+      if (cfg.risk.positionSizing.method === "FIXED_QTY") {
+        baseLevelQty = PrecisionMath.parseToUnits(cfg.risk.positionSizing.value, constraints.baseDecimals);
+      } else if (cfg.risk.positionSizing.method === "FIXED_QUOTE") {
+        const qPerOrder = PrecisionMath.parseToUnits(cfg.risk.positionSizing.value, constraints.quoteDecimals);
+        baseLevelQty = PrecisionMath.calculateBaseQuantity(qPerOrder, constraints.baseDecimals, refUnits);
+      }
+    } catch {
+    }
+    if (baseLevelQty < BigInt(constraints.minOrderSizeUnits)) {
+      baseLevelQty = BigInt(constraints.minOrderSizeUnits);
+    }
+    const tickUnits = BigInt(constraints.tickSizeUnits || "1");
+    const halfLevels = Math.max(1, Math.floor(totalLevels / 2));
+    const lowerLimitUnits = cfgLower > 0 ? PrecisionMath.parseToUnits(cfgLower.toFixed(constraints.quoteDecimals), constraints.quoteDecimals) : refUnits * BigInt(Math.max(10, Math.round((100 - halfLevels * effectiveSpacingPct) * 100))) / 10000n;
+    const upperLimitUnits = cfgUpper > 0 ? PrecisionMath.parseToUnits(cfgUpper.toFixed(constraints.quoteDecimals), constraints.quoteDecimals) : refUnits * BigInt(Math.round((100 + halfLevels * effectiveSpacingPct) * 100)) / 10000n;
+    const quotes = [];
+    const gridLevels = [];
+    if (!inventoryFull && !strongDowntrendPause) {
+      for (let i = 1; i <= halfLevels; i++) {
+        const pctDown = effectiveSpacingPct * i;
+        const pUnits = alignToTick2(
+          refUnits * BigInt(Math.max(100, Math.round((100 - pctDown) * 100))) / 10000n,
+          tickUnits
+        );
+        if (pUnits <= 0n || pUnits < lowerLimitUnits) continue;
+        const scaleMult = Math.round(Math.pow(dcaMultiplier, i - 1) * 100);
+        const qtyUnits = baseLevelQty * BigInt(scaleMult) / 100n;
+        if (qtyUnits < BigInt(constraints.minOrderSizeUnits)) continue;
+        gridLevels.push({ levelIndex: -i, side: "BUY", priceUnits: pUnits.toString(), quantityUnits: qtyUnits.toString() });
+        quotes.push({
+          level: i,
+          side: "BUY",
+          priceUnits: pUnits.toString(),
+          quantityUnits: qtyUnits.toString(),
+          postOnly: true,
+          clientTag: `grid-b-${i}`
+        });
+      }
+    }
+    if (heldBase > BigInt(constraints.minOrderSizeUnits)) {
+      for (let i = 1; i <= halfLevels; i++) {
+        const pctUp = effectiveSpacingPct * i;
+        const pUnits = alignToTick2(
+          refUnits * BigInt(Math.round((100 + pctUp) * 100)) / 10000n,
+          tickUnits
+        );
+        if (pUnits > upperLimitUnits) continue;
+        const qtyUnits = baseLevelQty <= heldBase ? baseLevelQty : heldBase;
+        if (qtyUnits < BigInt(constraints.minOrderSizeUnits)) continue;
+        gridLevels.push({ levelIndex: i, side: "SELL", priceUnits: pUnits.toString(), quantityUnits: qtyUnits.toString() });
+        quotes.push({
+          level: i,
+          side: "SELL",
+          priceUnits: pUnits.toString(),
+          quantityUnits: qtyUnits.toString(),
+          postOnly: true,
+          clientTag: `grid-s-${i}`
+        });
+      }
+    }
+    const cancelStaleOrderIds = [];
+    for (const open of context.openOrders) {
+      if (strongDowntrendPause && open.side === "BUY") {
+        cancelStaleOrderIds.push(open.orderId);
+        continue;
+      }
+      const opPrice = BigInt(open.priceUnits || "0");
+      if (opPrice < lowerLimitUnits || opPrice > upperLimitUnits) {
+        cancelStaleOrderIds.push(open.orderId);
+      }
+    }
+    const bid0 = quotes.find((q) => q.side === "BUY")?.priceUnits || refUnits.toString();
+    const ask0 = quotes.find((q) => q.side === "SELL")?.priceUnits || refUnits.toString();
+    return {
+      signalId: crypto37.randomUUID(),
+      strategyId: "dynamic_grid_dca",
+      botInstanceId: context.botId,
+      tradingPair: mkt.pairId,
+      signalTimestamp: now,
+      signalExpiration: now + 2e4,
+      category: "HYBRID",
+      signalType: quotes.length > 0 || cancelStaleOrderIds.length > 0 ? "GRID_SYNC" : "HOLD",
+      confidenceScore: 78,
+      indicatorValues,
+      referenceMarketPriceUnits: mkt.referencePriceUnits,
+      referenceMarketPrice: refPrice,
+      strategyExplanation: strongDowntrendPause ? `Trend Filter Aktif (ADX ${adxOut.adx.toFixed(1)}): Menunda buy grid baru, mempertahankan proteksi.` : `Dynamic Grid Sync: ${quotes.length} level target (spasi ${effectiveSpacingPct.toFixed(2)}%, DCA ${dcaMultiplier}x).`,
+      riskMetadata: {
+        regime: mkt.volatility.regime,
+        volatilityAtrPct: atrPct,
+        isEligibleForTripleBarrier: false
+      },
+      marketMaking: {
+        bidTargetPriceUnits: bid0,
+        askTargetPriceUnits: ask0,
+        targetSpreadBps: Math.round(effectiveSpacingPct * 200),
+        inventorySkewBps: 0,
+        recommendedBidQtyUnits: baseLevelQty.toString(),
+        recommendedAskQtyUnits: baseLevelQty.toString(),
+        quotes,
+        gridLevels,
+        cancelStaleOrderIds
+      }
+    };
+  }
+};
+
+// server/services/modularBot/strategies/index.ts
+var initialized = false;
+function ensureStrategiesRegistered() {
+  if (initialized) return;
+  initialized = true;
+  strategyRegistry.register(() => new BollingerRsiStrategy());
+  strategyRegistry.register(() => new EmaMacdStrategy());
+  strategyRegistry.register(() => new SupertrendStrategy());
+  strategyRegistry.register(() => new CustomRuleBuilderStrategy());
+  strategyRegistry.register(() => new DirectionalMarketMakerStrategy());
+  strategyRegistry.register(() => new DynamicGridDcaStrategy());
+}
+ensureStrategiesRegistered();
+
+// server/services/modularBot/MarketDataConnector.ts
+init_database();
+init_PrecisionMath();
+function getPairTickUnits(pairId, priceNum, quoteDec, quoteCurrency) {
+  if (quoteCurrency === "USDT" || pairId.endsWith("-USDT")) {
+    const scale = 10 ** quoteDec;
+    if (priceNum >= 1e4) return BigInt(Math.max(1, Math.round(0.1 * scale)));
+    if (priceNum >= 100) return BigInt(Math.max(1, Math.round(0.01 * scale)));
+    if (priceNum >= 1) return BigInt(Math.max(1, Math.round(1e-3 * scale)));
+    return 1n;
+  }
+  if (priceNum >= 1e8) return 100000n;
+  if (priceNum >= 1e6) return 10000n;
+  if (priceNum >= 5e4) return 1000n;
+  return 100n;
+}
+var DimonexInternalConnector = class {
+  constructor() {
+    this.connectorId = "DIMONEX";
+    this.isExternal = false;
+    this.lastSeenSequence = /* @__PURE__ */ new Map();
+    this.lastSeenTimestamp = /* @__PURE__ */ new Map();
+  }
+  getMarketConstraints(rawPairId) {
+    const pairId = normalizePairId(rawPairId);
+    const pair = db.tradingPairs.get(pairId);
+    if (!pair) return null;
+    const baseDecimals = pair.baseDecimals ?? 8;
+    const quoteDecimals = pair.quoteDecimals ?? (pair.quoteCurrency === "USDT" ? 6 : 2);
+    const lastPriceFloat = Number(BigInt(pair.lastPrice || "0")) / 10 ** quoteDecimals;
+    const tickUnits = getPairTickUnits(pair.id, lastPriceFloat, quoteDecimals, pair.quoteCurrency);
+    return {
+      pairId: pair.id,
+      baseCurrency: pair.baseCurrency,
+      quoteCurrency: pair.quoteCurrency,
+      baseDecimals,
+      quoteDecimals,
+      minOrderSizeUnits: pair.minOrderSize || "1000",
+      maxOrderSizeUnits: pair.maxOrderSize || (10000000n * 10n ** BigInt(baseDecimals)).toString(),
+      tickSizeUnits: tickUnits.toString(),
+      lotSizeUnits: "1",
+      makerFeeBps: pair.makerFeeBps ?? 10,
+      takerFeeBps: pair.takerFeeBps ?? 20,
+      supportsShorting: false,
+      // DIMONEX spot markets do not support spot short selling
+      supportsPostOnly: true,
+      supportsFok: true,
+      supportsIoc: true,
+      supportsMarket: true,
+      isActive: Boolean(pair.isActive) && !Boolean(pair.isDelisted),
+      isHalted: Boolean(pair.isHalted)
+    };
+  }
+  getMarketSnapshot(rawPairId, timeframe, priceReference = "LAST_TRADE", candleLimit = 220, maxDataAgeMs = 6e4) {
+    const pairId = normalizePairId(rawPairId);
+    const constraints = this.getMarketConstraints(pairId);
+    const pair = db.tradingPairs.get(pairId);
+    if (!pair || !constraints) {
+      throw new Error(`Trading pair "${rawPairId}" tidak ditemukan di DIMONEX.`);
+    }
+    const baseDec = constraints.baseDecimals;
+    const quoteDec = constraints.quoteDecimals;
+    const baseScale = 10 ** baseDec;
+    const quoteScale = 10 ** quoteDec;
+    const book = matchingEngine.getOrderBook(pair.id);
+    const depth = book.getDepth(25);
+    const now = Date.now();
+    const prevSeq = this.lastSeenSequence.get(pair.id) ?? 0;
+    const currentSeq = book.eventSequence;
+    if (currentSeq >= prevSeq) {
+      this.lastSeenSequence.set(pair.id, currentSeq);
+    }
+    const bids = depth.bids.map((lvl) => {
+      const pUnits = BigInt(lvl[0]);
+      const qUnits = BigInt(lvl[1]);
+      return {
+        priceUnits: lvl[0],
+        price: Number(pUnits) / quoteScale,
+        quantityUnits: lvl[1],
+        quantity: Number(qUnits) / baseScale,
+        orderCount: 1
+      };
+    });
+    const asks = depth.asks.map((lvl) => {
+      const pUnits = BigInt(lvl[0]);
+      const qUnits = BigInt(lvl[1]);
+      return {
+        priceUnits: lvl[0],
+        price: Number(pUnits) / quoteScale,
+        quantityUnits: lvl[1],
+        quantity: Number(qUnits) / baseScale,
+        orderCount: 1
+      };
+    });
+    const bestBidUnits = bids[0]?.priceUnits || pair.lastPrice || "0";
+    const bestAskUnits = asks[0]?.priceUnits || pair.lastPrice || "0";
+    const bidBig = BigInt(bestBidUnits);
+    const askBig = BigInt(bestAskUnits);
+    const midpointUnits = bidBig > 0n && askBig > 0n ? ((bidBig + askBig) / 2n).toString() : pair.lastPrice || "0";
+    let spreadBps = 0;
+    if (bidBig > 0n && askBig >= bidBig) {
+      const midBig = (bidBig + askBig) / 2n;
+      if (midBig > 0n) {
+        spreadBps = Number((askBig - bidBig) * 10000n / midBig);
+      }
+    }
+    const orderBook = {
+      pairId: pair.id,
+      bids,
+      asks,
+      bestBidUnits,
+      bestAskUnits,
+      midpointUnits,
+      spreadBps: Number(spreadBps.toFixed(2)),
+      sequence: currentSeq,
+      timestamp: now
+    };
+    const rawPairTrades = db.trades.filter((t) => t.pairId === pair.id && !t.id.startsWith("hist-seed-") && !t.id.startsWith("usr-seed-")).slice(-40);
+    const recentTrades = rawPairTrades.map((t) => ({
+      id: t.id,
+      priceUnits: t.price,
+      price: Number(BigInt(t.price || "0")) / quoteScale,
+      quantityUnits: t.quantity,
+      quantity: Number(BigInt(t.quantity || "0")) / baseScale,
+      side: t.takerSide,
+      timestamp: t.createdAt
+    }));
+    const rawCandles = klineService.getCandles(pair.id, timeframe, candleLimit);
+    const candles = rawCandles.map((c) => ({
+      time: c.time,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+      volume: c.volume
+    }));
+    let refPriceUnitsStr = pair.lastPrice || "0";
+    if (priceReference === "MIDPOINT" && BigInt(midpointUnits) > 0n) {
+      refPriceUnitsStr = midpointUnits;
+    } else if (priceReference === "BEST_BID" && bids[0]?.priceUnits) {
+      refPriceUnitsStr = bids[0].priceUnits;
+    } else if (priceReference === "BEST_ASK" && asks[0]?.priceUnits) {
+      refPriceUnitsStr = asks[0].priceUnits;
+    }
+    if (BigInt(refPriceUnitsStr || "0") <= 0n && candles.length > 0) {
+      refPriceUnitsStr = PrecisionMath.parseToUnits(
+        candles[candles.length - 1].close.toFixed(quoteDec),
+        quoteDec
+      ).toString();
+    }
+    const referencePrice = Number(BigInt(refPriceUnitsStr || "0")) / quoteScale;
+    const analytics = timeframeAnalyticsService.analyze(pair.id, timeframe);
+    let realizedVolPct = analytics.indicators.atr14.pctOfPrice;
+    if (candles.length >= 10) {
+      const returns = [];
+      for (let i = 1; i < candles.length; i++) {
+        if (candles[i - 1].close > 0) {
+          returns.push((candles[i].close - candles[i - 1].close) / candles[i - 1].close);
+        }
+      }
+      if (returns.length > 1) {
+        const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
+        const varSum = returns.reduce((a, r) => a + (r - mean) ** 2, 0) / returns.length;
+        realizedVolPct = Number((Math.sqrt(varSum) * 100).toFixed(4));
+      }
+    }
+    const lastTradeTs = recentTrades.length > 0 ? recentTrades[recentTrades.length - 1].timestamp : 0;
+    const lastCandleTsMs = candles.length > 0 ? candles[candles.length - 1].time * 1e3 : 0;
+    const latestActivityTs = Math.max(lastTradeTs, lastCandleTsMs);
+    const prevTs = this.lastSeenTimestamp.get(pair.id) ?? 0;
+    let isStale = false;
+    let staleReason;
+    if (constraints.isHalted || !constraints.isActive) {
+      isStale = true;
+      staleReason = `Market ${pair.id} tidak aktif atau sedang di-halt.`;
+    } else if (BigInt(refPriceUnitsStr || "0") <= 0n) {
+      isStale = true;
+      staleReason = `Harga referensi market ${pair.id} belum tersedia (0).`;
+    } else if (maxDataAgeMs > 0 && candles.length === 0 && latestActivityTs > 0 && now - latestActivityTs > maxDataAgeMs) {
+      isStale = true;
+      staleReason = `Market data stale melebihi ${maxDataAgeMs} ms.`;
+    } else if (prevTs > now + 5e3) {
+      isStale = true;
+      staleReason = "Anomali timestamp non-monotonik terdeteksi pada feed.";
+    }
+    if (now >= prevTs) {
+      this.lastSeenTimestamp.set(pair.id, now);
+    }
+    return {
+      source: "DIMONEX",
+      pairId: pair.id,
+      timeframe,
+      timestamp: now,
+      sequence: currentSeq,
+      isStale,
+      staleReason,
+      referencePriceUnits: refPriceUnitsStr,
+      referencePrice,
+      ticker: {
+        lastPriceUnits: pair.lastPrice || "0",
+        lastPrice: Number(BigInt(pair.lastPrice || "0")) / quoteScale,
+        high24h: Number(BigInt(pair.high24h || pair.lastPrice || "0")) / quoteScale,
+        low24h: Number(BigInt(pair.low24h || pair.lastPrice || "0")) / quoteScale,
+        volume24h: Number(BigInt(pair.volume24h || "0")) / baseScale,
+        priceChangePct24h: parseFloat(String(pair.priceChangePercent24h || pair.priceChange24h || "0").replace("+", "")) || 0
+      },
+      orderBook,
+      recentTrades,
+      candles,
+      volatility: {
+        atr14: analytics.indicators.atr14.value,
+        atrPct: analytics.indicators.atr14.pctOfPrice,
+        realizedVolPct,
+        regime: analytics.regime
+      },
+      constraints
+    };
+  }
+  validateFreshness(snapshot, maxAgeMs) {
+    if (snapshot.isStale) {
+      return { fresh: false, reason: snapshot.staleReason || "Market snapshot flagged stale." };
+    }
+    const age = Date.now() - snapshot.timestamp;
+    if (age > maxAgeMs) {
+      return { fresh: false, reason: `Market snapshot age ${age}ms exceeds limit ${maxAgeMs}ms.` };
+    }
+    return { fresh: true };
+  }
+  resynchronize(pairId) {
+    const clean = normalizePairId(pairId);
+    this.lastSeenSequence.delete(clean);
+    this.lastSeenTimestamp.delete(clean);
+    klineService.getCandles(clean, "1m", 10);
+  }
+};
+var dimonexConnector = new DimonexInternalConnector();
+
+// server/services/modularBot/ModularBotOrchestrator.ts
+init_database();
+init_PrecisionMath();
+import crypto39 from "crypto";
+
+// server/services/modularBot/RiskManager.ts
+init_database();
+init_PrecisionMath();
+var SpotDerivativesExecutionGuard = class {
+  constructor() {
+    this.supported = false;
+    this.reason = "DIMONEX MODULAR_STRATEGY_BOT beroperasi pada mode SPOT-FIRST; short-selling dan leverage derivatif dinonaktifkan sampai modul Futures Adapter eksplisit diaktifkan.";
+  }
+  validateDerivativesEligibility() {
+    return { eligible: this.supported, reason: this.reason };
+  }
+};
+var derivativesGuard = new SpotDerivativesExecutionGuard();
+function getWibDateString(ts = Date.now()) {
+  const d = new Date(ts + 7 * 3600 * 1e3);
+  return d.toISOString().slice(0, 10);
+}
+function alignDownToLot(qtyUnits, lotUnits) {
+  if (lotUnits <= 1n) return qtyUnits;
+  return qtyUnits - qtyUnits % lotUnits;
+}
+function alignToTick3(priceUnits, tickUnits, roundUp) {
+  if (tickUnits <= 1n) return priceUnits > 0n ? priceUnits : 1n;
+  const rem = priceUnits % tickUnits;
+  if (rem === 0n) return priceUnits;
+  return roundUp ? priceUnits + (tickUnits - rem) : priceUnits - rem;
+}
+var RiskManager = class {
+  /**
+   * Computes Account-Level Portfolio Risk Aggregation across ALL live modular bots owned by `userId`.
+   */
+  static getAccountPortfolioRisk(userId, allBots) {
+    let activeLiveBotsCount = 0;
+    let activePaperBotsCount = 0;
+    let totalLiveOpenOrders = 0;
+    let totalLiveExposureQuoteUnits = 0n;
+    let totalLiveDailyPnlQuoteUnits = 0n;
+    const todayWib = getWibDateString();
+    for (const bot of allBots) {
+      if (bot.ownerUserId !== userId) continue;
+      if (bot.config.bot.mode === "LIVE") {
+        if (bot.status === "RUNNING" || bot.status === "PAUSED") {
+          activeLiveBotsCount += 1;
+        }
+        totalLiveOpenOrders += bot.openOrders.length;
+        const pair = db.tradingPairs.get(bot.pairId);
+        const baseDec = pair?.baseDecimals ?? 8;
+        const refPriceUnits = BigInt(pair?.lastPrice || "0");
+        const posQty = BigInt(bot.position.baseQtyUnits || "0");
+        if (posQty > 0n && refPriceUnits > 0n) {
+          totalLiveExposureQuoteUnits += PrecisionMath.calculateQuoteAmount(posQty, baseDec, refPriceUnits);
+        }
+        for (const oo of bot.openOrders) {
+          if (oo.side === "BUY") {
+            totalLiveExposureQuoteUnits += BigInt(oo.lockedAmountUnits || "0");
+          } else if (refPriceUnits > 0n) {
+            const remBase = BigInt(oo.quantityUnits || "0") - BigInt(oo.filledQuantityUnits || "0");
+            if (remBase > 0n) {
+              totalLiveExposureQuoteUnits += PrecisionMath.calculateQuoteAmount(remBase, baseDec, refPriceUnits);
+            }
+          }
+        }
+        if (bot.metrics.dailyLossDateWib === todayWib) {
+          totalLiveDailyPnlQuoteUnits -= BigInt(bot.metrics.dailyLossQuoteUnits || "0");
+        }
+      } else if (bot.config.bot.mode === "PAPER" && bot.status === "RUNNING") {
+        activePaperBotsCount += 1;
+      }
+    }
+    const maxAllowedExposure = BigInt(db.riskControls.maxNotionalExposureIdr || "5000000000000");
+    const maxAllowedDailyLoss = BigInt(db.riskControls.maxDailyTradingNotionalIdr || "20000000000000");
+    let isRiskLocked = Boolean(db.riskControls.isKillSwitchActive);
+    let lockReason = isRiskLocked ? "Global Exchange Kill-Switch aktif." : void 0;
+    if (!isRiskLocked && totalLiveExposureQuoteUnits > maxAllowedExposure) {
+      isRiskLocked = true;
+      lockReason = "Total eksposur live akun melampaui batas risiko global bursa.";
+    }
+    return {
+      userId,
+      activeLiveBotsCount,
+      activePaperBotsCount,
+      totalLiveOpenOrders,
+      totalLiveExposureQuoteUnits: totalLiveExposureQuoteUnits.toString(),
+      maxAllowedAccountExposureQuoteUnits: maxAllowedExposure.toString(),
+      totalLiveDailyPnlQuoteUnits: totalLiveDailyPnlQuoteUnits.toString(),
+      maxAllowedAccountDailyLossQuoteUnits: maxAllowedDailyLoss.toString(),
+      isRiskLocked,
+      lockReason
+    };
+  }
+  /**
+   * Evaluates Triple Barrier (Upper TP, Lower SL, Vertical Time Limit) + Trailing Stop / Break-Even.
+   * Mutates `position` watermarks/stop levels in memory and returns an exit reason if triggered.
+   * Explicitly skipped for resting Market Making / Hybrid quote bots.
+   */
+  static evaluatePositionBarriers(bot, marketData, now) {
+    const pos = bot.position;
+    const heldBase = BigInt(pos.baseQtyUnits || "0");
+    if (pos.side !== "LONG" || heldBase <= 0n) {
+      return { triggerExit: false };
+    }
+    if (bot.config.bot.category === "MARKET_MAKING") {
+      return { triggerExit: false };
+    }
+    const currentUnits = BigInt(marketData.referencePriceUnits || "0");
+    const entryUnits = BigInt(pos.avgEntryPriceUnits || "0");
+    if (currentUnits <= 0n || entryUnits <= 0n) {
+      return { triggerExit: false };
+    }
+    const quoteDec = marketData.constraints.quoteDecimals;
+    const tb = bot.config.risk.tripleBarrier;
+    const ts = bot.config.risk.trailingStop;
+    const prevHwm = BigInt(pos.highWaterMarkPriceUnits || pos.avgEntryPriceUnits || "0");
+    if (currentUnits > prevHwm) {
+      pos.highWaterMarkPriceUnits = currentUnits.toString();
+    }
+    const hwm = BigInt(pos.highWaterMarkPriceUnits || currentUnits.toString());
+    const currentVal = PrecisionMath.calculateQuoteAmount(
+      heldBase,
+      marketData.constraints.baseDecimals,
+      currentUnits
+    );
+    const costBasis = BigInt(pos.quoteCostBasisUnits || "0");
+    pos.unrealizedPnlQuoteUnits = (currentVal - costBasis).toString();
+    let activeSl = pos.activeStopLossPriceUnits ? BigInt(pos.activeStopLossPriceUnits) : 0n;
+    let activeTp = pos.activeTakeProfitPriceUnits ? BigInt(pos.activeTakeProfitPriceUnits) : 0n;
+    if (tb.enabled) {
+      if (activeTp <= 0n) {
+        if (tb.takeProfitAbsPrice && parseFloat(tb.takeProfitAbsPrice) > 0) {
+          activeTp = PrecisionMath.parseToUnits(tb.takeProfitAbsPrice, quoteDec);
+        } else if (tb.takeProfitBps > 0) {
+          activeTp = entryUnits * BigInt(1e4 + Math.trunc(tb.takeProfitBps)) / 10000n;
+        }
+        if (activeTp > 0n) pos.activeTakeProfitPriceUnits = activeTp.toString();
+      }
+      if (activeSl <= 0n) {
+        if (tb.stopLossAbsPrice && parseFloat(tb.stopLossAbsPrice) > 0) {
+          activeSl = PrecisionMath.parseToUnits(tb.stopLossAbsPrice, quoteDec);
+        } else if (tb.stopLossBps > 0) {
+          const mult = Math.max(1, 1e4 - Math.trunc(tb.stopLossBps));
+          activeSl = entryUnits * BigInt(mult) / 10000n;
+        }
+        if (activeSl > 0n) pos.activeStopLossPriceUnits = activeSl.toString();
+      }
+    }
+    if (ts.enabled) {
+      if (ts.breakEvenActivationBps && ts.breakEvenActivationBps > 0 && !pos.breakEvenArmed) {
+        const beTrigger = entryUnits * BigInt(1e4 + Math.trunc(ts.breakEvenActivationBps)) / 10000n;
+        if (hwm >= beTrigger) {
+          const bePrice = entryUnits * BigInt(1e4 + Math.trunc(ts.breakEvenOffsetBps || 0)) / 10000n;
+          if (bePrice > activeSl) {
+            activeSl = bePrice;
+            pos.activeStopLossPriceUnits = activeSl.toString();
+          }
+          pos.breakEvenArmed = true;
+        }
+      }
+      const trailTrigger = entryUnits * BigInt(1e4 + Math.trunc(ts.activationBps)) / 10000n;
+      if (hwm >= trailTrigger) {
+        pos.trailingStopActive = true;
+        const distMult = Math.max(1, 1e4 - Math.trunc(ts.distanceBps));
+        const candidateTrailSl = hwm * BigInt(distMult) / 10000n;
+        const stepBps = Math.max(0, Math.trunc(ts.stepBps || 0));
+        const minAdvance = activeSl > 0n ? activeSl * BigInt(1e4 + stepBps) / 10000n : 0n;
+        if (candidateTrailSl > activeSl && candidateTrailSl >= minAdvance) {
+          activeSl = candidateTrailSl;
+          pos.activeStopLossPriceUnits = activeSl.toString();
+        }
+      }
+    }
+    if (activeTp > 0n && currentUnits >= activeTp) {
+      return {
+        triggerExit: true,
+        reason: `Triple Barrier Take Profit tercapai (${PrecisionMath.formatFromUnits(currentUnits, quoteDec, true)} >= ${PrecisionMath.formatFromUnits(activeTp, quoteDec, true)}).`,
+        exitPolicy: tb.exitExecutionPolicy || "MARKET_PROTECTED"
+      };
+    }
+    if (activeSl > 0n && currentUnits <= activeSl) {
+      const label = pos.trailingStopActive ? "Trailing Stop" : pos.breakEvenArmed ? "Break-Even Stop" : "Triple Barrier Stop Loss";
+      return {
+        triggerExit: true,
+        reason: `${label} terpicu (${PrecisionMath.formatFromUnits(currentUnits, quoteDec, true)} <= ${PrecisionMath.formatFromUnits(activeSl, quoteDec, true)}).`,
+        exitPolicy: tb.exitExecutionPolicy || "MARKET_PROTECTED"
+      };
+    }
+    if (tb.enabled && tb.maxHoldingSeconds > 0 && pos.openedAt) {
+      const heldSec = Math.floor((now - pos.openedAt) / 1e3);
+      if (heldSec >= tb.maxHoldingSeconds) {
+        return {
+          triggerExit: true,
+          reason: `Triple Barrier Time Limit tercapai (${heldSec}s >= ${tb.maxHoldingSeconds}s).`,
+          exitPolicy: tb.exitExecutionPolicy || "MARKET_PROTECTED"
+        };
+      }
+    }
+    return { triggerExit: false };
+  }
+  /**
+   * Computes spendable balances (strictly `balanceAvailable`) for PAPER or LIVE mode.
+   */
+  static getSpendableBalances(bot, baseCurrency, quoteCurrency) {
+    if (bot.config.bot.mode === "PAPER" && bot.paperWallet) {
+      return {
+        baseAvailableUnits: BigInt(bot.paperWallet.baseAvailableUnits || "0"),
+        quoteAvailableUnits: BigInt(bot.paperWallet.quoteAvailableUnits || "0")
+      };
+    }
+    const baseAcc = db.createOrGetAccount(bot.ownerUserId, baseCurrency);
+    const quoteAcc = db.createOrGetAccount(bot.ownerUserId, quoteCurrency);
+    return {
+      baseAvailableUnits: BigInt(baseAcc.balanceAvailable || "0"),
+      quoteAvailableUnits: BigInt(quoteAcc.balanceAvailable || "0")
+    };
+  }
+  /**
+   * Calculates desired base quantity using the configured positionSizing method,
+   * clamped by spendable available balance and exchange market min/max constraints.
+   */
+  static calculateDirectionalBuyQuantity(bot, marketData, priceUnits, quoteAvailableUnits) {
+    const c = marketData.constraints;
+    const sizing = bot.config.risk.positionSizing;
+    const refUnits = priceUnits > 0n ? priceUnits : BigInt(marketData.referencePriceUnits || "0");
+    if (refUnits <= 0n) return { qtyUnits: 0n, warning: "Harga referensi 0." };
+    let rawQty = 0n;
+    if (sizing.method === "FIXED_QTY") {
+      rawQty = PrecisionMath.parseToUnits(sizing.value, c.baseDecimals);
+    } else if (sizing.method === "FIXED_QUOTE") {
+      const targetQuote = PrecisionMath.parseToUnits(sizing.value, c.quoteDecimals);
+      rawQty = PrecisionMath.calculateBaseQuantity(targetQuote, c.baseDecimals, refUnits);
+    } else if (sizing.method === "PERCENT_BALANCE") {
+      const pctBps = BigInt(Math.max(1, Math.min(1e4, Math.round(parseFloat(sizing.value) * 100))));
+      const budgetQuote = quoteAvailableUnits * pctBps / 10000n;
+      rawQty = PrecisionMath.calculateBaseQuantity(budgetQuote, c.baseDecimals, refUnits);
+    } else if (sizing.method === "RISK_PER_TRADE") {
+      const riskPct = Math.max(0.05, Math.min(50, parseFloat(sizing.riskPctPerTrade || sizing.value || "1")));
+      const slBps = Math.max(25, bot.config.risk.tripleBarrier?.stopLossBps || 200);
+      const riskQuote = quoteAvailableUnits * BigInt(Math.round(riskPct * 100)) / 10000n;
+      const targetQuote = riskQuote * 10000n / BigInt(slBps);
+      rawQty = PrecisionMath.calculateBaseQuantity(targetQuote, c.baseDecimals, refUnits);
+    }
+    const maxNotionalUnits = PrecisionMath.parseToUnits(bot.config.risk.limits.maxNotional, c.quoteDecimals);
+    const maxBaseFromNotional = PrecisionMath.calculateBaseQuantity(maxNotionalUnits, c.baseDecimals, refUnits);
+    if (rawQty > maxBaseFromNotional) rawQty = maxBaseFromNotional;
+    if (bot.config.risk.limits.maxPositionBase) {
+      const maxPos = PrecisionMath.parseToUnits(bot.config.risk.limits.maxPositionBase, c.baseDecimals);
+      const currentHeld = BigInt(bot.position.baseQtyUnits || "0");
+      const headroom = maxPos > currentHeld ? maxPos - currentHeld : 0n;
+      if (rawQty > headroom) rawQty = headroom;
+    }
+    const maxAffordableQuote = quoteAvailableUnits * 10000n / BigInt(1e4 + Math.max(c.takerFeeBps, c.makerFeeBps) + 5);
+    const maxAffordableBase = PrecisionMath.calculateBaseQuantity(maxAffordableQuote, c.baseDecimals, refUnits);
+    if (rawQty > maxAffordableBase) rawQty = maxAffordableBase;
+    const minUnits = BigInt(c.minOrderSizeUnits);
+    const maxUnits = BigInt(c.maxOrderSizeUnits);
+    const lotUnits = BigInt(c.lotSizeUnits || "1");
+    if (rawQty > maxUnits) rawQty = maxUnits;
+    rawQty = alignDownToLot(rawQty, lotUnits);
+    if (rawQty < minUnits) {
+      return {
+        qtyUnits: 0n,
+        warning: `Ukuran order terhitung di bawah minimum market atau saldo quote tersedia tidak cukup.`
+      };
+    }
+    return { qtyUnits: rawQty };
+  }
+  /**
+   * Central Signal & Pre-Trade Risk Gatekeeper.
+   * StrategyControllers must pass through this gate before any order reaches OrderExecutionEngine.
+   */
+  static authorizeSignal(bot, signal, marketData, allBots, now) {
+    const riskWarnings = [];
+    const limits = bot.config.risk.limits;
+    const c = marketData.constraints;
+    if (bot.config.bot.mode === "LIVE" && db.riskControls.isKillSwitchActive) {
+      return {
+        approved: false,
+        reason: "Global Exchange Kill-Switch sedang aktif.",
+        intents: [],
+        cancelOrderIds: bot.openOrders.map((o) => o.orderId),
+        haltBot: true,
+        riskWarnings
+      };
+    }
+    if (limits.emergencyStop) {
+      return {
+        approved: false,
+        reason: "Emergency Stop bot aktif pada konfigurasi risiko.",
+        intents: [],
+        cancelOrderIds: bot.openOrders.map((o) => o.orderId),
+        haltBot: true,
+        riskWarnings
+      };
+    }
+    if (marketData.isStale) {
+      return {
+        approved: false,
+        reason: marketData.staleReason || "Market data stale; eksekusi ditolak.",
+        intents: [],
+        cancelOrderIds: [],
+        riskWarnings
+      };
+    }
+    if (now > signal.signalExpiration) {
+      return {
+        approved: false,
+        reason: "Sinyal kadaluarsa sebelum melewati RiskManager.",
+        intents: [],
+        cancelOrderIds: [],
+        riskWarnings
+      };
+    }
+    const todayWib = getWibDateString(now);
+    if (bot.metrics.dailyLossDateWib !== todayWib) {
+      bot.metrics.dailyLossDateWib = todayWib;
+      bot.metrics.dailyLossQuoteUnits = "0";
+    }
+    const maxDailyLossUnits = PrecisionMath.parseToUnits(limits.maxDailyLoss, c.quoteDecimals);
+    const currentDailyLoss = BigInt(bot.metrics.dailyLossQuoteUnits || "0");
+    if (currentDailyLoss >= maxDailyLossUnits) {
+      return {
+        approved: false,
+        reason: `Daily loss limit tercapai (${PrecisionMath.formatFromUnits(currentDailyLoss, c.quoteDecimals, true)} >= ${limits.maxDailyLoss}).`,
+        intents: [],
+        cancelOrderIds: bot.openOrders.map((o) => o.orderId),
+        haltBot: true,
+        riskWarnings
+      };
+    }
+    if (limits.maxDrawdownPct && bot.metrics.maxDrawdownPct >= limits.maxDrawdownPct) {
+      return {
+        approved: false,
+        reason: `Max Drawdown ${bot.metrics.maxDrawdownPct.toFixed(2)}% mencapai batas ${limits.maxDrawdownPct}%.`,
+        intents: [],
+        cancelOrderIds: bot.openOrders.map((o) => o.orderId),
+        haltBot: true,
+        riskWarnings
+      };
+    }
+    if (bot.config.bot.mode === "LIVE") {
+      const portfolioRisk = this.getAccountPortfolioRisk(bot.ownerUserId, allBots);
+      if (portfolioRisk.isRiskLocked && signal.signalType !== "EXIT" && signal.signalType !== "SELL") {
+        return {
+          approved: false,
+          reason: portfolioRisk.lockReason || "Account exposure risk lock aktif.",
+          intents: [],
+          cancelOrderIds: [],
+          riskWarnings
+        };
+      }
+    }
+    const maxRate = limits.maxOrdersPerMinute ?? 30;
+    bot.orderTimestampsInWindow = (bot.orderTimestampsInWindow || []).filter((t) => now - t < 6e4);
+    if (bot.orderTimestampsInWindow.length >= maxRate && signal.signalType !== "EXIT") {
+      return {
+        approved: false,
+        reason: `Rate limit tercapai (${bot.orderTimestampsInWindow.length}/${maxRate} order/menit).`,
+        intents: [],
+        cancelOrderIds: [],
+        riskWarnings
+      };
+    }
+    if (signal.signalType === "SHORT" && !c.supportsShorting) {
+      const guard = derivativesGuard.validateDerivativesEligibility();
+      return {
+        approved: false,
+        reason: guard.reason,
+        intents: [],
+        cancelOrderIds: [],
+        riskWarnings
+      };
+    }
+    if (signal.signalType === "HOLD" || signal.signalType === "NEUTRAL") {
+      return {
+        approved: true,
+        intents: [],
+        cancelOrderIds: signal.marketMaking?.cancelStaleOrderIds || [],
+        riskWarnings
+      };
+    }
+    const { baseAvailableUnits, quoteAvailableUnits } = this.getSpendableBalances(
+      bot,
+      c.baseCurrency,
+      c.quoteCurrency
+    );
+    const tickUnits = BigInt(c.tickSizeUnits || "1");
+    const minQtyUnits = BigInt(c.minOrderSizeUnits);
+    const maxQtyUnits = BigInt(c.maxOrderSizeUnits);
+    if ((signal.signalType === "MARKET_MAKE_QUOTES" || signal.signalType === "GRID_SYNC") && signal.marketMaking) {
+      const cancelOrderIds = [...signal.marketMaking.cancelStaleOrderIds || []];
+      const cancelSet = new Set(cancelOrderIds);
+      const remainingOpenCount = bot.openOrders.filter((o) => !cancelSet.has(o.orderId)).length;
+      const availableOrderSlots = Math.max(0, limits.maxOpenOrders - remainingOpenCount);
+      const maxNotionalUnits = PrecisionMath.parseToUnits(limits.maxNotional, c.quoteDecimals);
+      let remQuote = quoteAvailableUnits;
+      let remBase = baseAvailableUnits;
+      for (const oo of bot.openOrders) {
+        if (cancelSet.has(oo.orderId)) {
+          if (oo.lockedCurrency === c.quoteCurrency) remQuote += BigInt(oo.lockedAmountUnits || "0");
+          if (oo.lockedCurrency === c.baseCurrency) remBase += BigInt(oo.lockedAmountUnits || "0");
+        }
+      }
+      const intents = [];
+      const existingTags = new Set(
+        bot.openOrders.filter((o) => !cancelSet.has(o.orderId)).map((o) => o.clientOrderId)
+      );
+      for (const q of signal.marketMaking.quotes) {
+        if (intents.length >= availableOrderSlots) {
+          riskWarnings.push(`Batas maxOpenOrders (${limits.maxOpenOrders}) membatasi jumlah quote.`);
+          break;
+        }
+        const hasTag = Array.from(existingTags).some((cid) => cid.includes(q.clientTag));
+        if (hasTag) continue;
+        let pUnits = alignToTick3(BigInt(q.priceUnits || "0"), tickUnits, q.side === "SELL");
+        let qUnits = alignDownToLot(BigInt(q.quantityUnits || "0"), BigInt(c.lotSizeUnits || "1"));
+        if (pUnits <= 0n || qUnits < minQtyUnits) continue;
+        if (qUnits > maxQtyUnits) qUnits = maxQtyUnits;
+        const notional = PrecisionMath.calculateQuoteAmount(qUnits, c.baseDecimals, pUnits);
+        if (notional > maxNotionalUnits) {
+          qUnits = alignDownToLot(
+            PrecisionMath.calculateBaseQuantity(maxNotionalUnits, c.baseDecimals, pUnits),
+            BigInt(c.lotSizeUnits || "1")
+          );
+        }
+        if (qUnits < minQtyUnits) continue;
+        if (q.side === "BUY") {
+          const reqQuote = PrecisionMath.calculateQuoteAmount(qUnits, c.baseDecimals, pUnits);
+          const feeEst = PrecisionMath.calculateFee(reqQuote, Math.max(c.makerFeeBps, c.takerFeeBps));
+          if (remQuote < reqQuote + feeEst) {
+            riskWarnings.push(`Saldo tersedia ${c.quoteCurrency} tidak cukup untuk bid level ${q.level}.`);
+            continue;
+          }
+          remQuote -= reqQuote + feeEst;
+        } else {
+          if (remBase < qUnits) {
+            riskWarnings.push(`Saldo tersedia ${c.baseCurrency} tidak cukup untuk ask level ${q.level}.`);
+            continue;
+          }
+          remBase -= qUnits;
+        }
+        intents.push({
+          side: q.side,
+          priceUnits: pUnits.toString(),
+          quantityUnits: qUnits.toString(),
+          postOnly: q.postOnly,
+          clientTag: q.clientTag
+        });
+      }
+      return {
+        approved: true,
+        intents,
+        cancelOrderIds,
+        riskWarnings
+      };
+    }
+    if (signal.signalType === "BUY" || signal.signalType === "LONG") {
+      if (bot.openOrders.length >= limits.maxOpenOrders) {
+        return {
+          approved: false,
+          reason: `Maksimum open orders (${limits.maxOpenOrders}) telah tercapai.`,
+          intents: [],
+          cancelOrderIds: [],
+          riskWarnings
+        };
+      }
+      let targetPriceUnits = BigInt(signal.referenceMarketPriceUnits || marketData.referencePriceUnits);
+      if (bot.config.execution.orderType === "POST_ONLY" && BigInt(marketData.orderBook.bestAskUnits || "0") > tickUnits) {
+        const maxPostOnlyBid = BigInt(marketData.orderBook.bestAskUnits) - tickUnits;
+        if (targetPriceUnits >= BigInt(marketData.orderBook.bestAskUnits)) {
+          targetPriceUnits = maxPostOnlyBid;
+        }
+      } else if (BigInt(marketData.orderBook.bestAskUnits || "0") > 0n && bot.config.execution.orderType !== "LIMIT") {
+        targetPriceUnits = BigInt(marketData.orderBook.bestAskUnits);
+      }
+      targetPriceUnits = alignToTick3(targetPriceUnits, tickUnits, false);
+      const { qtyUnits, warning } = this.calculateDirectionalBuyQuantity(
+        bot,
+        marketData,
+        targetPriceUnits,
+        quoteAvailableUnits
+      );
+      if (warning) riskWarnings.push(warning);
+      if (qtyUnits < minQtyUnits) {
+        return {
+          approved: false,
+          reason: warning || "Saldo tersedia atau batasan ukuran tidak mencukupi untuk BUY.",
+          intents: [],
+          cancelOrderIds: [],
+          riskWarnings
+        };
+      }
+      return {
+        approved: true,
+        intents: [
+          {
+            side: "BUY",
+            priceUnits: targetPriceUnits.toString(),
+            quantityUnits: qtyUnits.toString(),
+            postOnly: bot.config.execution.postOnly || bot.config.execution.orderType === "POST_ONLY",
+            clientTag: "dir-entry"
+          }
+        ],
+        cancelOrderIds: [],
+        riskWarnings
+      };
+    }
+    if (signal.signalType === "SELL" || signal.signalType === "EXIT") {
+      const heldPos = BigInt(bot.position.baseQtyUnits || "0");
+      const sellTargetQty = heldPos > 0n ? heldPos <= baseAvailableUnits ? heldPos : baseAvailableUnits : 0n;
+      const clampedQty = alignDownToLot(
+        sellTargetQty > maxQtyUnits ? maxQtyUnits : sellTargetQty,
+        BigInt(c.lotSizeUnits || "1")
+      );
+      if (clampedQty < minQtyUnits) {
+        return {
+          approved: false,
+          reason: "Tidak ada saldo inventori base yang cukup untuk dieksekusi SELL/EXIT.",
+          intents: [],
+          cancelOrderIds: [],
+          riskWarnings
+        };
+      }
+      let exitPriceUnits = BigInt(signal.referenceMarketPriceUnits || marketData.referencePriceUnits);
+      if (BigInt(marketData.orderBook.bestBidUnits || "0") > 0n && bot.config.execution.orderType !== "LIMIT") {
+        exitPriceUnits = BigInt(marketData.orderBook.bestBidUnits);
+      }
+      exitPriceUnits = alignToTick3(exitPriceUnits, tickUnits, true);
+      return {
+        approved: true,
+        intents: [
+          {
+            side: "SELL",
+            priceUnits: exitPriceUnits.toString(),
+            quantityUnits: clampedQty.toString(),
+            postOnly: false,
+            clientTag: "dir-exit",
+            isBarrierExit: String(signal.strategyExplanation || "").includes("Barrier") || String(signal.strategyExplanation || "").includes("Stop")
+          }
+        ],
+        // Cancel open BUY orders owned by this bot on EXIT signal
+        cancelOrderIds: bot.openOrders.filter((o) => o.side === "BUY").map((o) => o.orderId),
+        riskWarnings
+      };
+    }
+    return { approved: false, reason: "Signal type tidak dikenal.", intents: [], cancelOrderIds: [], riskWarnings };
+  }
+};
+
+// server/services/modularBot/OrderExecutionEngine.ts
+init_database();
+import crypto38 from "crypto";
+init_PrecisionMath();
+var OrderExecutionEngine = class {
+  /**
+   * Cancels expired resting orders whose age >= orderTimeoutSeconds.
+   * For Market Making & Grid bots, stale open orders may also be passed in `explicitCancelIds`.
+   */
+  static cancelOrders(bot, orderIds, now, reason = "Cancel/Replace") {
+    const cancelled = [];
+    if (!orderIds || orderIds.length === 0) return cancelled;
+    const cancelSet = new Set(orderIds);
+    for (let i = bot.openOrders.length - 1; i >= 0; i--) {
+      const oo = bot.openOrders[i];
+      if (!cancelSet.has(oo.orderId)) continue;
+      if (bot.config.bot.mode === "LIVE") {
+        try {
+          const liveOrder = db.orders.get(oo.orderId);
+          if (liveOrder && (liveOrder.status === "NEW" || liveOrder.status === "PARTIALLY_FILLED")) {
+            matchingEngine.cancelOrder(oo.orderId, bot.ownerUserId, bot.pairId);
+          }
+          bot.openOrders.splice(i, 1);
+          bot.metrics.ordersCancelled += 1;
+          cancelled.push(oo.orderId);
+        } catch (err) {
+          bot.logs.push({
+            timestamp: now,
+            type: "ERROR",
+            message: `Gagal membatalkan order ${oo.orderId.slice(0, 8)} (${reason}): ${err?.message}`
+          });
+        }
+      } else if (bot.config.bot.mode === "PAPER" && bot.paperWallet) {
+        const locked = BigInt(oo.lockedAmountUnits || "0");
+        if (locked > 0n) {
+          if (oo.lockedCurrency === bot.paperWallet.quoteCurrency) {
+            const avail = BigInt(bot.paperWallet.quoteAvailableUnits || "0");
+            const currLock = BigInt(bot.paperWallet.quoteLockedUnits || "0");
+            const release = locked <= currLock ? locked : currLock;
+            bot.paperWallet.quoteAvailableUnits = (avail + release).toString();
+            bot.paperWallet.quoteLockedUnits = (currLock - release).toString();
+          } else if (oo.lockedCurrency === bot.paperWallet.baseCurrency) {
+            const avail = BigInt(bot.paperWallet.baseAvailableUnits || "0");
+            const currLock = BigInt(bot.paperWallet.baseLockedUnits || "0");
+            const release = locked <= currLock ? locked : currLock;
+            bot.paperWallet.baseAvailableUnits = (avail + release).toString();
+            bot.paperWallet.baseLockedUnits = (currLock - release).toString();
+          }
+        }
+        bot.openOrders.splice(i, 1);
+        bot.metrics.ordersCancelled += 1;
+        cancelled.push(oo.orderId);
+      }
+    }
+    if (cancelled.length > 0) {
+      bot.logs.push({
+        timestamp: now,
+        type: "ORDER",
+        message: `Dibatalkan ${cancelled.length} order (${reason}).`
+      });
+    }
+    return cancelled;
+  }
+  /**
+   * Cancels ALL open orders belonging exclusively to this bot instance (safe stop / emergency stop).
+   */
+  static cancelAllBotOrders(bot, now, reason = "Bot Stopped") {
+    const ids = bot.openOrders.map((o) => o.orderId);
+    return this.cancelOrders(bot, ids, now, reason);
+  }
+  /**
+   * Checks open LIVE/PAPER orders for fills, partial fills, and timeout expirations,
+   * updating `bot.position`, `bot.executions`, and `bot.metrics` authoritatively.
+   */
+  static reconcileOpenOrders(bot, marketData, now) {
+    const newExecutions = [];
+    const timeoutMs = Math.max(1, bot.config.execution.orderTimeoutSeconds || 300) * 1e3;
+    const timedOutIds = [];
+    if (bot.config.bot.mode === "LIVE") {
+      const seenTradeIds = new Set(bot.executions.map((e) => e.tradeId).filter(Boolean));
+      for (let i = bot.openOrders.length - 1; i >= 0; i--) {
+        const oo = bot.openOrders[i];
+        const liveOrder = db.orders.get(oo.orderId);
+        if (!liveOrder) {
+          bot.openOrders.splice(i, 1);
+          continue;
+        }
+        const matchingTrades = db.trades.filter(
+          (t) => t.pairId === bot.pairId && (t.makerOrderId === oo.orderId || t.takerOrderId === oo.orderId) && !seenTradeIds.has(t.id)
+        );
+        for (const tr of matchingTrades) {
+          seenTradeIds.add(tr.id);
+          const isMaker = tr.makerOrderId === oo.orderId;
+          const feeBps = isMaker ? marketData.constraints.makerFeeBps : marketData.constraints.takerFeeBps;
+          const qVol = BigInt(tr.quoteVolume || "0");
+          const feeUnits = PrecisionMath.calculateFee(qVol, feeBps);
+          const execRec = this.applyExecutionToPosition(bot, marketData, {
+            executionId: crypto38.randomUUID(),
+            orderId: oo.orderId,
+            clientOrderId: oo.clientOrderId,
+            botId: bot.id,
+            mode: "LIVE",
+            pairId: bot.pairId,
+            side: oo.side,
+            orderType: oo.orderType,
+            priceUnits: tr.price,
+            quantityUnits: tr.quantity,
+            quoteVolumeUnits: tr.quoteVolume,
+            feeUnits: feeUnits.toString(),
+            feeCurrency: marketData.constraints.quoteCurrency,
+            realizedPnlQuoteUnits: "0",
+            isPartial: liveOrder.status === "PARTIALLY_FILLED",
+            timestamp: tr.createdAt || now,
+            tradeId: tr.id
+          });
+          newExecutions.push(execRec);
+        }
+        oo.filledQuantityUnits = liveOrder.filledQuantity;
+        oo.lockedAmountUnits = liveOrder.lockedAmount;
+        oo.status = liveOrder.status;
+        oo.updatedAt = liveOrder.updatedAt;
+        if (liveOrder.status === "FILLED" || liveOrder.status === "CANCELLED" || liveOrder.status === "REJECTED") {
+          if (liveOrder.status === "FILLED") bot.metrics.ordersFilled += 1;
+          bot.openOrders.splice(i, 1);
+        } else if (oo.expiresAt && now >= oo.expiresAt) {
+          timedOutIds.push(oo.orderId);
+        } else if (now - oo.createdAt >= timeoutMs) {
+          timedOutIds.push(oo.orderId);
+        }
+      }
+    } else if (bot.config.bot.mode === "PAPER" && bot.paperWallet) {
+      const bestBid = BigInt(marketData.orderBook.bestBidUnits || marketData.referencePriceUnits || "0");
+      const bestAsk = BigInt(marketData.orderBook.bestAskUnits || marketData.referencePriceUnits || "0");
+      for (let i = bot.openOrders.length - 1; i >= 0; i--) {
+        const oo = bot.openOrders[i];
+        const limitPrice = BigInt(oo.priceUnits || "0");
+        const totalQty = BigInt(oo.quantityUnits || "0");
+        const filledQty = BigInt(oo.filledQuantityUnits || "0");
+        const remQty = totalQty - filledQty;
+        if (remQty <= 0n) {
+          bot.openOrders.splice(i, 1);
+          continue;
+        }
+        const shouldFillBuy = oo.side === "BUY" && bestAsk > 0n && bestAsk <= limitPrice;
+        const shouldFillSell = oo.side === "SELL" && bestBid > 0n && bestBid >= limitPrice;
+        if (shouldFillBuy || shouldFillSell) {
+          const fillProb = bot.config.paperConfig?.partialFillProbabilityPct ?? 0;
+          const partialTriggered = fillProb > 0 && Math.random() * 100 < fillProb && remQty > BigInt(marketData.constraints.minOrderSizeUnits) * 2n;
+          const fillQty = partialTriggered ? remQty / 2n : remQty;
+          const makerFeeBps = bot.config.paperConfig?.makerFeeBps ?? marketData.constraints.makerFeeBps;
+          const execRec = this.settlePaperFill(
+            bot,
+            oo,
+            marketData,
+            limitPrice,
+            fillQty,
+            makerFeeBps,
+            partialTriggered,
+            now
+          );
+          newExecutions.push(execRec);
+          if (oo.status === "FILLED") {
+            bot.metrics.ordersFilled += 1;
+            bot.openOrders.splice(i, 1);
+          }
+        } else if (now - oo.createdAt >= timeoutMs) {
+          timedOutIds.push(oo.orderId);
+        }
+      }
+    }
+    if (timedOutIds.length > 0) {
+      this.cancelOrders(bot, timedOutIds, now, "Order Timeout");
+    }
+    return newExecutions;
+  }
+  /**
+   * Executes authorized order intents with idempotency, order-type semantics, and retries.
+   */
+  static executeIntents(bot, intents, marketData, now) {
+    const submittedOrders = [];
+    const executions = [];
+    const cancelledOrderIds = [];
+    const errors = [];
+    if (intents.length === 0) {
+      return { submittedOrders, executions, cancelledOrderIds, errors };
+    }
+    const execCfg = bot.config.execution;
+    const maxRetries = Math.max(0, Math.min(3, execCfg.retryCount ?? 1));
+    const tickSec = Math.floor(now / 1e3);
+    for (const intent of intents) {
+      const effectiveOrderType = intent.isBarrierExit ? execCfg.orderType === "POST_ONLY" ? "MARKET" : execCfg.orderType : intent.postOnly ? "POST_ONLY" : execCfg.orderType;
+      const effectiveTif = effectiveOrderType === "IOC" ? "IOC" : effectiveOrderType === "FOK" ? "FOK" : execCfg.timeInForce || "GTC";
+      const clientOrderId = `mbot:${bot.id.slice(0, 8)}:${intent.clientTag}:${tickSec}`;
+      const isDup = bot.openOrders.some((o) => o.clientOrderId === clientOrderId) || bot.executions.some((e) => e.clientOrderId === clientOrderId);
+      if (isDup) continue;
+      let attempt = 0;
+      let completed = false;
+      while (attempt <= maxRetries && !completed) {
+        attempt += 1;
+        try {
+          if (bot.config.bot.mode === "LIVE") {
+            const res = this.submitLiveOrder(
+              bot,
+              intent,
+              effectiveOrderType,
+              effectiveTif,
+              clientOrderId,
+              marketData,
+              now
+            );
+            if (res.openOrder) submittedOrders.push(res.openOrder);
+            if (res.executions.length > 0) executions.push(...res.executions);
+          } else {
+            const res = this.submitPaperOrder(
+              bot,
+              intent,
+              effectiveOrderType,
+              effectiveTif,
+              clientOrderId,
+              marketData,
+              now
+            );
+            if (res.openOrder) submittedOrders.push(res.openOrder);
+            if (res.executions.length > 0) executions.push(...res.executions);
+          }
+          bot.orderTimestampsInWindow.push(now);
+          bot.metrics.ordersSubmitted += 1;
+          completed = true;
+        } catch (err) {
+          const msg = err?.message || "Eksekusi order gagal";
+          const isTerminalRejection = msg.includes("POST_ONLY") || msg.includes("FOK") || msg.includes("Saldo") || msg.includes("Insufficient") || msg.includes("slippage") || msg.includes("Self-trade");
+          if (isTerminalRejection || attempt > maxRetries) {
+            errors.push(`${intent.side} ${intent.clientTag}: ${msg}`);
+            bot.logs.push({ timestamp: now, type: "RISK", message: `Order ditolak (${intent.clientTag}): ${msg}` });
+            break;
+          }
+        }
+      }
+    }
+    return { submittedOrders, executions, cancelledOrderIds, errors };
+  }
+  static submitLiveOrder(bot, intent, orderType, tif, clientOrderId, marketData, now) {
+    const qtyUnits = BigInt(intent.quantityUnits);
+    const priceUnits = BigInt(intent.priceUnits);
+    const c = marketData.constraints;
+    const book = matchingEngine.getOrderBook(bot.pairId);
+    const bestAskUnits = book.asks.length > 0 ? BigInt(book.asks[0].price) : 0n;
+    const bestBidUnits = book.bids.length > 0 ? BigInt(book.bids[0].price) : 0n;
+    if (orderType === "POST_ONLY" || bot.config.bot.category === "MARKET_MAKING") {
+      const opposingOwn = bot.openOrders.some((o) => {
+        if (o.side === intent.side) return false;
+        const opPrice = BigInt(o.priceUnits || "0");
+        return intent.side === "BUY" ? priceUnits >= opPrice : priceUnits <= opPrice;
+      });
+      if (opposingOwn) {
+        throw new Error("Self-trade prevention: harga order bersinggungan dengan order aktif bot sendiri.");
+      }
+    }
+    if (orderType === "POST_ONLY") {
+      if (intent.side === "BUY" && bestAskUnits > 0n && priceUnits >= bestAskUnits) {
+        throw new Error("POST_ONLY_WOULD_CROSS: Bid >= Best Ask.");
+      }
+      if (intent.side === "SELL" && bestBidUnits > 0n && priceUnits <= bestBidUnits) {
+        throw new Error("POST_ONLY_WOULD_CROSS: Ask <= Best Bid.");
+      }
+    }
+    if (orderType === "MARKET") {
+      const maxSlipBps = BigInt(Math.max(5, bot.config.execution.maxSlippageBps || 100));
+      const refUnits = BigInt(marketData.referencePriceUnits || "0");
+      if (refUnits > 0n) {
+        if (intent.side === "BUY" && bestAskUnits > 0n) {
+          const capPrice = refUnits * (10000n + maxSlipBps) / 10000n;
+          if (bestAskUnits > capPrice) {
+            throw new Error(`Proteksi slippage terlampaui (Best Ask > batas +${maxSlipBps} bps).`);
+          }
+        }
+        if (intent.side === "SELL" && bestBidUnits > 0n) {
+          const floorPrice = refUnits * (10000n - maxSlipBps) / 10000n;
+          if (bestBidUnits < floorPrice) {
+            throw new Error(`Proteksi slippage terlampaui (Best Bid < batas -${maxSlipBps} bps).`);
+          }
+        }
+      }
+    }
+    if (orderType === "FOK" || tif === "FOK") {
+      const opposingLevels = intent.side === "BUY" ? book.asks : book.bids;
+      let fillableQty = 0n;
+      for (const lvl of opposingLevels) {
+        const lvlPrice = BigInt(lvl.price);
+        const priceMatches = intent.side === "BUY" ? lvlPrice <= priceUnits : lvlPrice >= priceUnits;
+        if (!priceMatches) break;
+        if (lvl.userId !== bot.ownerUserId || db.riskControls.selfTradePreventionPolicy === "ALLOW_WASH") {
+          fillableQty += BigInt(lvl.quantity) - BigInt(lvl.filledQuantity);
+        }
+        if (fillableQty >= qtyUnits) break;
+      }
+      if (fillableQty < qtyUnits) {
+        throw new Error("FOK_UNFILLABLE: Likuiditas book tidak mencukupi untuk fill penuh sekaligus.");
+      }
+    }
+    const engineOrderType = orderType === "MARKET" ? "MARKET" : "LIMIT";
+    const engineTif = orderType === "IOC" || orderType === "FOK" || tif === "IOC" || tif === "FOK" ? "IOC" : "GTC";
+    const matchResult = matchingEngine.placeOrder({
+      userId: bot.ownerUserId,
+      pairId: bot.pairId,
+      side: intent.side,
+      orderType: engineOrderType,
+      timeInForce: engineTif,
+      price: engineOrderType === "LIMIT" ? priceUnits.toString() : void 0,
+      quantity: qtyUnits.toString(),
+      clientOrderId
+    });
+    const takerOrder = matchResult.takerOrder;
+    const execs = [];
+    for (const tr of matchResult.trades) {
+      const feeBps = c.takerFeeBps;
+      const feeUnits = PrecisionMath.calculateFee(BigInt(tr.quoteVolume || "0"), feeBps);
+      const rec = this.applyExecutionToPosition(bot, marketData, {
+        executionId: crypto38.randomUUID(),
+        orderId: takerOrder.id,
+        clientOrderId,
+        botId: bot.id,
+        mode: "LIVE",
+        pairId: bot.pairId,
+        side: intent.side,
+        orderType,
+        priceUnits: tr.price,
+        quantityUnits: tr.quantity,
+        quoteVolumeUnits: tr.quoteVolume,
+        feeUnits: feeUnits.toString(),
+        feeCurrency: c.quoteCurrency,
+        realizedPnlQuoteUnits: "0",
+        isPartial: takerOrder.status === "PARTIALLY_FILLED",
+        timestamp: tr.createdAt || now,
+        tradeId: tr.id
+      });
+      execs.push(rec);
+    }
+    const openState = {
+      orderId: takerOrder.id,
+      clientOrderId,
+      botId: bot.id,
+      pairId: bot.pairId,
+      mode: "LIVE",
+      side: intent.side,
+      orderType,
+      timeInForce: tif,
+      priceUnits: takerOrder.price !== "0" ? takerOrder.price : priceUnits.toString(),
+      quantityUnits: takerOrder.quantity,
+      filledQuantityUnits: takerOrder.filledQuantity,
+      lockedAmountUnits: takerOrder.lockedAmount,
+      lockedCurrency: takerOrder.lockedCurrency,
+      status: takerOrder.status,
+      createdAt: takerOrder.createdAt,
+      updatedAt: takerOrder.updatedAt,
+      expiresAt: now + (bot.config.execution.orderTimeoutSeconds || 300) * 1e3
+    };
+    if (takerOrder.status === "NEW" || takerOrder.status === "PARTIALLY_FILLED") {
+      bot.openOrders.push(openState);
+    } else if (takerOrder.status === "FILLED") {
+      bot.metrics.ordersFilled += 1;
+    }
+    bot.logs.push({
+      timestamp: now,
+      type: execs.length > 0 ? "FILL" : "ORDER",
+      message: `${orderType} ${intent.side} ${PrecisionMath.formatFromUnits(qtyUnits, c.baseDecimals, true)} ${c.baseCurrency} @ ${PrecisionMath.formatFromUnits(priceUnits, c.quoteDecimals, true)} -> ${takerOrder.status}`
+    });
+    return { openOrder: openState, executions: execs };
+  }
+  static submitPaperOrder(bot, intent, orderType, tif, clientOrderId, marketData, now) {
+    if (!bot.paperWallet) {
+      throw new Error("Paper wallet belum diinisialisasi untuk bot mode PAPER.");
+    }
+    const pw = bot.paperWallet;
+    const c = marketData.constraints;
+    const qtyUnits = BigInt(intent.quantityUnits);
+    const limitPriceUnits = BigInt(intent.priceUnits);
+    const bestAsk = BigInt(marketData.orderBook.bestAskUnits || marketData.referencePriceUnits || "0");
+    const bestBid = BigInt(marketData.orderBook.bestBidUnits || marketData.referencePriceUnits || "0");
+    if (orderType === "POST_ONLY") {
+      if (intent.side === "BUY" && bestAsk > 0n && limitPriceUnits >= bestAsk) {
+        throw new Error("POST_ONLY_WOULD_CROSS (Paper): Bid >= Best Ask.");
+      }
+      if (intent.side === "SELL" && bestBid > 0n && limitPriceUnits <= bestBid) {
+        throw new Error("POST_ONLY_WOULD_CROSS (Paper): Ask <= Best Bid.");
+      }
+    }
+    const takerFeeBps = bot.config.paperConfig?.takerFeeBps ?? c.takerFeeBps;
+    const makerFeeBps = bot.config.paperConfig?.makerFeeBps ?? c.makerFeeBps;
+    const simSlippageBps = BigInt(bot.config.paperConfig?.simulatedSlippageBps ?? 5);
+    let lockedAmount = 0n;
+    let lockedCurrency = "";
+    if (intent.side === "BUY") {
+      const refForLock = orderType === "MARKET" && bestAsk > 0n ? bestAsk * (10000n + simSlippageBps) / 10000n : limitPriceUnits;
+      const qVol = PrecisionMath.calculateQuoteAmount(qtyUnits, c.baseDecimals, refForLock);
+      const feeEst = PrecisionMath.calculateFee(qVol, takerFeeBps);
+      lockedAmount = qVol + feeEst;
+      lockedCurrency = c.quoteCurrency;
+      const availQ = BigInt(pw.quoteAvailableUnits || "0");
+      if (availQ < lockedAmount) {
+        throw new Error(`Saldo Paper ${c.quoteCurrency} tidak mencukupi.`);
+      }
+      pw.quoteAvailableUnits = (availQ - lockedAmount).toString();
+      pw.quoteLockedUnits = (BigInt(pw.quoteLockedUnits || "0") + lockedAmount).toString();
+    } else {
+      lockedAmount = qtyUnits;
+      lockedCurrency = c.baseCurrency;
+      const availB = BigInt(pw.baseAvailableUnits || "0");
+      if (availB < lockedAmount) {
+        throw new Error(`Saldo Paper ${c.baseCurrency} tidak mencukupi.`);
+      }
+      pw.baseAvailableUnits = (availB - lockedAmount).toString();
+      pw.baseLockedUnits = (BigInt(pw.baseLockedUnits || "0") + lockedAmount).toString();
+    }
+    const openState = {
+      orderId: `paper-${crypto38.randomUUID()}`,
+      clientOrderId,
+      botId: bot.id,
+      pairId: bot.pairId,
+      mode: "PAPER",
+      side: intent.side,
+      orderType,
+      timeInForce: tif,
+      priceUnits: limitPriceUnits.toString(),
+      quantityUnits: qtyUnits.toString(),
+      filledQuantityUnits: "0",
+      lockedAmountUnits: lockedAmount.toString(),
+      lockedCurrency,
+      status: "NEW",
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: now + (bot.config.execution.orderTimeoutSeconds || 300) * 1e3
+    };
+    const executions = [];
+    const crossesImmediate = orderType === "MARKET" || orderType === "IOC" || orderType === "FOK" || intent.side === "BUY" && bestAsk > 0n && limitPriceUnits >= bestAsk || intent.side === "SELL" && bestBid > 0n && limitPriceUnits <= bestBid;
+    if (crossesImmediate) {
+      let execPrice = intent.side === "BUY" ? bestAsk > 0n ? bestAsk : limitPriceUnits : bestBid > 0n ? bestBid : limitPriceUnits;
+      if (orderType === "MARKET" || orderType === "IOC" || orderType === "FOK") {
+        execPrice = intent.side === "BUY" ? execPrice * (10000n + simSlippageBps) / 10000n : execPrice * (10000n - simSlippageBps) / 10000n;
+      }
+      const partialPct = bot.config.paperConfig?.partialFillProbabilityPct ?? 0;
+      const isPartial = orderType !== "FOK" && partialPct > 0 && Math.random() * 100 < partialPct && qtyUnits >= BigInt(c.minOrderSizeUnits) * 2n;
+      const fillQty = isPartial ? qtyUnits / 2n : qtyUnits;
+      const execRec = this.settlePaperFill(
+        bot,
+        openState,
+        marketData,
+        execPrice,
+        fillQty,
+        orderType === "LIMIT" ? makerFeeBps : takerFeeBps,
+        isPartial,
+        now
+      );
+      executions.push(execRec);
+      if (openState.status === "FILLED") {
+        bot.metrics.ordersFilled += 1;
+      } else if (tif === "IOC" || tif === "FOK" || orderType === "MARKET") {
+        this.releaseRemainingPaperLock(bot, openState);
+        openState.status = "CANCELLED";
+      } else {
+        bot.openOrders.push(openState);
+      }
+    } else {
+      bot.openOrders.push(openState);
+    }
+    bot.logs.push({
+      timestamp: now,
+      type: executions.length > 0 ? "FILL" : "ORDER",
+      message: `[PAPER] ${orderType} ${intent.side} ${PrecisionMath.formatFromUnits(qtyUnits, c.baseDecimals, true)} @ ${PrecisionMath.formatFromUnits(limitPriceUnits, c.quoteDecimals, true)} -> ${openState.status}`
+    });
+    return { openOrder: openState, executions };
+  }
+  static releaseRemainingPaperLock(bot, order) {
+    if (!bot.paperWallet) return;
+    const remLock = BigInt(order.lockedAmountUnits || "0");
+    if (remLock <= 0n) return;
+    if (order.lockedCurrency === bot.paperWallet.quoteCurrency) {
+      const l = BigInt(bot.paperWallet.quoteLockedUnits || "0");
+      const rel = remLock <= l ? remLock : l;
+      bot.paperWallet.quoteLockedUnits = (l - rel).toString();
+      bot.paperWallet.quoteAvailableUnits = (BigInt(bot.paperWallet.quoteAvailableUnits || "0") + rel).toString();
+    } else {
+      const l = BigInt(bot.paperWallet.baseLockedUnits || "0");
+      const rel = remLock <= l ? remLock : l;
+      bot.paperWallet.baseLockedUnits = (l - rel).toString();
+      bot.paperWallet.baseAvailableUnits = (BigInt(bot.paperWallet.baseAvailableUnits || "0") + rel).toString();
+    }
+    order.lockedAmountUnits = "0";
+  }
+  static settlePaperFill(bot, order, marketData, fillPriceUnits, fillQtyUnits, feeBps, isPartial, now) {
+    const pw = bot.paperWallet;
+    const c = marketData.constraints;
+    const quoteVol = PrecisionMath.calculateQuoteAmount(fillQtyUnits, c.baseDecimals, fillPriceUnits);
+    const feeUnits = PrecisionMath.calculateFee(quoteVol, feeBps);
+    const prevFilled = BigInt(order.filledQuantityUnits || "0");
+    const newFilled = prevFilled + fillQtyUnits;
+    const totalQty = BigInt(order.quantityUnits || "0");
+    order.filledQuantityUnits = newFilled.toString();
+    order.status = newFilled >= totalQty ? "FILLED" : "PARTIALLY_FILLED";
+    order.updatedAt = now;
+    if (order.side === "BUY") {
+      const spendTotal = quoteVol + feeUnits;
+      const currOrderLock = BigInt(order.lockedAmountUnits || "0");
+      const consumed = spendTotal <= currOrderLock ? spendTotal : currOrderLock;
+      order.lockedAmountUnits = (currOrderLock - consumed).toString();
+      const pwQuoteLocked = BigInt(pw.quoteLockedUnits || "0");
+      const deductLocked = consumed <= pwQuoteLocked ? consumed : pwQuoteLocked;
+      pw.quoteLockedUnits = (pwQuoteLocked - deductLocked).toString();
+      if (order.status === "FILLED" && BigInt(order.lockedAmountUnits) > 0n) {
+        const refund = BigInt(order.lockedAmountUnits);
+        const rel = refund <= BigInt(pw.quoteLockedUnits) ? refund : BigInt(pw.quoteLockedUnits);
+        pw.quoteLockedUnits = (BigInt(pw.quoteLockedUnits) - rel).toString();
+        pw.quoteAvailableUnits = (BigInt(pw.quoteAvailableUnits) + rel).toString();
+        order.lockedAmountUnits = "0";
+      }
+      pw.baseAvailableUnits = (BigInt(pw.baseAvailableUnits || "0") + fillQtyUnits).toString();
+    } else {
+      const currOrderLock = BigInt(order.lockedAmountUnits || "0");
+      const consumedBase = fillQtyUnits <= currOrderLock ? fillQtyUnits : currOrderLock;
+      order.lockedAmountUnits = (currOrderLock - consumedBase).toString();
+      const pwBaseLocked = BigInt(pw.baseLockedUnits || "0");
+      const deductBase = consumedBase <= pwBaseLocked ? consumedBase : pwBaseLocked;
+      pw.baseLockedUnits = (pwBaseLocked - deductBase).toString();
+      const netProceeds = quoteVol > feeUnits ? quoteVol - feeUnits : 0n;
+      pw.quoteAvailableUnits = (BigInt(pw.quoteAvailableUnits || "0") + netProceeds).toString();
+    }
+    return this.applyExecutionToPosition(bot, marketData, {
+      executionId: crypto38.randomUUID(),
+      orderId: order.orderId,
+      clientOrderId: order.clientOrderId,
+      botId: bot.id,
+      mode: "PAPER",
+      pairId: bot.pairId,
+      side: order.side,
+      orderType: order.orderType,
+      priceUnits: fillPriceUnits.toString(),
+      quantityUnits: fillQtyUnits.toString(),
+      quoteVolumeUnits: quoteVol.toString(),
+      feeUnits: feeUnits.toString(),
+      feeCurrency: c.quoteCurrency,
+      realizedPnlQuoteUnits: "0",
+      isPartial,
+      timestamp: now
+    });
+  }
+  /**
+   * Authoritative position, weighted avg entry, realized PnL, fees, and drawdown ledger tracker.
+   */
+  static applyExecutionToPosition(bot, marketData, exec) {
+    const pos = bot.position;
+    const baseDec = marketData.constraints.baseDecimals;
+    const qtyUnits = BigInt(exec.quantityUnits);
+    const priceUnits = BigInt(exec.priceUnits);
+    const quoteVol = BigInt(exec.quoteVolumeUnits);
+    const feeUnits = BigInt(exec.feeUnits);
+    let realizedPnl = 0n;
+    if (exec.side === "BUY") {
+      const prevQty = BigInt(pos.baseQtyUnits || "0");
+      const prevCost = BigInt(pos.quoteCostBasisUnits || "0");
+      const newQty = prevQty + qtyUnits;
+      const newCost = prevCost + quoteVol + feeUnits;
+      pos.side = "LONG";
+      pos.baseQtyUnits = newQty.toString();
+      pos.quoteCostBasisUnits = newCost.toString();
+      const baseScale = 10n ** BigInt(baseDec);
+      pos.avgEntryPriceUnits = newQty > 0n ? (newCost * baseScale / newQty).toString() : priceUnits.toString();
+      if (!pos.openedAt) pos.openedAt = exec.timestamp;
+      if (BigInt(pos.highWaterMarkPriceUnits || "0") < priceUnits) {
+        pos.highWaterMarkPriceUnits = priceUnits.toString();
+      }
+      realizedPnl = -feeUnits;
+    } else {
+      const prevQty = BigInt(pos.baseQtyUnits || "0");
+      const prevCost = BigInt(pos.quoteCostBasisUnits || "0");
+      if (prevQty > 0n) {
+        const closedQty = qtyUnits <= prevQty ? qtyUnits : prevQty;
+        const propCost = prevCost * closedQty / prevQty;
+        const netProceeds = quoteVol - feeUnits;
+        realizedPnl = netProceeds - propCost;
+        const remQty = prevQty - closedQty;
+        const remCost = prevCost > propCost ? prevCost - propCost : 0n;
+        pos.baseQtyUnits = remQty.toString();
+        pos.quoteCostBasisUnits = remCost.toString();
+        if (remQty === 0n) {
+          pos.side = "FLAT";
+          pos.avgEntryPriceUnits = "0";
+          pos.openedAt = null;
+          pos.highWaterMarkPriceUnits = "0";
+          pos.breakEvenArmed = false;
+          pos.trailingStopActive = false;
+          pos.activeStopLossPriceUnits = null;
+          pos.activeTakeProfitPriceUnits = null;
+          pos.unrealizedPnlQuoteUnits = "0";
+        }
+      } else {
+        realizedPnl = quoteVol - feeUnits;
+      }
+    }
+    exec.realizedPnlQuoteUnits = realizedPnl.toString();
+    pos.realizedPnlQuoteUnits = (BigInt(pos.realizedPnlQuoteUnits || "0") + realizedPnl).toString();
+    bot.metrics.totalTrades += 1;
+    bot.metrics.totalVolumeBaseUnits = (BigInt(bot.metrics.totalVolumeBaseUnits || "0") + qtyUnits).toString();
+    bot.metrics.totalVolumeQuoteUnits = (BigInt(bot.metrics.totalVolumeQuoteUnits || "0") + quoteVol).toString();
+    bot.metrics.totalFeesQuoteUnits = (BigInt(bot.metrics.totalFeesQuoteUnits || "0") + feeUnits).toString();
+    bot.metrics.realizedPnlQuoteUnits = pos.realizedPnlQuoteUnits;
+    if (realizedPnl < 0n) {
+      bot.metrics.dailyLossQuoteUnits = (BigInt(bot.metrics.dailyLossQuoteUnits || "0") + -realizedPnl).toString();
+    }
+    bot.executions.push(exec);
+    if (bot.executions.length > 500) {
+      bot.executions.splice(0, bot.executions.length - 500);
+    }
+    return exec;
+  }
+};
+
+// server/services/modularBot/ModularBotOrchestrator.ts
+function getTodayWib() {
+  const d = new Date(Date.now() + 7 * 3600 * 1e3);
+  return d.toISOString().slice(0, 10);
+}
+var ModularBotOrchestrator = class {
+  constructor() {
+    this.controllers = /* @__PURE__ */ new Map();
+    this.workerTimers = /* @__PURE__ */ new Map();
+    this.inFlightTicks = /* @__PURE__ */ new Set();
+    this.started = false;
+  }
+  startRecovery() {
+    if (this.started) return;
+    this.started = true;
+    marketWsService.setModularBotsProvider((userId) => this.listBotsForUser(userId));
+    let recoveredCount = 0;
+    for (const bot of db.modularBots.values()) {
+      if (bot.status === "RUNNING") {
+        try {
+          this.initControllerForBot(bot);
+          this.scheduleWorker(bot);
+          recoveredCount += 1;
+        } catch (err) {
+          bot.status = "ERROR";
+          bot.errorInfo = `Recovery error: ${err?.message}`;
+        }
+      }
+    }
+    if (recoveredCount > 0) {
+      console.log(`[MODULAR_STRATEGY_BOT] Berhasil memulihkan ${recoveredCount} bot worker aktif dari disk.`);
+    }
+  }
+  initControllerForBot(bot) {
+    const ctrl = strategyRegistry.createController(bot.config.bot.strategyId);
+    ctrl.initialize(bot.config);
+    this.controllers.set(bot.id, ctrl);
+    return ctrl;
+  }
+  getController(bot) {
+    let ctrl = this.controllers.get(bot.id);
+    if (!ctrl) {
+      ctrl = this.initControllerForBot(bot);
+    }
+    return ctrl;
+  }
+  listBotsForUser(userId) {
+    return Array.from(db.modularBots.values()).filter((b) => b.ownerUserId === userId).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+  getBotForUser(userId, botId, isAdmin = false) {
+    const bot = db.modularBots.get(botId);
+    if (!bot) throw new Error(`Modular bot ${botId} tidak ditemukan.`);
+    if (!isAdmin && bot.ownerUserId !== userId) {
+      throw new Error("Anda tidak memiliki akses ke instance bot ini.");
+    }
+    return bot;
+  }
+  getPortfolioRisk(userId) {
+    return RiskManager.getAccountPortfolioRisk(userId, db.modularBots.values());
+  }
+  createBot(userId, rawConfig, options) {
+    const pairId = normalizePairId(rawConfig?.bot?.tradingPair || "");
+    const constraints = dimonexConnector.getMarketConstraints(pairId);
+    const validation = ConfigValidator.validate(rawConfig, constraints);
+    if (!validation.valid || !constraints) {
+      throw new Error(`Validasi konfigurasi gagal: ${validation.errors.join(" | ")}`);
+    }
+    const mode = rawConfig.bot.mode;
+    if (mode === "BACKTEST") {
+      throw new Error("Gunakan endpoint /api/modular-bots/backtest untuk menjalankan mode BACKTEST.");
+    }
+    if (mode === "LIVE" && options?.startImmediately && !options?.confirmLiveDeployment) {
+      throw new Error(
+        "Deployment mode LIVE memerlukan konfirmasi eksplisit (confirmLiveDeployment: true) untuk mencegah risiko eksekusi tidak disengaja."
+      );
+    }
+    const activeUserBots = this.listBotsForUser(userId).filter((b) => b.status === "RUNNING").length;
+    if (options?.startImmediately && activeUserBots >= (db.riskControls.maxActiveBots || 50)) {
+      throw new Error(`Batas maksimum bot aktif (${db.riskControls.maxActiveBots}) tercapai.`);
+    }
+    const botId = `mbot-${crypto39.randomUUID()}`;
+    const now = Date.now();
+    const clonedConfig = JSON.parse(JSON.stringify(rawConfig));
+    clonedConfig.bot.tradingPair = pairId;
+    const initPaperQuote = clonedConfig.paperConfig?.initialQuoteBalance || (constraints.quoteCurrency === "IDR" ? "25000000" : "5000");
+    const initPaperBase = clonedConfig.paperConfig?.initialBaseBalance || "0";
+    const bot = {
+      id: botId,
+      botType: "MODULAR_STRATEGY_BOT",
+      ownerUserId: userId,
+      accountId: `spot-${userId}`,
+      pairId,
+      status: "READY",
+      config: clonedConfig,
+      livePromotionConfirmed: mode === "LIVE" ? Boolean(options?.confirmLiveDeployment) : false,
+      livePromotionConfirmedAt: mode === "LIVE" && options?.confirmLiveDeployment ? now : void 0,
+      position: {
+        botId,
+        pairId,
+        side: "FLAT",
+        baseQtyUnits: "0",
+        quoteCostBasisUnits: "0",
+        avgEntryPriceUnits: "0",
+        openedAt: null,
+        highWaterMarkPriceUnits: "0",
+        breakEvenArmed: false,
+        trailingStopActive: false,
+        activeStopLossPriceUnits: null,
+        activeTakeProfitPriceUnits: null,
+        unrealizedPnlQuoteUnits: "0",
+        realizedPnlQuoteUnits: "0"
+      },
+      paperWallet: mode === "PAPER" ? {
+        baseCurrency: constraints.baseCurrency,
+        quoteCurrency: constraints.quoteCurrency,
+        baseAvailableUnits: PrecisionMath.parseToUnits(initPaperBase, constraints.baseDecimals).toString(),
+        baseLockedUnits: "0",
+        quoteAvailableUnits: PrecisionMath.parseToUnits(initPaperQuote, constraints.quoteDecimals).toString(),
+        quoteLockedUnits: "0"
+      } : void 0,
+      openOrders: [],
+      executions: [],
+      recentSignals: [],
+      logs: [
+        {
+          timestamp: now,
+          type: "INFO",
+          message: `Bot ${clonedConfig.bot.name} (${clonedConfig.bot.strategyId}) dibuat pada mode ${mode} untuk ${pairId}.`
+        }
+      ],
+      metrics: {
+        ordersSubmitted: 0,
+        ordersCancelled: 0,
+        ordersFilled: 0,
+        totalTrades: 0,
+        totalVolumeBaseUnits: "0",
+        totalVolumeQuoteUnits: "0",
+        totalFeesQuoteUnits: "0",
+        realizedPnlQuoteUnits: "0",
+        unrealizedPnlQuoteUnits: "0",
+        peakEquityQuoteUnits: "0",
+        maxDrawdownPct: 0,
+        dailyLossQuoteUnits: "0",
+        dailyLossDateWib: getTodayWib(),
+        lastRegime: "NORMAL",
+        lastReferencePrice: 0
+      },
+      consecutiveErrors: 0,
+      orderTimestampsInWindow: [],
+      createdAt: now,
+      updatedAt: now
+    };
+    db.modularBots.set(bot.id, bot);
+    this.initControllerForBot(bot);
+    db.scheduleSave();
+    marketWsService.broadcastModularBotUpdate(bot);
+    if (options?.startImmediately) {
+      return this.startBot(userId, bot.id);
+    }
+    return bot;
+  }
+  updateBotConfig(userId, botId, rawConfig) {
+    const bot = this.getBotForUser(userId, botId);
+    if (bot.status === "RUNNING") {
+      throw new Error("Hentikan atau jeda bot terlebih dahulu sebelum mengubah konfigurasi.");
+    }
+    const pairId = normalizePairId(rawConfig?.bot?.tradingPair || bot.pairId);
+    const constraints = dimonexConnector.getMarketConstraints(pairId);
+    const validation = ConfigValidator.validate(rawConfig, constraints);
+    if (!validation.valid || !constraints) {
+      throw new Error(`Validasi konfigurasi gagal: ${validation.errors.join(" | ")}`);
+    }
+    if (bot.config.bot.mode !== rawConfig.bot.mode) {
+      throw new Error("Gunakan endpoint promote-live untuk memindahkan bot PAPER ke LIVE.");
+    }
+    bot.config = JSON.parse(JSON.stringify(rawConfig));
+    bot.config.bot.tradingPair = pairId;
+    bot.pairId = pairId;
+    bot.updatedAt = Date.now();
+    bot.logs.push({
+      timestamp: bot.updatedAt,
+      type: "INFO",
+      message: "Konfigurasi bot diperbarui dan divalidasi ulang."
+    });
+    this.initControllerForBot(bot);
+    db.scheduleSave();
+    marketWsService.broadcastModularBotUpdate(bot);
+    return bot;
+  }
+  promotePaperToLive(userId, botId, confirmLiveDeployment, acknowledgeRisk) {
+    const bot = this.getBotForUser(userId, botId);
+    if (!confirmLiveDeployment || !acknowledgeRisk) {
+      throw new Error(
+        "Promosi PAPER -> LIVE membutuhkan confirmLiveDeployment=true dan acknowledgeRisk=true."
+      );
+    }
+    if (bot.status === "RUNNING") {
+      throw new Error("Hentikan bot Paper terlebih dahulu sebelum mempromosikan ke LIVE.");
+    }
+    if (bot.config.bot.mode === "LIVE" && bot.livePromotionConfirmed) {
+      return bot;
+    }
+    OrderExecutionEngine.cancelAllBotOrders(bot, Date.now(), "Promoted to LIVE");
+    bot.config.bot.mode = "LIVE";
+    bot.paperWallet = void 0;
+    bot.livePromotionConfirmed = true;
+    bot.livePromotionConfirmedAt = Date.now();
+    bot.status = "READY";
+    bot.position = {
+      botId: bot.id,
+      pairId: bot.pairId,
+      side: "FLAT",
+      baseQtyUnits: "0",
+      quoteCostBasisUnits: "0",
+      avgEntryPriceUnits: "0",
+      openedAt: null,
+      highWaterMarkPriceUnits: "0",
+      breakEvenArmed: false,
+      trailingStopActive: false,
+      activeStopLossPriceUnits: null,
+      activeTakeProfitPriceUnits: null,
+      unrealizedPnlQuoteUnits: "0",
+      realizedPnlQuoteUnits: "0"
+    };
+    bot.openOrders = [];
+    bot.executions = [];
+    bot.recentSignals = [];
+    bot.metrics.realizedPnlQuoteUnits = "0";
+    bot.metrics.unrealizedPnlQuoteUnits = "0";
+    bot.metrics.dailyLossQuoteUnits = "0";
+    bot.metrics.maxDrawdownPct = 0;
+    bot.updatedAt = Date.now();
+    bot.logs.push({
+      timestamp: bot.updatedAt,
+      type: "INFO",
+      message: "Bot dipromosikan dari PAPER ke LIVE dengan konfirmasi pengguna eksplisit."
+    });
+    this.initControllerForBot(bot);
+    db.scheduleSave();
+    marketWsService.broadcastModularBotUpdate(bot);
+    return bot;
+  }
+  startBot(userId, botId) {
+    const bot = this.getBotForUser(userId, botId);
+    if (bot.status === "RUNNING") return bot;
+    if (bot.config.bot.mode === "LIVE" && !bot.livePromotionConfirmed) {
+      throw new Error(
+        "Bot LIVE harus melalui konfirmasi eksplisit terlebih dahulu sebelum dapat dijalankan."
+      );
+    }
+    if (bot.config.bot.mode === "LIVE" && db.riskControls.isKillSwitchActive) {
+      throw new Error("Tidak dapat menjalankan bot LIVE saat Global Kill-Switch aktif.");
+    }
+    const constraints = dimonexConnector.getMarketConstraints(bot.pairId);
+    if (!constraints || !constraints.isActive || constraints.isHalted) {
+      throw new Error(`Market ${bot.pairId} tidak aktif atau sedang di-halt.`);
+    }
+    bot.config.risk.limits.emergencyStop = false;
+    bot.status = "RUNNING";
+    bot.consecutiveErrors = 0;
+    bot.errorInfo = void 0;
+    bot.updatedAt = Date.now();
+    bot.logs.push({
+      timestamp: bot.updatedAt,
+      type: "INFO",
+      message: `Bot diaktifkan pada mode ${bot.config.bot.mode}.`
+    });
+    this.initControllerForBot(bot);
+    this.scheduleWorker(bot);
+    void this.executeTick(bot.id);
+    db.scheduleSave();
+    marketWsService.broadcastModularBotUpdate(bot);
+    return bot;
+  }
+  pauseBot(userId, botId) {
+    const bot = this.getBotForUser(userId, botId);
+    this.clearWorker(bot.id);
+    if (bot.status === "RUNNING") {
+      bot.status = "PAUSED";
+      bot.updatedAt = Date.now();
+      bot.logs.push({
+        timestamp: bot.updatedAt,
+        type: "INFO",
+        message: "Bot dijeda; order aktif tetap terpantau hingga dihentikan/dibatalkan."
+      });
+      db.scheduleSave();
+      marketWsService.broadcastModularBotUpdate(bot);
+    }
+    return bot;
+  }
+  resumeBot(userId, botId) {
+    const bot = this.getBotForUser(userId, botId);
+    if (bot.status !== "PAUSED" && bot.status !== "STOPPED" && bot.status !== "READY") {
+      throw new Error(`Bot dalam status ${bot.status} tidak dapat dilanjutkan langsung.`);
+    }
+    return this.startBot(userId, bot.id);
+  }
+  stopBot(userId, botId, reason = "Dihentikan oleh pengguna") {
+    const bot = this.getBotForUser(userId, botId);
+    this.clearWorker(bot.id);
+    const now = Date.now();
+    const cancelled = OrderExecutionEngine.cancelAllBotOrders(bot, now, reason);
+    bot.status = "STOPPED";
+    bot.updatedAt = now;
+    bot.logs.push({
+      timestamp: now,
+      type: "INFO",
+      message: `Bot dihentikan (${reason}). ${cancelled.length} order milik bot dibatalkan dengan aman.`
+    });
+    db.scheduleSave();
+    marketWsService.broadcastModularBotUpdate(bot);
+    return bot;
+  }
+  emergencyStopBot(userId, botId) {
+    const bot = this.getBotForUser(userId, botId);
+    this.clearWorker(bot.id);
+    const now = Date.now();
+    bot.config.risk.limits.emergencyStop = true;
+    const cancelled = OrderExecutionEngine.cancelAllBotOrders(bot, now, "EMERGENCY_STOP");
+    const heldBase = BigInt(bot.position.baseQtyUnits || "0");
+    if (heldBase > 0n) {
+      try {
+        const mkt = dimonexConnector.getMarketSnapshot(
+          bot.pairId,
+          bot.config.market.timeframe,
+          bot.config.market.priceReference
+        );
+        if (!mkt.isStale && heldBase >= BigInt(mkt.constraints.minOrderSizeUnits)) {
+          OrderExecutionEngine.executeIntents(
+            bot,
+            [
+              {
+                side: "SELL",
+                priceUnits: mkt.orderBook.bestBidUnits || mkt.referencePriceUnits,
+                quantityUnits: heldBase.toString(),
+                postOnly: false,
+                clientTag: "emergency-liq",
+                isBarrierExit: true
+              }
+            ],
+            mkt,
+            now
+          );
+        }
+      } catch (err) {
+        bot.logs.push({
+          timestamp: now,
+          type: "ERROR",
+          message: `Likuidasi darurat tertunda: ${err?.message}`
+        });
+      }
+    }
+    bot.status = "RISK_HALTED";
+    bot.updatedAt = now;
+    bot.logs.push({
+      timestamp: now,
+      type: "RISK",
+      message: `EMERGENCY STOP dieksekusi. ${cancelled.length} order aktif dibatalkan.`
+    });
+    db.scheduleSave();
+    marketWsService.broadcastModularBotUpdate(bot);
+    return bot;
+  }
+  deleteBot(userId, botId) {
+    const bot = this.getBotForUser(userId, botId);
+    this.clearWorker(bot.id);
+    OrderExecutionEngine.cancelAllBotOrders(bot, Date.now(), "Bot Deleted");
+    this.controllers.delete(bot.id);
+    db.modularBots.delete(bot.id);
+    db.scheduleSave();
+  }
+  clearWorker(botId) {
+    const t = this.workerTimers.get(botId);
+    if (t) {
+      clearInterval(t);
+      this.workerTimers.delete(botId);
+    }
+  }
+  shutdown() {
+    for (const t of this.workerTimers.values()) {
+      clearInterval(t);
+    }
+    this.workerTimers.clear();
+  }
+  scheduleWorker(bot) {
+    this.clearWorker(bot.id);
+    const intervalMs = Math.max(1500, Math.min(6e4, bot.config.execution.tickIntervalMs || 3e3));
+    const timer = setInterval(() => {
+      void this.executeTick(bot.id);
+    }, intervalMs);
+    if (typeof timer.unref === "function") timer.unref();
+    this.workerTimers.set(bot.id, timer);
+  }
+  /**
+   * Executes one deterministic cycle for a RUNNING bot instance.
+   */
+  async executeTick(botId) {
+    const bot = db.modularBots.get(botId);
+    if (!bot || bot.status !== "RUNNING") {
+      this.clearWorker(botId);
+      return;
+    }
+    if (this.inFlightTicks.has(botId)) return;
+    this.inFlightTicks.add(botId);
+    const now = Date.now();
+    try {
+      const marketData = dimonexConnector.getMarketSnapshot(
+        bot.pairId,
+        bot.config.market.timeframe,
+        bot.config.market.priceReference,
+        220,
+        bot.config.market.maxDataAgeMs ?? 6e4
+      );
+      bot.lastTickAt = now;
+      bot.metrics.lastRegime = marketData.volatility.regime;
+      bot.metrics.lastReferencePrice = marketData.referencePrice;
+      const reconciled = OrderExecutionEngine.reconcileOpenOrders(bot, marketData, now);
+      const ctrl = this.getController(bot);
+      for (const rec of reconciled) {
+        ctrl.onExecutionUpdate(rec);
+        ctrl.onPositionUpdate(bot.position);
+        marketWsService.broadcastModularExecution(bot.ownerUserId, rec);
+      }
+      const barrier = RiskManager.evaluatePositionBarriers(bot, marketData, now);
+      let activeSignal;
+      if (barrier.triggerExit) {
+        activeSignal = {
+          signalId: crypto39.randomUUID(),
+          strategyId: bot.config.bot.strategyId,
+          botInstanceId: bot.id,
+          tradingPair: bot.pairId,
+          signalTimestamp: now,
+          signalExpiration: now + 3e4,
+          category: bot.config.bot.category,
+          signalType: "EXIT",
+          confidenceScore: 100,
+          indicatorValues: {},
+          referenceMarketPriceUnits: marketData.referencePriceUnits,
+          referenceMarketPrice: marketData.referencePrice,
+          strategyExplanation: barrier.reason || "Triple Barrier / Trailing Stop Exit",
+          riskMetadata: {
+            regime: marketData.volatility.regime,
+            volatilityAtrPct: marketData.volatility.atrPct,
+            isEligibleForTripleBarrier: false
+          }
+        };
+        bot.logs.push({ timestamp: now, type: "RISK", message: activeSignal.strategyExplanation });
+      } else {
+        ctrl.onMarketData(marketData);
+        const { baseAvailableUnits, quoteAvailableUnits } = RiskManager.getSpendableBalances(
+          bot,
+          marketData.constraints.baseCurrency,
+          marketData.constraints.quoteCurrency
+        );
+        activeSignal = ctrl.generateSignal({
+          botId: bot.id,
+          mode: bot.config.bot.mode,
+          config: bot.config,
+          marketData,
+          position: bot.position,
+          openOrders: bot.openOrders,
+          availableBaseUnits: baseAvailableUnits.toString(),
+          availableQuoteUnits: quoteAvailableUnits.toString(),
+          now
+        });
+      }
+      bot.recentSignals.unshift(activeSignal);
+      if (bot.recentSignals.length > 40) bot.recentSignals.length = 40;
+      if (activeSignal.signalType !== "HOLD" && activeSignal.signalType !== "NEUTRAL") {
+        marketWsService.broadcastModularSignal(bot.ownerUserId, activeSignal);
+      }
+      const auth = RiskManager.authorizeSignal(bot, activeSignal, marketData, db.modularBots.values(), now);
+      if (auth.haltBot) {
+        OrderExecutionEngine.cancelOrders(bot, auth.cancelOrderIds, now, auth.reason || "Risk Halt");
+        this.clearWorker(bot.id);
+        bot.status = "RISK_HALTED";
+        bot.errorInfo = auth.reason;
+        bot.logs.push({ timestamp: now, type: "RISK", message: `BOT HALTED: ${auth.reason}` });
+        db.scheduleSave();
+        marketWsService.broadcastModularBotUpdate(bot);
+        return;
+      }
+      if (auth.cancelOrderIds.length > 0) {
+        OrderExecutionEngine.cancelOrders(bot, auth.cancelOrderIds, now, "Stale/Signal Replacement");
+      }
+      if (!auth.approved && activeSignal.signalType !== "HOLD" && activeSignal.signalType !== "NEUTRAL") {
+        bot.logs.push({
+          timestamp: now,
+          type: "RISK",
+          message: `Sinyal ${activeSignal.signalType} ditahan RiskManager: ${auth.reason}`
+        });
+      } else if (auth.approved && auth.intents.length > 0) {
+        const batch = OrderExecutionEngine.executeIntents(bot, auth.intents, marketData, now);
+        for (const exec of batch.executions) {
+          ctrl.onExecutionUpdate(exec);
+          ctrl.onPositionUpdate(bot.position);
+          marketWsService.broadcastModularExecution(bot.ownerUserId, exec);
+        }
+      }
+      this.updateEquityAndDrawdownMetrics(bot, marketData);
+      bot.consecutiveErrors = 0;
+      bot.updatedAt = now;
+      if (bot.logs.length > 200) {
+        bot.logs.splice(0, bot.logs.length - 200);
+      }
+      db.scheduleSave();
+      marketWsService.broadcastModularBotUpdate(bot);
+    } catch (err) {
+      bot.consecutiveErrors += 1;
+      bot.errorInfo = err?.message || "Tick execution error";
+      bot.logs.push({
+        timestamp: now,
+        type: "ERROR",
+        message: `Error tick (${bot.consecutiveErrors}): ${bot.errorInfo}`
+      });
+      if (bot.consecutiveErrors >= (db.riskControls.maxConsecutiveErrors || 10)) {
+        OrderExecutionEngine.cancelAllBotOrders(bot, now, "Max Consecutive Errors");
+        this.clearWorker(bot.id);
+        bot.status = "ERROR";
+      }
+      db.scheduleSave();
+      marketWsService.broadcastModularBotUpdate(bot);
+    } finally {
+      this.inFlightTicks.delete(botId);
+    }
+  }
+  updateEquityAndDrawdownMetrics(bot, marketData) {
+    const heldBase = BigInt(bot.position.baseQtyUnits || "0");
+    const refUnits = BigInt(marketData.referencePriceUnits || "0");
+    if (heldBase > 0n && refUnits > 0n) {
+      const currVal = PrecisionMath.calculateQuoteAmount(
+        heldBase,
+        marketData.constraints.baseDecimals,
+        refUnits
+      );
+      const costBasis = BigInt(bot.position.quoteCostBasisUnits || "0");
+      bot.position.unrealizedPnlQuoteUnits = (currVal - costBasis).toString();
+    } else {
+      bot.position.unrealizedPnlQuoteUnits = "0";
+    }
+    bot.metrics.unrealizedPnlQuoteUnits = bot.position.unrealizedPnlQuoteUnits;
+    const realized = BigInt(bot.metrics.realizedPnlQuoteUnits || "0");
+    const unrealized = BigInt(bot.metrics.unrealizedPnlQuoteUnits || "0");
+    const maxNotional = PrecisionMath.parseToUnits(
+      bot.config.risk.limits.maxNotional,
+      marketData.constraints.quoteDecimals
+    );
+    const baseline = bot.config.bot.mode === "PAPER" && bot.paperWallet ? PrecisionMath.parseToUnits(
+      bot.config.paperConfig?.initialQuoteBalance || "10000000",
+      marketData.constraints.quoteDecimals
+    ) : maxNotional;
+    const totalEq = baseline + realized + unrealized;
+    const prevPeak = BigInt(bot.metrics.peakEquityQuoteUnits || "0");
+    const effectivePeak = totalEq > prevPeak ? totalEq : prevPeak > 0n ? prevPeak : baseline;
+    bot.metrics.peakEquityQuoteUnits = effectivePeak.toString();
+    if (effectivePeak > 0n && totalEq < effectivePeak) {
+      const ddBps = Number((effectivePeak - totalEq) * 10000n / effectivePeak);
+      const ddPct = Number((ddBps / 100).toFixed(2));
+      if (ddPct > bot.metrics.maxDrawdownPct) {
+        bot.metrics.maxDrawdownPct = ddPct;
+      }
+    }
+  }
+};
+var modularBotOrchestrator = new ModularBotOrchestrator();
+
+// server/services/modularBot/BacktestEngine.ts
+init_database();
+import crypto40 from "crypto";
+init_PrecisionMath();
+function getTimeframeDurationMs(tf) {
+  switch (tf) {
+    case "1m":
+      return 6e4;
+    case "5m":
+      return 3e5;
+    case "15m":
+      return 9e5;
+    case "30m":
+      return 18e5;
+    case "1h":
+      return 36e5;
+    case "4h":
+      return 144e5;
+    case "1d":
+      return 864e5;
+    default:
+      return 36e5;
+  }
+}
+var BacktestEngine = class {
+  static run(userId, req) {
+    const pairId = normalizePairId(req.config.bot.tradingPair);
+    const constraints = dimonexConnector.getMarketConstraints(pairId);
+    if (!constraints) {
+      throw new Error(`Trading pair "${req.config.bot.tradingPair}" tidak ditemukan.`);
+    }
+    const validation = ConfigValidator.validate(req.config, constraints);
+    if (!validation.valid) {
+      throw new Error(`Konfigurasi backtest tidak valid: ${validation.errors.join(" | ")}`);
+    }
+    const limit = Math.max(30, Math.min(1e3, req.candleLimit || 350));
+    const allCandlesRaw = klineService.getCandles(pairId, req.config.market.timeframe, limit);
+    let candles = allCandlesRaw.map((c) => ({
+      time: c.time,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+      volume: c.volume
+    }));
+    if (req.startTimeMs) {
+      const startSec = Math.floor(req.startTimeMs / 1e3);
+      candles = candles.filter((c) => c.time >= startSec);
+    }
+    if (req.endTimeMs) {
+      const endSec = Math.floor(req.endTimeMs / 1e3);
+      candles = candles.filter((c) => c.time <= endSec);
+    }
+    if (candles.length < 15) {
+      throw new Error(
+        `Data historis candle untuk ${pairId} (${req.config.market.timeframe}) kurang dari 15 bar (tersedia ${candles.length}).`
+      );
+    }
+    const baseRun = this.executeSingleSimulation(userId, req.config, candles, req, constraints);
+    let optimizationResults;
+    if (Array.isArray(req.optimizeGrid) && req.optimizeGrid.length > 0) {
+      optimizationResults = this.runParameterSweep(userId, req, candles, constraints);
+    }
+    const report = {
+      runId: crypto40.randomUUID(),
+      ownerUserId: userId,
+      pairId,
+      strategyId: req.config.bot.strategyId,
+      timeframe: req.config.market.timeframe,
+      candleCount: candles.length,
+      lookAheadBiasGuardVerified: true,
+      createdAt: Date.now(),
+      configSnapshot: req.config,
+      metrics: baseRun.metrics,
+      equityCurve: baseRun.equityCurve,
+      trades: baseRun.trades,
+      optimizationResults
+    };
+    db.modularBacktests.push(report);
+    if (db.modularBacktests.length > 100) {
+      db.modularBacktests.splice(0, db.modularBacktests.length - 100);
+    }
+    db.scheduleSave();
+    return report;
+  }
+  static runParameterSweep(userId, req, candles, constraints) {
+    const grid = req.optimizeGrid || [];
+    let combos = [{}];
+    for (const dim of grid) {
+      if (!dim.paramKey || !Array.isArray(dim.values) || dim.values.length === 0) continue;
+      const next = [];
+      for (const existing of combos) {
+        for (const val of dim.values.slice(0, 8)) {
+          next.push({ ...existing, [dim.paramKey]: val });
+          if (next.length >= 24) break;
+        }
+        if (next.length >= 24) break;
+      }
+      combos = next;
+    }
+    const rows = [];
+    for (const combo of combos.slice(0, 24)) {
+      const clonedConfig = JSON.parse(JSON.stringify(req.config));
+      clonedConfig.strategy.indicators = {
+        ...clonedConfig.strategy.indicators,
+        ...combo
+      };
+      const sim = this.executeSingleSimulation(userId, clonedConfig, candles, req, constraints);
+      rows.push({
+        params: combo,
+        totalReturnPct: sim.metrics.totalReturnPct,
+        netProfitQuote: sim.metrics.netProfitQuote,
+        winRatePct: sim.metrics.winRatePct,
+        maxDrawdownPct: sim.metrics.maxDrawdownPct,
+        sharpeRatio: sim.metrics.sharpeRatio,
+        numberOfTrades: sim.metrics.numberOfTrades
+      });
+    }
+    rows.sort((a, b) => b.totalReturnPct - a.totalReturnPct);
+    return rows;
+  }
+  static executeSingleSimulation(userId, config, candles, req, constraints) {
+    const pairId = constraints.pairId;
+    const baseDec = constraints.baseDecimals;
+    const quoteDec = constraints.quoteDecimals;
+    const baseScale = 10 ** baseDec;
+    const quoteScale = 10 ** quoteDec;
+    const initQuoteUnits = PrecisionMath.parseToUnits(req.initialQuoteBalance || "10000000", quoteDec);
+    const initBaseUnits = PrecisionMath.parseToUnits(req.initialBaseBalance || "0", baseDec);
+    const makerFeeBps = req.makerFeeBps ?? constraints.makerFeeBps;
+    const takerFeeBps = req.takerFeeBps ?? constraints.takerFeeBps;
+    const slippageBps = Math.max(0, req.slippageBps ?? config.execution.maxSlippageBps ?? 5);
+    const partialFillPct = Math.max(0, Math.min(80, req.partialFillPct ?? 0));
+    const simBot = {
+      id: `bt-${crypto40.randomUUID()}`,
+      botType: "MODULAR_STRATEGY_BOT",
+      ownerUserId: userId,
+      accountId: `bt-acc-${userId}`,
+      pairId,
+      status: "RUNNING",
+      config: {
+        ...JSON.parse(JSON.stringify(config)),
+        bot: { ...config.bot, mode: "PAPER" },
+        paperConfig: {
+          initialQuoteBalance: req.initialQuoteBalance || "10000000",
+          initialBaseBalance: req.initialBaseBalance || "0",
+          simulatedLatencyMs: 0,
+          simulatedSlippageBps: slippageBps,
+          partialFillProbabilityPct: partialFillPct,
+          makerFeeBps,
+          takerFeeBps
+        }
+      },
+      livePromotionConfirmed: false,
+      position: {
+        botId: "backtest",
+        pairId,
+        side: initBaseUnits > 0n ? "LONG" : "FLAT",
+        baseQtyUnits: initBaseUnits.toString(),
+        quoteCostBasisUnits: "0",
+        avgEntryPriceUnits: "0",
+        openedAt: null,
+        highWaterMarkPriceUnits: "0",
+        breakEvenArmed: false,
+        trailingStopActive: false,
+        activeStopLossPriceUnits: null,
+        activeTakeProfitPriceUnits: null,
+        unrealizedPnlQuoteUnits: "0",
+        realizedPnlQuoteUnits: "0"
+      },
+      paperWallet: {
+        baseCurrency: constraints.baseCurrency,
+        quoteCurrency: constraints.quoteCurrency,
+        baseAvailableUnits: initBaseUnits.toString(),
+        baseLockedUnits: "0",
+        quoteAvailableUnits: initQuoteUnits.toString(),
+        quoteLockedUnits: "0"
+      },
+      openOrders: [],
+      executions: [],
+      recentSignals: [],
+      logs: [],
+      metrics: {
+        ordersSubmitted: 0,
+        ordersCancelled: 0,
+        ordersFilled: 0,
+        totalTrades: 0,
+        totalVolumeBaseUnits: "0",
+        totalVolumeQuoteUnits: "0",
+        totalFeesQuoteUnits: "0",
+        realizedPnlQuoteUnits: "0",
+        unrealizedPnlQuoteUnits: "0",
+        peakEquityQuoteUnits: "0",
+        maxDrawdownPct: 0,
+        dailyLossQuoteUnits: "0",
+        dailyLossDateWib: "1970-01-01",
+        lastRegime: "NORMAL",
+        lastReferencePrice: 0
+      },
+      consecutiveErrors: 0,
+      orderTimestampsInWindow: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    const controller = strategyRegistry.createController(config.bot.strategyId);
+    controller.initialize(simBot.config);
+    const firstPriceUnits = PrecisionMath.parseToUnits(
+      Math.max(1e-6, candles[0].close).toFixed(quoteDec),
+      quoteDec
+    );
+    const initialEquityUnits = initQuoteUnits + PrecisionMath.calculateQuoteAmount(initBaseUnits, baseDec, firstPriceUnits);
+    const initialEquityQuote = Number(initialEquityUnits) / quoteScale;
+    let peakEquityQuote = initialEquityQuote;
+    let maxDrawdownPct = 0;
+    let maxDrawdownQuote = 0;
+    let exposureBars = 0;
+    const tfDurationMs = getTimeframeDurationMs(config.market.timeframe);
+    const equityCurve = [];
+    const barReturns = [];
+    let prevEquityQuote = initialEquityQuote;
+    for (let i = 0; i < candles.length; i++) {
+      const bar = candles[i];
+      const barTimeMs = bar.time * 1e3;
+      const causalSlice = candles.slice(0, i + 1);
+      const closeUnits = PrecisionMath.parseToUnits(
+        Math.max(1e-6, bar.close).toFixed(quoteDec),
+        quoteDec
+      );
+      const tickUnits = BigInt(constraints.tickSizeUnits || "1");
+      const bestBidUnits = closeUnits > tickUnits ? closeUnits - tickUnits : closeUnits;
+      const bestAskUnits = closeUnits + tickUnits;
+      const lowUnits = PrecisionMath.parseToUnits(Math.max(1e-6, bar.low).toFixed(quoteDec), quoteDec);
+      const highUnits = PrecisionMath.parseToUnits(Math.max(1e-6, bar.high).toFixed(quoteDec), quoteDec);
+      const marketData = {
+        source: "DIMONEX",
+        pairId,
+        timeframe: config.market.timeframe,
+        timestamp: barTimeMs,
+        sequence: i + 1,
+        isStale: false,
+        referencePriceUnits: closeUnits.toString(),
+        referencePrice: bar.close,
+        ticker: {
+          lastPriceUnits: closeUnits.toString(),
+          lastPrice: bar.close,
+          high24h: bar.high,
+          low24h: bar.low,
+          volume24h: bar.volume,
+          priceChangePct24h: 0
+        },
+        orderBook: {
+          pairId,
+          bids: [{ priceUnits: bestBidUnits.toString(), price: Number(bestBidUnits) / quoteScale, quantityUnits: constraints.maxOrderSizeUnits, quantity: Number(BigInt(constraints.maxOrderSizeUnits)) / baseScale, orderCount: 1 }],
+          asks: [{ priceUnits: bestAskUnits.toString(), price: Number(bestAskUnits) / quoteScale, quantityUnits: constraints.maxOrderSizeUnits, quantity: Number(BigInt(constraints.maxOrderSizeUnits)) / baseScale, orderCount: 1 }],
+          bestBidUnits: bestBidUnits.toString(),
+          bestAskUnits: bestAskUnits.toString(),
+          midpointUnits: closeUnits.toString(),
+          spreadBps: 10,
+          sequence: i + 1,
+          timestamp: barTimeMs
+        },
+        recentTrades: [],
+        candles: causalSlice,
+        volatility: {
+          atr14: bar.high - bar.low,
+          atrPct: bar.close > 0 ? (bar.high - bar.low) / bar.close * 100 : 0.5,
+          realizedVolPct: 1,
+          regime: "BACKTEST_REPLAY"
+        },
+        constraints
+      };
+      const restingSnap = {
+        ...marketData,
+        orderBook: {
+          ...marketData.orderBook,
+          bestAskUnits: lowUnits.toString(),
+          bestBidUnits: highUnits.toString()
+        }
+      };
+      OrderExecutionEngine.reconcileOpenOrders(simBot, restingSnap, barTimeMs);
+      controller.onMarketData(marketData);
+      const barrier = RiskManager.evaluatePositionBarriers(simBot, marketData, barTimeMs);
+      if (barrier.triggerExit) {
+        const exitSig = {
+          signalId: crypto40.randomUUID(),
+          strategyId: config.bot.strategyId,
+          botInstanceId: simBot.id,
+          tradingPair: pairId,
+          signalTimestamp: barTimeMs,
+          signalExpiration: barTimeMs + 6e4,
+          category: config.bot.category,
+          signalType: "EXIT",
+          confidenceScore: 100,
+          indicatorValues: {},
+          referenceMarketPriceUnits: closeUnits.toString(),
+          referenceMarketPrice: bar.close,
+          strategyExplanation: barrier.reason || "Barrier Exit",
+          riskMetadata: {
+            regime: marketData.volatility.regime,
+            volatilityAtrPct: marketData.volatility.atrPct,
+            isEligibleForTripleBarrier: false
+          }
+        };
+        const auth = RiskManager.authorizeSignal(simBot, exitSig, marketData, [simBot], barTimeMs);
+        if (auth.cancelOrderIds.length > 0) {
+          OrderExecutionEngine.cancelOrders(simBot, auth.cancelOrderIds, barTimeMs, "Barrier Exit");
+        }
+        if (auth.approved && auth.intents.length > 0) {
+          OrderExecutionEngine.executeIntents(simBot, auth.intents, marketData, barTimeMs);
+        }
+      } else {
+        const sig = controller.generateSignal({
+          botId: simBot.id,
+          mode: "PAPER",
+          config: simBot.config,
+          marketData,
+          position: simBot.position,
+          openOrders: simBot.openOrders,
+          availableBaseUnits: simBot.paperWallet.baseAvailableUnits,
+          availableQuoteUnits: simBot.paperWallet.quoteAvailableUnits,
+          now: barTimeMs
+        });
+        const auth = RiskManager.authorizeSignal(simBot, sig, marketData, [simBot], barTimeMs);
+        if (auth.cancelOrderIds.length > 0) {
+          OrderExecutionEngine.cancelOrders(simBot, auth.cancelOrderIds, barTimeMs, "Reprice/Stale");
+        }
+        if (auth.approved && auth.intents.length > 0) {
+          OrderExecutionEngine.executeIntents(simBot, auth.intents, marketData, barTimeMs);
+        }
+      }
+      const totalBaseUnits = BigInt(simBot.paperWallet.baseAvailableUnits) + BigInt(simBot.paperWallet.baseLockedUnits);
+      const totalQuoteUnits = BigInt(simBot.paperWallet.quoteAvailableUnits) + BigInt(simBot.paperWallet.quoteLockedUnits);
+      const equityUnits = totalQuoteUnits + PrecisionMath.calculateQuoteAmount(totalBaseUnits, baseDec, closeUnits);
+      const equityQuote = Number(equityUnits) / quoteScale;
+      if (BigInt(simBot.position.baseQtyUnits || "0") > 0n) {
+        exposureBars += 1;
+      }
+      if (equityQuote > peakEquityQuote) peakEquityQuote = equityQuote;
+      const ddQuote = Math.max(0, peakEquityQuote - equityQuote);
+      const ddPct = peakEquityQuote > 0 ? ddQuote / peakEquityQuote * 100 : 0;
+      if (ddPct > maxDrawdownPct) maxDrawdownPct = ddPct;
+      if (ddQuote > maxDrawdownQuote) maxDrawdownQuote = ddQuote;
+      if (prevEquityQuote > 0) {
+        barReturns.push((equityQuote - prevEquityQuote) / prevEquityQuote);
+      }
+      prevEquityQuote = equityQuote;
+      equityCurve.push({
+        time: bar.time,
+        price: bar.close,
+        equityQuote: Number(equityQuote.toFixed(2)),
+        drawdownPct: Number(ddPct.toFixed(2)),
+        baseQty: Number(totalBaseUnits) / baseScale,
+        quoteBalance: Number(totalQuoteUnits) / quoteScale
+      });
+    }
+    const finalEquityQuote = equityCurve.length > 0 ? equityCurve[equityCurve.length - 1].equityQuote : initialEquityQuote;
+    const netProfitQuote = finalEquityQuote - initialEquityQuote;
+    const totalReturnPct = initialEquityQuote > 0 ? netProfitQuote / initialEquityQuote * 100 : 0;
+    const exitTrades = simBot.executions.filter((e) => e.side === "SELL");
+    let grossWin = 0;
+    let grossLoss = 0;
+    let wins = 0;
+    for (const tr of exitTrades) {
+      const pnl = Number(BigInt(tr.realizedPnlQuoteUnits || "0")) / quoteScale;
+      if (pnl > 0) {
+        wins += 1;
+        grossWin += pnl;
+      } else if (pnl < 0) {
+        grossLoss += Math.abs(pnl);
+      }
+    }
+    const winRatePct = exitTrades.length > 0 ? wins / exitTrades.length * 100 : 0;
+    const profitFactor = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 99 : 0;
+    const totalFeesQuote = Number(BigInt(simBot.metrics.totalFeesQuoteUnits || "0")) / quoteScale;
+    const avgTradeQuote = exitTrades.length > 0 ? (grossWin - grossLoss) / exitTrades.length : 0;
+    const barsPerYear = Math.max(1, 365 * 864e5 / tfDurationMs);
+    const meanRet = barReturns.length > 0 ? barReturns.reduce((a, b) => a + b, 0) / barReturns.length : 0;
+    const varRet = barReturns.length > 1 ? barReturns.reduce((acc, r) => acc + (r - meanRet) ** 2, 0) / barReturns.length : 0;
+    const stdRet = Math.sqrt(varRet);
+    const downsideVar = barReturns.length > 1 ? barReturns.reduce((acc, r) => acc + (r < 0 ? r ** 2 : 0), 0) / barReturns.length : 0;
+    const downsideStd = Math.sqrt(downsideVar);
+    const sharpeRatio = stdRet > 1e-12 ? meanRet / stdRet * Math.sqrt(barsPerYear) : 0;
+    const sortinoRatio = downsideStd > 1e-12 ? meanRet / downsideStd * Math.sqrt(barsPerYear) : 0;
+    const exposureDurationMs = exposureBars * tfDurationMs;
+    const exposureDurationPct = candles.length > 0 ? exposureBars / candles.length * 100 : 0;
+    return {
+      metrics: {
+        totalReturnPct: Number(totalReturnPct.toFixed(2)),
+        netProfitQuote: Number(netProfitQuote.toFixed(2)),
+        winRatePct: Number(winRatePct.toFixed(2)),
+        profitFactor: Number(profitFactor.toFixed(2)),
+        maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
+        maxDrawdownQuote: Number(maxDrawdownQuote.toFixed(2)),
+        sharpeRatio: Number(sharpeRatio.toFixed(2)),
+        sortinoRatio: Number(sortinoRatio.toFixed(2)),
+        averageTradeQuote: Number(avgTradeQuote.toFixed(2)),
+        totalFeesQuote: Number(totalFeesQuote.toFixed(2)),
+        exposureDurationMs,
+        exposureDurationPct: Number(exposureDurationPct.toFixed(2)),
+        numberOfTrades: simBot.executions.length,
+        initialEquityQuote: Number(initialEquityQuote.toFixed(2)),
+        finalEquityQuote: Number(finalEquityQuote.toFixed(2))
+      },
+      equityCurve,
+      trades: simBot.executions
+    };
+  }
+};
+
+// server/routes/modularBot.ts
+var modularBotRouter = Router22();
+modularBotRouter.get("/strategies", (_req, res) => {
+  const strategies = strategyRegistry.listStrategies();
+  res.json({
+    strategies,
+    count: strategies.length,
+    supportedIndicators: [
+      "SMA",
+      "EMA",
+      "RSI",
+      "MACD",
+      "BOLLINGER_BANDS",
+      "ATR",
+      "ADX",
+      "STOCHASTIC",
+      "STOCHASTIC_RSI",
+      "VWAP",
+      "VOLUME_MA",
+      "OBV",
+      "MFI"
+    ],
+    supportedOperators: ["AND", "OR", "NOT", "GREATER_THAN", "LESS_THAN", "CROSS_ABOVE", "CROSS_BELOW", "EQUAL", "BETWEEN"]
+  });
+});
+modularBotRouter.post("/validate", requireAuthOrHmac, (req, res) => {
+  try {
+    const config = req.body?.config || req.body;
+    const pairId = normalizePairId(config?.bot?.tradingPair || "");
+    const constraints = pairId ? dimonexConnector.getMarketConstraints(pairId) : null;
+    const result = ConfigValidator.validate(config, constraints);
+    res.json({
+      ...result,
+      pairConstraints: constraints
+    });
+  } catch (err) {
+    res.status(400).json({ valid: false, errors: [err?.message || "Validasi gagal"], warnings: [] });
+  }
+});
+modularBotRouter.get("/", requireAuthOrHmac, (req, res) => {
+  const userId = req.user.id;
+  const bots = modularBotOrchestrator.listBotsForUser(userId);
+  const portfolioRisk = modularBotOrchestrator.getPortfolioRisk(userId);
+  res.json({
+    bots,
+    portfolioRisk
+  });
+});
+modularBotRouter.get("/backtest/history", requireAuthOrHmac, (req, res) => {
+  const userId = req.user.id;
+  const reports = db.modularBacktests.filter((r) => r.ownerUserId === userId).sort((a, b) => b.createdAt - a.createdAt).slice(0, 30);
+  res.json({ reports });
+});
+modularBotRouter.post("/backtest", requireAuthOrHmac, (req, res) => {
+  try {
+    const userId = req.user.id;
+    const report = BacktestEngine.run(userId, req.body);
+    res.json({ report });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Backtest gagal dijalankan." });
+  }
+});
+modularBotRouter.get("/:botId", requireAuthOrHmac, (req, res) => {
+  try {
+    const isAdmin = ["admin", "superadmin", "ADMIN"].includes(req.user.role);
+    const bot = modularBotOrchestrator.getBotForUser(req.user.id, req.params.botId, isAdmin);
+    res.json({ bot });
+  } catch (err) {
+    res.status(404).json({ error: err?.message || "Bot tidak ditemukan." });
+  }
+});
+modularBotRouter.post("/", requireAuthOrHmac, (req, res) => {
+  try {
+    const { config, startImmediately, confirmLiveDeployment } = req.body || {};
+    const bot = modularBotOrchestrator.createBot(req.user.id, config || req.body, {
+      startImmediately: Boolean(startImmediately),
+      confirmLiveDeployment: Boolean(confirmLiveDeployment)
+    });
+    res.status(201).json({
+      bot,
+      portfolioRisk: modularBotOrchestrator.getPortfolioRisk(req.user.id)
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal membuat Modular Strategy Bot." });
+  }
+});
+modularBotRouter.patch("/:botId/config", requireAuthOrHmac, (req, res) => {
+  try {
+    const config = req.body?.config || req.body;
+    const bot = modularBotOrchestrator.updateBotConfig(req.user.id, req.params.botId, config);
+    res.json({ bot });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal memperbarui konfigurasi bot." });
+  }
+});
+modularBotRouter.post("/:botId/start", requireAuthOrHmac, (req, res) => {
+  try {
+    const bot = modularBotOrchestrator.startBot(req.user.id, req.params.botId);
+    res.json({
+      bot,
+      portfolioRisk: modularBotOrchestrator.getPortfolioRisk(req.user.id)
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal mengaktifkan bot." });
+  }
+});
+modularBotRouter.post("/:botId/pause", requireAuthOrHmac, (req, res) => {
+  try {
+    const bot = modularBotOrchestrator.pauseBot(req.user.id, req.params.botId);
+    res.json({ bot });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal menjeda bot." });
+  }
+});
+modularBotRouter.post("/:botId/resume", requireAuthOrHmac, (req, res) => {
+  try {
+    const bot = modularBotOrchestrator.resumeBot(req.user.id, req.params.botId);
+    res.json({ bot });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal melanjutkan bot." });
+  }
+});
+modularBotRouter.post("/:botId/stop", requireAuthOrHmac, (req, res) => {
+  try {
+    const bot = modularBotOrchestrator.stopBot(req.user.id, req.params.botId, req.body?.reason);
+    res.json({
+      bot,
+      portfolioRisk: modularBotOrchestrator.getPortfolioRisk(req.user.id)
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal menghentikan bot." });
+  }
+});
+modularBotRouter.post("/:botId/emergency-stop", requireAuthOrHmac, (req, res) => {
+  try {
+    const bot = modularBotOrchestrator.emergencyStopBot(req.user.id, req.params.botId);
+    res.json({
+      bot,
+      portfolioRisk: modularBotOrchestrator.getPortfolioRisk(req.user.id)
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Emergency stop gagal." });
+  }
+});
+modularBotRouter.post("/:botId/promote-live", requireAuthOrHmac, (req, res) => {
+  try {
+    const { confirmLiveDeployment, acknowledgeRisk } = req.body || {};
+    const bot = modularBotOrchestrator.promotePaperToLive(
+      req.user.id,
+      req.params.botId,
+      Boolean(confirmLiveDeployment),
+      Boolean(acknowledgeRisk)
+    );
+    res.json({ bot });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Promosi ke LIVE ditolak." });
+  }
+});
+modularBotRouter.delete("/:botId", requireAuthOrHmac, (req, res) => {
+  try {
+    modularBotOrchestrator.deleteBot(req.user.id, req.params.botId);
+    res.json({ deleted: true, botId: req.params.botId });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Gagal menghapus bot." });
+  }
+});
+
 // server/serverApp.ts
+try {
+  dns2.setDefaultResultOrder("ipv4first");
+} catch {
+}
 async function startServer() {
   const app = express();
+  app.set("trust proxy", 1);
   const server = http.createServer(app);
   const portArgIdx = process.argv.indexOf("--port");
   const portVal = portArgIdx !== -1 ? process.argv[portArgIdx + 1] : void 0;
@@ -28802,7 +39785,51 @@ async function startServer() {
     portVal || (process.env.PORT && process.env.PORT !== "8080" ? process.env.PORT : "3000"),
     10
   );
-  app.use(express.json({ limit: "10mb" }));
+  app.use((req, res, next) => {
+    try {
+      decodeURIComponent(req.path);
+      next();
+    } catch {
+      res.status(400).json({ error: "Malformed URI", status: 400 });
+    }
+  });
+  app.use(express.json({
+    limit: "10mb",
+    verify: (req, _res, buf) => {
+      if (buf && buf.length > 0) {
+        req.rawBody = buf.toString("utf8");
+      }
+    }
+  }));
+  app.use("/api", (req, res, next) => {
+    const acceptEnc = String(req.headers["accept-encoding"] || "");
+    if (!acceptEnc.includes("gzip")) return next();
+    const origJson = res.json.bind(res);
+    res.json = ((body) => {
+      try {
+        if (res.headersSent) return origJson(body);
+        const jsonStr = JSON.stringify(body);
+        if (!jsonStr || jsonStr.length < 1024) {
+          return origJson(body);
+        }
+        zlib.gzip(Buffer.from(jsonStr, "utf-8"), (err, gz) => {
+          if (err || res.headersSent) {
+            if (!res.headersSent) origJson(body);
+            return;
+          }
+          res.setHeader("Content-Encoding", "gzip");
+          res.setHeader("Vary", "Accept-Encoding");
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Content-Length", String(gz.length));
+          res.end(gz);
+        });
+        return res;
+      } catch {
+        return origJson(body);
+      }
+    });
+    next();
+  });
   const wss = new WebSocketServer2({ server, path: "/ws" });
   wss.on("error", (err) => {
     console.error("[DIMONEX] WebSocket Server error:", err?.message || err);
@@ -28823,8 +39850,10 @@ async function startServer() {
   app.use("/api/notifications", notificationsRouter);
   app.use("/api/rewards", rewardsRouter);
   app.use("/api/earn", earnRouter);
+  app.use("/api/copy-trading", copyTradingRouter);
   app.use("/api/risk", riskRouter);
   app.use("/api/bot/volume-v2", volumeExecutionV2Router);
+  app.use("/api/modular-bots", modularBotRouter);
   app.use("/api/bot", botRouter);
   app.use("/api/mm", mmConsoleRouter);
   app.use("/api/bot/mm", mmConsoleRouter);
@@ -28874,13 +39903,34 @@ async function startServer() {
     });
   }
   app.use((err, req, res, next) => {
+    if (err?.code === "ECONNABORTED" || err?.message === "Request aborted" || req.aborted) {
+      return;
+    }
     if (res.headersSent) return next(err);
+    const status = Number(err?.status || err?.statusCode || 500);
+    if (status >= 400 && status < 500) {
+      return res.status(status).json({
+        error: err?.type === "encoding.unsupported" ? "Unsupported Content-Encoding" : status === 413 ? "Payload Too Large" : "Bad Request",
+        status
+      });
+    }
     console.error("[DIMONEX Server Error]:", err);
     res.status(500).json({ error: "Internal Server Error", message: err?.message || "Server error" });
   });
   server.on("error", (err) => {
     console.error("[DIMONEX] HTTP Server error:", err);
   });
+  try {
+    await db.bootstrapPostgresPersistence();
+    fxConversionService.hydrateFromDatabase();
+    await klineService.syncWithPostgres();
+    await bootstrapBotsFromPostgres();
+    if (postgresStore.isReady()) {
+      matchingEngine.reinitializeBooks();
+    }
+  } catch (err) {
+    console.warn("[DIMONEX] PostgreSQL bootstrap fallback ke disk/memory:", err?.message || err);
+  }
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`[DIMONEX] Full-Stack Exchange Engine listening on http://0.0.0.0:${PORT} (Mode: ${distExists ? "PRODUCTION / STATIC" : "DEVELOPMENT / VITE"})`);
     const binanceWsSymbols = db.getEnabledExternalWsSymbols("binance");
@@ -28908,10 +39958,89 @@ async function startServer() {
     notificationBroadcastService.start();
     volumeExecutionV2Service.startRecoveryScheduler();
     earnService.startScheduler();
-    setInterval(() => {
-      fxConversionService.fetchAndSyncLiveRate("system@dimonex.id", 12).catch(() => {
+    copyTradingService.start();
+    pnlService.startScheduler();
+    modularBotOrchestrator.startRecovery();
+  });
+  let isShuttingDown = false;
+  const gracefulShutdown = async (signal) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[DIMONEX] Received ${signal}, stopping workers, flushing state, and shutting down cleanly...`);
+    const forceExitTimer = setTimeout(() => process.exit(0), 8e3);
+    forceExitTimer.unref?.();
+    try {
+      botWorkerManager.shutdownAll();
+      stopAllVolumeBots();
+      volumeExecutionV2Service.shutdown();
+      modularBotOrchestrator.shutdown();
+      portfolioRebalanceService.stop();
+      futuresEngine.stop();
+      priceThresholdService.stop();
+      marketLifecycleScheduler.stop();
+      newsCmsService.stopScheduler();
+      notificationBroadcastService.stop();
+      earnService.stopScheduler();
+      copyTradingService.stop();
+      pnlService.stopScheduler();
+      fxConversionService.shutdown();
+      marketWsService.shutdown();
+    } catch {
+    }
+    try {
+      await Promise.race([
+        priceAggregatorService.shutdown(),
+        new Promise((resolve) => setTimeout(resolve, 1500).unref?.())
+      ]);
+    } catch {
+    }
+    try {
+      db.flushSync();
+      flushBotsSync();
+      klineService.flushSync();
+    } catch {
+    }
+    try {
+      if (postgresStore.isReady()) {
+        await Promise.race([
+          Promise.allSettled([
+            db.saveToDiskAsync(),
+            klineService.saveToDiskAsync()
+          ]),
+          new Promise((resolve) => setTimeout(resolve, 3500).unref?.())
+        ]);
+      }
+      await Promise.allSettled([
+        postgresStore.shutdown(),
+        redisClient.shutdown()
+      ]);
+    } catch {
+    }
+    try {
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch {
+        }
+      }
+      wss.close();
+    } catch {
+    }
+    try {
+      server.close(() => {
+        clearTimeout(forceExitTimer);
+        process.exit(0);
       });
-    }, 6e4);
+      server.closeAllConnections?.();
+    } catch {
+      process.exit(0);
+    }
+  };
+  process.on("SIGINT", () => {
+    void gracefulShutdown("SIGINT");
+  });
+  process.on("SIGTERM", () => {
+    void gracefulShutdown("SIGTERM");
   });
 }
 startServer().catch((err) => {
@@ -28929,6 +40058,21 @@ export {
  * DIMONEX Zero-Float Fixed-Point Mathematical Engine
  * Absolute rule: NEVER use IEEE-754 binary floating point (JavaScript 'number')
  * for financial calculation, balances, fees, prices, or quantities.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * postgresStore.ts
+ * High-Throughput PostgreSQL Persistence & Vectorized Write-Behind Batch Engine.
+ *
+ * Design:
+ * - In-memory MatchingEngine + Double-Entry Ledger run at microsecond speed.
+ * - Mutations (orders, trades, ledger accounts, ledger entries) are deduplicated and
+ *   flushed asynchronously in vectorized PostgreSQL UNNEST transactions every 250ms
+ *   (or immediately at 200 items), avoiding event-loop stalls under heavy TPS.
+ * - Full state checkpoints (`exchange_state`, `klines_state`, `bots_state`) are stored
+ *   in `dimonex_snapshots` JSONB so startup hydration & zero-loss recovery stay instant.
  */
 /**
  * @license
@@ -29021,6 +40165,22 @@ export {
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * redisClient.ts
+ * High-speed Redis cache, distributed rate-limiter, and idempotency lock manager.
+ * Automatically operates against Redis when REDIS_URL / REDIS_HOST is configured,
+ * with a zero-dependency in-memory TTL fallback for single-node local previews.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * rateLimit.ts
+ * Distributed Redis-backed rate limiter middleware for high-volume API protection.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
  * 
  * auth.ts
  * Authentication endpoints: register, login, 2FA TOTP setup, sessions.
@@ -29051,13 +40211,13 @@ export {
  * SPDX-License-Identifier: Apache-2.0
  * 
  * OrderBook.ts
- * High-performance In-Memory Single-Threaded Order Book per pair for DIMONEX.
- * Features:
- * - Price-Time Priority (FIFO at same price level)
- * - Limit & Market orders
- * - Time-In-Force: GTC (Good-Til-Cancelled) & IOC (Immediate-Or-Cancel)
- * - Configurable Self-Trade Policy (ALLOW_WASH default, or CANCEL_MAKER / CANCEL_TAKER / REJECT_BOTH)
- * - Atomic Event Sourcing WAL (replayable)
+ * High-Performance In-Memory Single-Writer Order Book per pair for DIMONEX.
+ * Data Structures:
+ * - Price-Level Maps (`Map<bigint, PriceLevel>`) with Intrusive Doubly-Linked FIFO Queues
+ * - Binary-Searched Sorted Price Vectors (`bidPrices` DESC, `askPrices` ASC) for O(1) top-of-book
+ * - `orderIndex` Hash Map (`Map<string, BookNode>`) for O(1) order lookup & cancellation
+ * - Dirty price-level tracking for incremental L2 WebSocket deltas without scanning the full book
+ * - Configurable Self-Trade Policy & Event-Sourced WAL
  */
 /**
  * @license
@@ -29081,12 +40241,12 @@ export {
  * SPDX-License-Identifier: Apache-2.0
  * 
  * MarketDataWs.ts
- * Real-time WebSocket market data broadcaster for DIMONEX.
- * Topics:
- * - depth:<pairId> (Order Book Level 2 depth)
- * - trades:<pairId> (Public trade executions)
- * - ticker (24h price and volume stats)
- * - orders:<userId> (Private user fill and balance notifications)
+ * Real-time WebSocket market data gateway for DIMONEX.
+ * Features:
+ * - Token-verified authentication for private channels (orders:*, bots:*, modular_bots:*, notifications:*)
+ * - Sequence-numbered snapshot + incremental L2 depth delta broadcasts
+ * - Per-client backpressure protection & slow-client eviction (>2MB buffer)
+ * - 15s ping/pong heartbeat reaper
  */
 /**
  * @license
@@ -29103,6 +40263,21 @@ export {
  * server/services/listing/ListingActivationService.ts
  * Idempotent Market Activation Pipeline using Transactional Outbox,
  * Engine Readiness Verification, and Reconciliation.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/earn/EarnService.ts
+ * Institutional Earn & Staking Vaults Engine for DIMONEX.
+ *
+ * Guarantees:
+ * - Zero-float BigInt atomic arithmetic for all principal, caps, penalties, and yields
+ * - Real custody transfers via double-entry LedgerService (User <-> SYSTEM_EARN_CUSTODY_ID)
+ * - Real yield payouts via double-entry LedgerService (SYSTEM_TREASURY_ID -> User or Auto-Compound Custody)
+ * - Live TVL & staker counts computed strictly from persisted EarnPosition records
+ * - Real asset definitions strictly backed by db.assets
+ * - Idempotent UTC daily yield settlement scheduler + manual claim + flexible/fixed redemption
  */
 /**
  * @license
@@ -29304,6 +40479,23 @@ export {
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/pnl/PnLService.ts
+ * 100% Real-Data Live PnL Engine & Persistent Daily PnL Calendar Service.
+ *
+ * Guarantees:
+ * - Zero fake trades (`hist-seed-*` / `usr-seed-*` excluded), zero synthetic cost-basis multipliers.
+ * - Reconstructs immutable chronological Spot execution history by unifying live `db.trades`,
+ *   immutable `TRADE_SETTLEMENT` journal references, and permanently persisted `db.dailyPnlSnapshots`
+ *   so historical execution prices survive `db.trades` 2,000-entry pruning.
+ * - Strict FIFO lot-level inventory tracking using exact historical execution prices (`priceUnits`)
+ *   without inflating `avgBuyPrice` with trading fees.
+ * - Live mark-to-market valuations resolved from real Exchange TradingPairs (-IDR / -USDT)
+ *   and live External WS PriceAggregatorService feeds using exact decimal precision.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
  * 
  * wallet.ts
  * Wallet management: balances, Virtual Account IDR deposits/withdrawals,
@@ -29320,16 +40512,15 @@ export {
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * server/services/earn/EarnService.ts
- * Institutional Earn & Staking Vaults Engine for DIMONEX.
+ * server/services/copy/CopyTradingService.ts
+ * Real Institutional Copy Trading Engine backed by Double-Entry Ledger & OrderBook Hooks.
  *
- * Guarantees:
- * - Zero-float BigInt atomic arithmetic for all principal, caps, penalties, and yields
- * - Real custody transfers via double-entry LedgerService (User <-> SYSTEM_EARN_CUSTODY_ID)
- * - Real yield payouts via double-entry LedgerService (SYSTEM_TREASURY_ID -> User or Auto-Compound Custody)
- * - Live TVL & staker counts computed strictly from persisted EarnPosition records
- * - Real asset definitions strictly backed by db.assets
- * - Idempotent UTC daily yield settlement scheduler + manual claim + flexible/fixed redemption
+ * Capabilities:
+ * - Persistent Master Traders in db.copyMasters (zero mock/hardcoded arrays).
+ * - Master metrics (30D/90D ROI, Win Rate, Max Drawdown, AUM, Followers) computed dynamically from real db.trades & active sleeves.
+ * - Isolated Copy Sleeves with atomic LedgerService transfers to/from SYSTEM_COPY_CUSTODY_ID.
+ * - Real-time proportional mirroring via OrderBook.registerTradeSettledListener.
+ * - Automatic High-Water Mark profit sharing on profitable close + Stop Loss / Take Profit guardrails.
  */
 /**
  * @license
@@ -29478,7 +40669,7 @@ export {
  * SPDX-License-Identifier: Apache-2.0
  * 
  * observability.ts
- * Prometheus metrics, system health checks, and Ledger Invariant verifier.
+ * Prometheus metrics, event-loop delay telemetry, system health checks, and Ledger Invariant verifier.
  */
 /**
  * @license
@@ -29581,6 +40772,158 @@ export {
  *
  * server/routes/earn.ts
  * Institutional Earn & Staking Vaults REST APIs.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/routes/copyTrading.ts
+ * Real Institutional Copy Trading REST Endpoints.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/StrategyRegistry.ts
+ * Dynamic Strategy Plugin Registry for DIMONEX MODULAR_STRATEGY_BOT.
+ * New StrategyController plugins register here without modifying core execution or risk engines.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/IndicatorEngine.ts
+ * Pure Deterministic Quantitative Indicator Suite & Safe Declarative AST Rule Evaluator.
+ * Supports all 13 required indicators + Supertrend without look-ahead bias or eval().
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/strategies/BollingerRsiStrategy.ts
+ * Category A — Directional Trading: Bollinger Bands + RSI Mean Reversion.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/strategies/EmaMacdStrategy.ts
+ * Category A — Directional Trading: EMA + MACD Trend Following.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/strategies/SupertrendStrategy.ts
+ * Category A — Directional Trading: ATR-Based Supertrend Follower.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/ConfigValidator.ts
+ * Versioned JSON Schema v1.0 & Market Capability Validator for MODULAR_STRATEGY_BOT.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/strategies/CustomRuleBuilderStrategy.ts
+ * Category A — Directional Trading: Declarative Custom Strategy Rule Builder (AST-only, zero eval).
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/strategies/DirectionalMarketMakerStrategy.ts
+ * Category B — Market Making & Liquidity Management: Directional Market Making Strategy.
+ * Dynamically skews bid/ask spreads & sizes using inventory ratio, EMA/RSI bias, and ATR volatility.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/strategies/DynamicGridDcaStrategy.ts
+ * Category B — Hybrid: Dynamic Grid & DCA Trading Strategy.
+ * Deploys stepped buy/sell grid levels backed strictly by available funds,
+ * optional ATR dynamic spacing, ADX/RSI trend filtering, and emergency drawdown halt.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/strategies/index.ts
+ * Registers all built-in StrategyController plugins with the central StrategyRegistry.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/MarketDataConnector.ts
+ * Layer 1 — Data & Connector Layer.
+ * Implements standardized MarketData normalization, monotonic sequence/timestamp
+ * checks, stale data protection, and volatility metrics over DIMONEX infrastructure,
+ * plus extensible external CEX/DEX connector contracts.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/RiskManager.ts
+ * Layer 3A — Centralized Risk Management Engine.
+ * Enforces:
+ * - Spot-first DerivativesExecutionGuard (no fake shorting/leverage)
+ * - Triple Barrier (Take Profit, Stop Loss, Max Holding Time) on eligible directional positions
+ * - Trailing Stop & Break-Even ratcheting in exact BigInt integer units
+ * - 4 Position Sizing Modes backed strictly by spendable `balanceAvailable`
+ * - Multi-bot Account-Level Exposure & Daily Loss Aggregation + Global Kill Switch
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/OrderExecutionEngine.ts
+ * Layer 3B — Execution Layer.
+ * Handles:
+ * - Live execution over DIMONEX MatchingEngine & LedgerService
+ * - Isolated Paper Trading execution inside per-bot PaperWalletState (zero DB order/trade leakage)
+ * - POST_ONLY, LIMIT, IOC, FOK, and Slippage-Collared MARKET orders
+ * - Idempotency via clientOrderId, order timeouts, cancel-and-replace, anti-self-trade, and fill reconciliation
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/ModularBotOrchestrator.ts
+ * Multi-Bot Orchestrator & Server-Side Execution Worker Pool.
+ * Pipeline per tick:
+ *   Connector.getMarketSnapshot -> Reconcile Open Orders ->
+ *   RiskManager.evaluatePositionBarriers (Triple Barrier + Trailing Stop) ->
+ *   StrategyController.onMarketData & generateSignal ->
+ *   RiskManager.authorizeSignal ->
+ *   OrderExecutionEngine.cancelOrders / executeIntents ->
+ *   Drawdown / Equity Metrics -> Persist & Broadcast WS
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/modularBot/BacktestEngine.ts
+ * Phase 5 — Historical Backtesting & Parameter Optimization Engine.
+ * Strictly reuses StrategyController plugins without modifying core code.
+ * Enforces causal bar-by-bar candle slicing (zero look-ahead bias).
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/routes/modularBot.ts
+ * REST API Endpoints for DIMONEX MODULAR_STRATEGY_BOT:
+ * - Strategy Plugin Registry listing
+ * - Config v1.0 Validation
+ * - Bot CRUD, Start/Pause/Resume/Stop/Emergency-Stop
+ * - Explicit PAPER -> LIVE Promotion Confirmation
+ * - Historical Backtesting & Parameter Optimization
  */
 /**
  * @license

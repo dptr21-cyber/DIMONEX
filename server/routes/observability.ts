@@ -15,6 +15,7 @@ import { engineTelemetry } from '../engine/EngineTelemetry.js';
 import { postgresStore } from '../db/postgresStore.js';
 import { redisClient } from '../db/redisClient.js';
 import { marketWsService } from '../websocket/MarketDataWs.js';
+import { requireAdmin } from './auth.js';
 
 export const observabilityRouter = Router();
 
@@ -181,8 +182,8 @@ dimonex_pg_rows_persisted_total ${pgSummary.totalRowsPersisted}
   res.send(metrics);
 });
 
-// Explicit Ledger Invariant Verification API
-observabilityRouter.get('/api/ledger/verify-invariants', (_req, res) => {
+// Explicit Ledger Invariant Verification API (Admin-only)
+observabilityRouter.get('/api/ledger/verify-invariants', requireAdmin, (_req, res) => {
   const check = LedgerService.verifyGlobalInvariants();
   res.json(check);
 });

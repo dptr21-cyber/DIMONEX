@@ -258,6 +258,17 @@ export class MarketDataWebSocketService {
     this.depthInterval.unref?.();
   }
 
+  public shutdown(): void {
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
+    }
+    if (this.depthInterval) {
+      clearInterval(this.depthInterval);
+      this.depthInterval = null;
+    }
+  }
+
   private broadcastPeriodicDepth() {
     if (this.clients.size === 0) return;
 

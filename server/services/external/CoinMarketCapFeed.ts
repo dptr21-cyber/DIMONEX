@@ -34,7 +34,7 @@ export class CoinMarketCapFeed implements ExternalMarketDataProvider {
     avgLatencyMs: 0
   };
 
-  private apiKey: string = process.env.CMC_API_KEY || 'e16a28cafc354543ab8369dedc2a58c0';
+  private apiKey: string = (process.env.CMC_API_KEY || '').trim();
 
   constructor() {
     // Initial baseline state before first network fetch completes
@@ -171,8 +171,12 @@ export class CoinMarketCapFeed implements ExternalMarketDataProvider {
     const now = Date.now();
     const startTime = now;
 
-    // Check local or shared CoinMarketCap rate-limit cooldown
-    if (now < this.isRateLimitedUntil || fxConversionService.isCmcQuotaExhausted(now)) {
+    // If CMC_API_KEY is not configured or rate-limited, use live exchange/fallback feeds cleanly
+    if (!this.apiKey || now < this.isRateLimitedUntil || fxConversionService.isCmcQuotaExhausted(now)) {
+      if (!this.apiKey && !this.hasLoggedQuotaError) {
+        this.hasLoggedQuotaError = true;
+        this.metrics.lastError = 'CMC_API_KEY not configured; using Binance/Bybit/CoinGecko fallback feeds';
+      }
       await this.fetchFallbackQuotes();
       return;
     }
