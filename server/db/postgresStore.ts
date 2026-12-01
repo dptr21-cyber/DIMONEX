@@ -31,6 +31,9 @@ class PostgresStoreManager {
   private flushTimer: NodeJS.Timeout | null = null;
   private isFlushingBatch = false;
   private snapshotLocks: Map<string, Promise<boolean>> = new Map();
+  private pendingSnapshots: Map<string, { jsonPayload: string; updatedAt: number }> = new Map();
+  private activeSnapshotWrites: Set<string> = new Set();
+  private isShuttingDown = false;
 
   private pendingOrders: Map<string, Order> = new Map();
   private pendingTrades: Map<string, Trade> = new Map();
@@ -57,6 +60,21 @@ class PostgresStoreManager {
 
     this.enabled = true;
     const maxPool = Math.max(5, parseInt(process.env.POSTGRES_POOL_MAX || '25', 10) || 25);
+    const connectTimeoutMs = Math.max(
+      10_000,
+      parseInt(process.env.POSTGRES_CONNECT_TIMEOUT_MS || '20000', 10) || 20_000
+    );
+    const basePoolConfig = {
+      max: maxPool,
+      idleTimeoutMillis: 60_000,
+      connectionTimeoutMillis: connectTimeoutMs,
+      statement_timeout: 30_000,
+      query_timeout: 30_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
+      allowExitOnIdle: true,
+      ssl: process.env.POSTGRES_SSL === 'true' ? { rejectUnauthorized: false } : false,
+    };
 
     try {
       if (host) {
@@ -66,18 +84,12 @@ class PostgresStoreManager {
           database: process.env.POSTGRES_DB || 'dimonex',
           user: process.env.POSTGRES_USER || 'dimonex',
           password: process.env.POSTGRES_PASSWORD || '',
-          max: maxPool,
-          idleTimeoutMillis: 30_000,
-          connectionTimeoutMillis: 5_000,
-          ssl: process.env.POSTGRES_SSL === 'true' ? { rejectUnauthorized: false } : false,
+          ...basePoolConfig,
         });
       } else {
         this.pool = new Pool({
           connectionString: databaseUrl,
-          max: maxPool,
-          idleTimeoutMillis: 30_000,
-          connectionTimeoutMillis: 5_000,
-          ssl: process.env.POSTGRES_SSL === 'true' ? { rejectUnauthorized: false } : false,
+          ...basePoolConfig,
         });
       }
 
@@ -534,6 +546,15 @@ class PostgresStoreManager {
     } catch (err: any) {
       try { await client.query('ROLLBACK'); } catch {}
       this.lastError = err?.message || 'Batch commit error';
+      const isTransient = this.isTransientPgError(err);
+      if (isTransient) {
+        for (const o of ordersBatch) if (!this.pendingOrders.has(o.id)) this.pendingOrders.set(o.id, o);
+        for (const t of tradesBatch) if (!this.pendingTrades.has(t.id)) this.pendingTrades.set(t.id, t);
+        for (const a of accountsBatch) if (!this.pendingAccounts.has(a.id)) this.pendingAccounts.set(a.id, a);
+        for (const e of entriesBatch) if (!this.pendingLedgerEntries.has(e.id)) this.pendingLedgerEntries.set(e.id, e);
+        for (const j of journalsBatch) if (!this.pendingJournals.has(j.id)) this.pendingJournals.set(j.id, j);
+        for (const l of auditLogsBatch) if (!this.pendingAuditLogs.has(l.id)) this.pendingAuditLogs.set(l.id, l);
+      }
       console.error('[DIMONEX PostgreSQL] Batch commit gagal:', this.lastError);
     } finally {
       client.release();
@@ -541,30 +562,86 @@ class PostgresStoreManager {
     }
   }
 
+  private isTransientPgError(err: any): boolean {
+    const msg = String(err?.message || '').toLowerCase();
+    const code = String(err?.code || '');
+    return (
+      msg.includes('timeout') ||
+      msg.includes('terminated') ||
+      msg.includes('econnreset') ||
+      msg.includes('econnrefused') ||
+      msg.includes('epipe') ||
+      code === '57P01' ||
+      code === '08006' ||
+      code === '08003' ||
+      code === 'ETIMEDOUT' ||
+      code === 'ECONNRESET'
+    );
+  }
+
   public async saveSnapshot(key: string, jsonPayload: string, updatedAt = Date.now()): Promise<boolean> {
-    if (!this.pool || !this.ready) return false;
+    if (!this.pool || !this.ready || this.isShuttingDown) return false;
 
-    const prevLock = this.snapshotLocks.get(key) || Promise.resolve(true);
-    const nextOp = prevLock.then(async () => {
+    // Coalesce concurrent snapshot writes per key so only the latest payload is persisted
+    this.pendingSnapshots.set(key, { jsonPayload, updatedAt });
+    if (this.activeSnapshotWrites.has(key)) {
+      return this.snapshotLocks.get(key) || Promise.resolve(true);
+    }
+
+    this.activeSnapshotWrites.add(key);
+    const runLoop = (async (): Promise<boolean> => {
+      let lastOk = true;
       try {
-        await this.pool!.query(
-          `INSERT INTO dimonex_snapshots (key, payload, updated_at)
-           VALUES ($1, $2::jsonb, $3)
-           ON CONFLICT (key) DO UPDATE SET
-             payload = EXCLUDED.payload,
-             updated_at = EXCLUDED.updated_at`,
-          [key, jsonPayload, updatedAt]
-        );
-        return true;
-      } catch (err: any) {
-        this.lastError = err?.message || 'Snapshot save failed';
-        console.error(`[DIMONEX PostgreSQL] Gagal menyimpan snapshot ${key}:`, this.lastError);
-        return false;
-      }
-    });
+        while (this.pendingSnapshots.has(key)) {
+          if (!this.pool || !this.ready || this.isShuttingDown) {
+            this.pendingSnapshots.delete(key);
+            return false;
+          }
+          const latest = this.pendingSnapshots.get(key)!;
+          this.pendingSnapshots.delete(key);
 
-    this.snapshotLocks.set(key, nextOp);
-    return nextOp;
+          let attempt = 0;
+          let saved = false;
+          let lastErrMsg = 'Snapshot save failed';
+
+          while (attempt < 3 && !saved) {
+            attempt++;
+            try {
+              await this.pool.query(
+                `INSERT INTO dimonex_snapshots (key, payload, updated_at)
+                 VALUES ($1, $2::jsonb, $3)
+                 ON CONFLICT (key) DO UPDATE SET
+                   payload = EXCLUDED.payload,
+                   updated_at = EXCLUDED.updated_at`,
+                [key, latest.jsonPayload, latest.updatedAt]
+              );
+              saved = true;
+            } catch (err: any) {
+              lastErrMsg = err?.message || 'Snapshot save failed';
+              if (attempt < 3 && !this.isShuttingDown && this.isTransientPgError(err)) {
+                await new Promise(r => setTimeout(r, attempt * 400));
+                continue;
+              }
+              break;
+            }
+          }
+
+          if (!saved) {
+            this.lastError = lastErrMsg;
+            console.error(`[DIMONEX PostgreSQL] Gagal menyimpan snapshot ${key}:`, this.lastError);
+            lastOk = false;
+          } else {
+            lastOk = true;
+          }
+        }
+        return lastOk;
+      } finally {
+        this.activeSnapshotWrites.delete(key);
+      }
+    })();
+
+    this.snapshotLocks.set(key, runLoop);
+    return runLoop;
   }
 
   public async loadSnapshot<T = any>(key: string): Promise<PostgresSnapshotRow<T> | null> {
@@ -743,6 +820,7 @@ class PostgresStoreManager {
   }
 
   public async shutdown(): Promise<void> {
+    this.isShuttingDown = true;
     if (this.flushTimer) {
       clearInterval(this.flushTimer);
       this.flushTimer = null;

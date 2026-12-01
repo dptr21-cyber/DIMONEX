@@ -312,12 +312,17 @@ export async function startServer() {
       ]);
     } catch {}
     try {
+      for (const client of wss.clients) {
+        try { client.terminate(); } catch {}
+      }
       wss.close();
     } catch {}
     try {
       server.close(() => {
+        clearTimeout(forceExitTimer);
         process.exit(0);
       });
+      (server as any).closeAllConnections?.();
     } catch {
       process.exit(0);
     }

@@ -281,6 +281,7 @@ class DatabaseStore {
   private isDirty = false;
   private isHydrating = false;
   public lastSavedAt = 0;
+  private lastFlushedAt = 0;
 
   // O(1) Rolling 24h Trade Window Cache per Pair
   private trades24hWindow: Map<string, Trade[]> = new Map();
@@ -983,6 +984,11 @@ class DatabaseStore {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
+    const now = Date.now();
+    if (now - this.lastFlushedAt < 1500) {
+      return;
+    }
+    this.lastFlushedAt = now;
     this.writeDiskSnapshotSync();
   }
 
@@ -1781,10 +1787,12 @@ class DatabaseStore {
 
   public saveToDisk(): boolean {
     // When PostgreSQL is active in production, avoid blocking the Node.js event loop
-    // on synchronous JSON stringify/disk writes for routine operations; flush asynchronously.
+    // on synchronous JSON stringify/disk writes for routine operations; coalesce async saves.
     if (postgresStore.isReady()) {
       this.scheduleSave();
-      void this.saveToDiskAsync();
+      if (!this.isSaving && Date.now() - this.lastSavedAt >= 3_000) {
+        void this.saveToDiskAsync();
+      }
       return true;
     }
     return this.writeDiskSnapshotSync();

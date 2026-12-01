@@ -82,6 +82,8 @@ const botIntervals: Map<string, NodeJS.Timeout> = new Map();
 let saveBotsTimer: NodeJS.Timeout | null = null;
 let isBotsDirty = false;
 let isSavingBotsAsync = false;
+let lastBotsFlushedAt = 0;
+let lastBotsAsyncSavedAt = 0;
 
 function fastBotStringify(obj: unknown): string {
   try {
@@ -132,7 +134,7 @@ export function scheduleSaveBots() {
   saveBotsTimer = setTimeout(() => {
     saveBotsTimer = null;
     void saveBotsToDiskAsync();
-  }, 15_000);
+  }, 18_000);
   if (typeof saveBotsTimer.unref === 'function') {
     saveBotsTimer.unref();
   }
@@ -142,6 +144,7 @@ export async function saveBotsToDiskAsync() {
   if (isSavingBotsAsync) return;
   isSavingBotsAsync = true;
   isBotsDirty = false;
+  lastBotsAsyncSavedAt = Date.now();
   try {
     const { jsonStr, targetFiles } = prepareBotsSnapshotPayload();
     if (postgresStore.isReady()) {
@@ -179,6 +182,11 @@ export function flushBotsSync() {
     clearTimeout(saveBotsTimer);
     saveBotsTimer = null;
   }
+  const now = Date.now();
+  if (now - lastBotsFlushedAt < 1500) {
+    return;
+  }
+  lastBotsFlushedAt = now;
   try {
     isBotsDirty = false;
     const { jsonStr, targetFiles } = prepareBotsSnapshotPayload();
@@ -205,7 +213,9 @@ export function flushBotsSync() {
 export function saveBotsToDisk() {
   if (postgresStore.isReady()) {
     scheduleSaveBots();
-    void saveBotsToDiskAsync();
+    if (!isSavingBotsAsync && Date.now() - lastBotsAsyncSavedAt >= 3_000) {
+      void saveBotsToDiskAsync();
+    }
     return;
   }
   flushBotsSync();

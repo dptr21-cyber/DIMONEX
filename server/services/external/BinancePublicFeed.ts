@@ -28,6 +28,7 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
   private reconnectAttempts = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingInterval: NodeJS.Timeout | null = null;
+  private maxLifetimeTimer: NodeJS.Timeout | null = null;
   private primaryUrl = 'wss://stream.binance.com:9443/ws';
   private fallbackUrl = 'wss://data-stream.binance.vision/ws';
   private useFallback = false;
@@ -99,11 +100,22 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
         this.metrics.lastHeartbeat = Date.now();
         this.sendSubscriptions();
         this.startHeartbeat();
+        this.schedule24hRefresh();
         void this.bootstrapUsdtIdrSnapshot(true);
       });
 
       this.ws.on('message', (data: WebSocket.Data) => {
         this.handleMessage(data);
+      });
+
+      // Binance WS sends ping frames every 20s-3m; reply promptly with identical payload in pong frame
+      this.ws.on('ping', (payload: Buffer) => {
+        this.metrics.lastHeartbeat = Date.now();
+        try {
+          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.ws.pong(payload);
+          }
+        } catch {}
       });
 
       this.ws.on('pong', () => {
@@ -204,10 +216,25 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
     return this.getTick('USDTIDR');
   }
 
+  private schedule24hRefresh() {
+    if (this.maxLifetimeTimer) clearTimeout(this.maxLifetimeTimer);
+    // Binance Spot WS connections have a 24-hour hard lifetime; reconnect cleanly at 23.5 hours
+    this.maxLifetimeTimer = setTimeout(() => {
+      if (!this.intentionalDisconnect) {
+        void this.reconnect();
+      }
+    }, 23.5 * 60 * 60 * 1000);
+    this.maxLifetimeTimer.unref?.();
+  }
+
   private cleanupSocket() {
     if (this.pingInterval) {
       clearInterval(this.pingInterval);
       this.pingInterval = null;
+    }
+    if (this.maxLifetimeTimer) {
+      clearTimeout(this.maxLifetimeTimer);
+      this.maxLifetimeTimer = null;
     }
     if (this.ws) {
       this.ws.removeAllListeners();
@@ -317,25 +344,40 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
     const streams: string[] = [];
     for (const sym of targetSymbols) {
       const lower = sym.toLowerCase();
-      streams.push(`${lower}@trade`);
-      streams.push(`${lower}@bookTicker`);
       if (this.pinnedSymbols.has(sym)) {
+        // USDTIDR is low-frequency on trades/bookTicker; depth5@1000ms guarantees 1s live WS bid/ask ticks
+        streams.push(`${lower}@depth5@1000ms`);
+        streams.push(`${lower}@bookTicker`);
+        streams.push(`${lower}@ticker`);
+        streams.push(`${lower}@aggTrade`);
         streams.push(`${lower}@miniTicker`);
+      } else {
+        streams.push(`${lower}@trade`);
+        streams.push(`${lower}@bookTicker`);
       }
     }
 
-    // Binance recommends <= 200 streams per connection; chunk at 80 streams per payload
+    // Binance Spot WS allows max 10 incoming messages/sec; chunk cleanly & pace batches >1
     const chunkSize = 80;
-    for (let i = 0; i < streams.length; i += chunkSize) {
-      const batch = streams.slice(i, i + chunkSize);
-      const payload = {
-        method,
-        params: batch,
-        id: Date.now() + i
+    const totalChunks = Math.ceil(streams.length / chunkSize);
+    for (let c = 0; c < totalChunks; c++) {
+      const batch = streams.slice(c * chunkSize, (c + 1) * chunkSize);
+      const sendBatch = () => {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        const payload = {
+          method,
+          params: batch,
+          id: Date.now() + c
+        };
+        try {
+          this.ws.send(JSON.stringify(payload));
+        } catch (_) {}
       };
-      try {
-        this.ws.send(JSON.stringify(payload));
-      } catch (_) {}
+      if (c === 0) {
+        sendBatch();
+      } else {
+        setTimeout(sendBatch, c * 150);
+      }
     }
   }
 
@@ -345,13 +387,45 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
 
   private handleMessage(data: WebSocket.Data) {
     try {
-      const msg = JSON.parse(data.toString());
+      const raw = JSON.parse(data.toString());
       this.metrics.messagesReceived++;
       const now = Date.now();
       this.metrics.lastMessageTimestamp = now;
 
+      // Support both Raw (/ws) and Combined (/stream?streams=...) payloads
+      const streamName: string = typeof raw?.stream === 'string' ? raw.stream : '';
+      const msg = raw?.stream && raw?.data ? raw.data : raw;
+      const streamSymbol = streamName ? streamName.split('@')[0].toUpperCase() : '';
+
+      // Handle Partial Book Depth event (e.g. usdtidr@depth5@1000ms): { lastUpdateId, bids: [[p,q],...], asks: [[p,q],...] }
+      if (Array.isArray(msg?.bids) && Array.isArray(msg?.asks) && msg.bids.length > 0 && msg.asks.length > 0) {
+        const symbol = (msg.s || streamSymbol || 'USDTIDR').toUpperCase();
+        const bestBid = parseFloat(msg.bids[0][0]);
+        const bestAsk = parseFloat(msg.asks[0][0]);
+        const isSpreadSane = symbol !== 'USDTIDR' || (bestBid > 0 && (bestAsk - bestBid) / bestBid <= 0.10 && bestBid >= 1000 && bestAsk <= 100000);
+        const isBookValid = bestBid > 0 && bestAsk >= bestBid && isSpreadSane;
+        if (isBookValid) {
+          const mid = parseFloat(((bestBid + bestAsk) / 2).toFixed(2));
+          const tick: ExternalPriceTick = {
+            provider: 'binance',
+            symbol,
+            lastPrice: mid,
+            bestBid,
+            bestAsk,
+            exchangeTimestamp: now,
+            receivedAt: now,
+            latencyMs: 15,
+            isFresh: true,
+            isValid: true,
+          };
+          this.ticks.set(symbol, tick);
+          this.emitTick(tick);
+        }
+        return;
+      }
+
       // Handle bookTicker event: { u: 400900217, s: "BNBUSDT", b: "25.35190000", B: "31.21000000", a: "25.36520000", A: "40.66000000" }
-      if (msg.s && msg.b && msg.a) {
+      if (msg.s && msg.b && msg.a && !msg.e) {
         const symbol = msg.s.toUpperCase();
         const bestBid = parseFloat(msg.b);
         const bestAsk = parseFloat(msg.a);
@@ -381,8 +455,8 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
         return;
       }
 
-      // Handle trade event: { e: "trade", E: 123456789, s: "BNBUSDT", t: 12345, p: "0.001", q: "100", T: 123456785, m: true, M: true }
-      if (msg.e === 'trade' && msg.s && msg.p) {
+      // Handle trade & aggTrade events: { e: "trade" | "aggTrade", E, s, p, T }
+      if ((msg.e === 'trade' || msg.e === 'aggTrade') && msg.s && msg.p) {
         const symbol = msg.s.toUpperCase();
         const lastPrice = parseFloat(msg.p);
         const exchangeTime = Number(msg.T || msg.E || now);
@@ -401,8 +475,42 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
           isFresh: true,
           isValid: lastPrice > 0
         };
-        this.ticks.set(symbol, tick);
-        if (tick.isValid) this.emitTick(tick);
+        if (tick.isValid) {
+          this.ticks.set(symbol, tick);
+          this.emitTick(tick);
+        }
+        return;
+      }
+
+      // Handle 24hrTicker event: { e: "24hrTicker", E, s, c, b, a }
+      if (msg.e === '24hrTicker' && msg.s) {
+        const symbol = msg.s.toUpperCase();
+        const closePrice = parseFloat(msg.c);
+        const bestBid = parseFloat(msg.b);
+        const bestAsk = parseFloat(msg.a);
+        const exchangeTime = Number(msg.E || now);
+        const hasValidBook = bestBid > 0 && bestAsk >= bestBid &&
+          (symbol !== 'USDTIDR' || ((bestAsk - bestBid) / bestBid <= 0.10 && bestBid >= 1000 && bestAsk <= 100000));
+        const effectivePrice = (symbol === 'USDTIDR' && hasValidBook)
+          ? parseFloat(((bestBid + bestAsk) / 2).toFixed(2))
+          : closePrice;
+
+        if (effectivePrice > 0) {
+          const tick: ExternalPriceTick = {
+            provider: 'binance',
+            symbol,
+            lastPrice: effectivePrice,
+            bestBid: hasValidBook ? bestBid : effectivePrice,
+            bestAsk: hasValidBook ? bestAsk : effectivePrice,
+            exchangeTimestamp: exchangeTime,
+            receivedAt: now,
+            latencyMs: Math.max(0, now - exchangeTime),
+            isFresh: true,
+            isValid: true,
+          };
+          this.ticks.set(symbol, tick);
+          this.emitTick(tick);
+        }
         return;
       }
 
@@ -429,8 +537,10 @@ export class BinancePublicFeed implements ExternalMarketDataProvider {
           isFresh: true,
           isValid: effectivePrice > 0
         };
-        this.ticks.set(symbol, tick);
-        if (tick.isValid) this.emitTick(tick);
+        if (tick.isValid) {
+          this.ticks.set(symbol, tick);
+          this.emitTick(tick);
+        }
       }
     } catch (_) {}
   }

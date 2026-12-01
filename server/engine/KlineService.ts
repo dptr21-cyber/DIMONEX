@@ -66,6 +66,7 @@ export class KlineService {
   private saveTimer: NodeJS.Timeout | null = null;
   private isDirty = false;
   private isSavingAsync = false;
+  private lastAsyncSavedAt = 0;
 
   constructor() {
     const loaded = this.loadFromDisk();
@@ -121,7 +122,7 @@ export class KlineService {
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       void this.saveToDiskAsync();
-    }, 15_000);
+    }, 21_000);
     if (typeof this.saveTimer.unref === 'function') {
       this.saveTimer.unref();
     }
@@ -159,6 +160,7 @@ export class KlineService {
     if (this.isSavingAsync) return false;
     this.isSavingAsync = true;
     this.isDirty = false;
+    this.lastAsyncSavedAt = Date.now();
     try {
       const jsonStr = this.fastStringify(this.buildPayloadObject());
       if (postgresStore.isReady()) {
@@ -197,7 +199,9 @@ export class KlineService {
   public saveToDisk(): boolean {
     if (postgresStore.isReady()) {
       this.scheduleSave();
-      void this.saveToDiskAsync();
+      if (!this.isSavingAsync && Date.now() - this.lastAsyncSavedAt >= 3_000) {
+        void this.saveToDiskAsync();
+      }
       return true;
     }
     try {
