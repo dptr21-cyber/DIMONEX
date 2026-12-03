@@ -1113,6 +1113,17 @@ var init_database = __esm({
         this.tradingPairs = /* @__PURE__ */ new Map();
         this.ordersByUser = /* @__PURE__ */ new Map();
         this.openOrderIds = /* @__PURE__ */ new Set();
+        this.openOrderIdsByPair = /* @__PURE__ */ new Map();
+        this.openOrderIdsByUser = /* @__PURE__ */ new Map();
+        this.botClientOrderIds = /* @__PURE__ */ new Set();
+        this.recentOrders180s = [];
+        this.ordersVersion = 0;
+        this.botsVersion = 0;
+        this.topBotClientOrdersSorted = [];
+        this.topBotClientOrdersPending = [];
+        this.topBotClientOrdersDirty = false;
+        this.topBotClientOrdersTrackedIds = /* @__PURE__ */ new Set();
+        this.lastRecentPruneAt = 0;
         this.trades = [];
         this.fiatTransactions = /* @__PURE__ */ new Map();
         this.cryptoTransactions = /* @__PURE__ */ new Map();
@@ -1192,29 +1203,94 @@ var init_database = __esm({
           }
         });
         this.orders = new TrackedMap({
-          onWrite: (id, order) => {
+          onWrite: (id, order, prev) => {
+            this.ordersVersion++;
             let userSet = this.ordersByUser.get(order.userId);
             if (!userSet) {
               userSet = /* @__PURE__ */ new Set();
               this.ordersByUser.set(order.userId, userSet);
             }
             userSet.add(id);
-            if (order.status === "NEW" || order.status === "PARTIALLY_FILLED") {
+            const isOpen = order.status === "NEW" || order.status === "PARTIALLY_FILLED";
+            if (isOpen) {
               this.openOrderIds.add(id);
+              let pairOpen = this.openOrderIdsByPair.get(order.pairId);
+              if (!pairOpen) {
+                pairOpen = /* @__PURE__ */ new Set();
+                this.openOrderIdsByPair.set(order.pairId, pairOpen);
+              }
+              pairOpen.add(id);
+              let userOpen = this.openOrderIdsByUser.get(order.userId);
+              if (!userOpen) {
+                userOpen = /* @__PURE__ */ new Set();
+                this.openOrderIdsByUser.set(order.userId, userOpen);
+              }
+              userOpen.add(id);
             } else {
               this.openOrderIds.delete(id);
+              this.openOrderIdsByPair.get(order.pairId)?.delete(id);
+              const uOpen = this.openOrderIdsByUser.get(order.userId);
+              if (uOpen) {
+                uOpen.delete(id);
+                if (uOpen.size === 0) this.openOrderIdsByUser.delete(order.userId);
+              }
+            }
+            if (order.clientOrderId && order.clientOrderId.startsWith("bot-")) {
+              this.botClientOrderIds.add(id);
+              if (!this.topBotClientOrdersDirty) {
+                this.topBotClientOrdersPending.push(order);
+                this.topBotClientOrdersTrackedIds.add(id);
+                if (this.topBotClientOrdersPending.length > 1e3) {
+                  this.compactTopBotClientOrdersCache(500);
+                }
+              }
+            } else if (prev?.clientOrderId?.startsWith("bot-")) {
+              this.botClientOrderIds.delete(id);
+              if (this.topBotClientOrdersTrackedIds.has(id)) {
+                this.topBotClientOrdersDirty = true;
+              }
+            }
+            if (!prev) {
+              const now = Date.now();
+              if (order.createdAt >= now - 2e5) {
+                this.recentOrders180s.push({ pairId: order.pairId, createdAt: order.createdAt });
+                if (this.recentOrders180s.length > 1e4 && now - this.lastRecentPruneAt > 5e3) {
+                  this.lastRecentPruneAt = now;
+                  const cutoff = now - 19e4;
+                  this.recentOrders180s = this.recentOrders180s.filter((r) => r.createdAt >= cutoff);
+                }
+              }
             }
             if (!this.isHydrating) {
               postgresStore.enqueueOrder(order);
             }
           },
           onRemove: (id, prev) => {
+            this.ordersVersion++;
             this.ordersByUser.get(prev.userId)?.delete(id);
             this.openOrderIds.delete(id);
+            this.openOrderIdsByPair.get(prev.pairId)?.delete(id);
+            const uOpen = this.openOrderIdsByUser.get(prev.userId);
+            if (uOpen) {
+              uOpen.delete(id);
+              if (uOpen.size === 0) this.openOrderIdsByUser.delete(prev.userId);
+            }
+            if (this.botClientOrderIds.delete(id) && this.topBotClientOrdersTrackedIds.has(id)) {
+              this.topBotClientOrdersDirty = true;
+            }
           },
           onClear: () => {
+            this.ordersVersion++;
             this.ordersByUser.clear();
             this.openOrderIds.clear();
+            this.openOrderIdsByPair.clear();
+            this.openOrderIdsByUser.clear();
+            this.botClientOrderIds.clear();
+            this.recentOrders180s = [];
+            this.topBotClientOrdersSorted = [];
+            this.topBotClientOrdersPending = [];
+            this.topBotClientOrdersTrackedIds.clear();
+            this.topBotClientOrdersDirty = false;
           }
         });
         this.futuresPositions = new TrackedMap({
@@ -1772,12 +1848,19 @@ var init_database = __esm({
         for (const asset of this.assets.values()) {
           if (asset.symbol) set.add(asset.symbol.toUpperCase());
         }
-        for (const sym of this.deletedAssetSymbols) {
-          const hasPair = Array.from(this.tradingPairs.values()).some(
-            (p) => p.baseCurrency.toUpperCase() === sym || p.quoteCurrency.toUpperCase() === sym
-          );
-          if (!hasPair && sym !== "IDR") {
-            set.delete(sym);
+        if (this.deletedAssetSymbols.size > 0) {
+          for (const sym of this.deletedAssetSymbols) {
+            if (sym === "IDR") continue;
+            let hasPair = false;
+            for (const p of this.tradingPairs.values()) {
+              if (p.baseCurrency.toUpperCase() === sym || p.quoteCurrency.toUpperCase() === sym) {
+                hasPair = true;
+                break;
+              }
+            }
+            if (!hasPair) {
+              set.delete(sym);
+            }
           }
         }
         return Array.from(set);
@@ -1785,10 +1868,13 @@ var init_database = __esm({
       getUserAccounts(userId) {
         const result = [];
         const currencies = this.getAllCurrencies();
+        const currencySet = new Set(currencies);
+        const prefix = `${userId}:`;
         for (const key of this.accountIndex.keys()) {
-          if (key.startsWith(`${userId}:`)) {
-            const curr = key.split(":")[1];
-            if (curr && !currencies.includes(curr)) {
+          if (key.startsWith(prefix)) {
+            const curr = key.slice(prefix.length);
+            if (curr && !currencySet.has(curr)) {
+              currencySet.add(curr);
               currencies.push(curr);
             }
           }
@@ -1797,6 +1883,108 @@ var init_database = __esm({
           result.push(this.createOrGetAccount(userId, curr));
         }
         return result;
+      }
+      compactTopBotClientOrdersCache(keepCount = 500) {
+        const dedup = /* @__PURE__ */ new Map();
+        for (let i = 0; i < this.topBotClientOrdersSorted.length; i++) {
+          const o = this.topBotClientOrdersSorted[i];
+          dedup.set(o.id, o);
+        }
+        for (let i = 0; i < this.topBotClientOrdersPending.length; i++) {
+          const o = this.topBotClientOrdersPending[i];
+          dedup.set(o.id, o);
+        }
+        const merged = Array.from(dedup.values());
+        merged.sort((a, b) => b.createdAt - a.createdAt);
+        if (merged.length > keepCount) {
+          merged.length = keepCount;
+        }
+        this.topBotClientOrdersSorted = merged;
+        this.topBotClientOrdersPending = [];
+        this.topBotClientOrdersTrackedIds.clear();
+        for (let i = 0; i < merged.length; i++) {
+          this.topBotClientOrdersTrackedIds.add(merged[i].id);
+        }
+      }
+      getTopBotClientOrders(limit = 200) {
+        if (this.botClientOrderIds.size === 0) return [];
+        const cacheCapacity = Math.max(500, limit);
+        if (this.topBotClientOrdersDirty || limit > 500) {
+          const all = [];
+          for (const id of this.botClientOrderIds) {
+            const o = this.orders.get(id);
+            if (o) all.push(o);
+          }
+          all.sort((a, b) => b.createdAt - a.createdAt);
+          if (limit <= 500) {
+            this.topBotClientOrdersSorted = all.slice(0, cacheCapacity);
+            this.topBotClientOrdersPending = [];
+            this.topBotClientOrdersTrackedIds.clear();
+            for (const o of this.topBotClientOrdersSorted) {
+              this.topBotClientOrdersTrackedIds.add(o.id);
+            }
+            this.topBotClientOrdersDirty = false;
+          }
+          return all.slice(0, limit);
+        }
+        if (this.topBotClientOrdersPending.length > 0) {
+          this.compactTopBotClientOrdersCache(cacheCapacity);
+        }
+        return this.topBotClientOrdersSorted.slice(0, limit);
+      }
+      getOpenOrderCount(pairFilter = "ALL") {
+        if (!pairFilter || pairFilter === "ALL") {
+          return this.openOrderIds.size;
+        }
+        return this.openOrderIdsByPair.get(pairFilter)?.size || 0;
+      }
+      getOpenOrderIdsByPair(pairId) {
+        return this.openOrderIdsByPair.get(pairId);
+      }
+      getOpenOrderIdsByUser(userId) {
+        return this.openOrderIdsByUser.get(userId);
+      }
+      reconcileOpenOrderIndexes() {
+        this.ordersByUser.clear();
+        this.openOrderIds.clear();
+        this.openOrderIdsByPair.clear();
+        this.openOrderIdsByUser.clear();
+        this.botClientOrderIds.clear();
+        this.topBotClientOrdersSorted = [];
+        this.topBotClientOrdersPending = [];
+        this.topBotClientOrdersTrackedIds.clear();
+        this.topBotClientOrdersDirty = true;
+        for (const [id, order] of this.orders.entries()) {
+          let userSet = this.ordersByUser.get(order.userId);
+          if (!userSet) {
+            userSet = /* @__PURE__ */ new Set();
+            this.ordersByUser.set(order.userId, userSet);
+          }
+          userSet.add(id);
+          if (order.status === "NEW" || order.status === "PARTIALLY_FILLED") {
+            this.openOrderIds.add(id);
+            let pairOpen = this.openOrderIdsByPair.get(order.pairId);
+            if (!pairOpen) {
+              pairOpen = /* @__PURE__ */ new Set();
+              this.openOrderIdsByPair.set(order.pairId, pairOpen);
+            }
+            pairOpen.add(id);
+            let userOpen = this.openOrderIdsByUser.get(order.userId);
+            if (!userOpen) {
+              userOpen = /* @__PURE__ */ new Set();
+              this.openOrderIdsByUser.set(order.userId, userOpen);
+            }
+            userOpen.add(id);
+          }
+          if (order.clientOrderId && order.clientOrderId.startsWith("bot-")) {
+            this.botClientOrderIds.add(id);
+          }
+        }
+        return {
+          totalOrders: this.orders.size,
+          openOrders: this.openOrderIds.size,
+          pairsWithOpenOrders: this.openOrderIdsByPair.size
+        };
       }
       getUserOrders(userId) {
         const ids = this.ordersByUser.get(userId);
@@ -1811,10 +1999,9 @@ var init_database = __esm({
       getUserOpenOrders(userId, includeMMBotOrders = false) {
         const list = [];
         if (!includeMMBotOrders) {
-          const ids = this.ordersByUser.get(userId);
+          const ids = this.openOrderIdsByUser.get(userId);
           if (!ids || ids.size === 0) return [];
           for (const id of ids) {
-            if (!this.openOrderIds.has(id)) continue;
             const o = this.orders.get(id);
             if (o && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")) {
               list.push(o);
@@ -10074,9 +10261,12 @@ var EngineTelemetryCollector = class {
     this.isHydrated = false;
     // Incremental trade scanner state for exact fee totals
     this.lastScannedTradeCount = 0;
+    this.lastTradesArrayRef = null;
     this.cumulativeMakerFeesIdr = 0;
     this.cumulativeTakerFeesIdr = 0;
     this.perPairStats = /* @__PURE__ */ new Map();
+    // Short-lived state-versioned snapshot cache to avoid redundant sorting/series assembly under concurrent polls
+    this.snapshotCache = /* @__PURE__ */ new Map();
   }
   floorSecond(tsMs) {
     return Math.floor(tsMs / 1e3) * 1e3;
@@ -10109,16 +10299,6 @@ var EngineTelemetryCollector = class {
       }
     }
   }
-  tradeAmountToIdr(pairId, quoteUnitsStr) {
-    const pair = db.tradingPairs.get(pairId);
-    const quoteDec = pair ? pair.quoteDecimals : pairId.endsWith("-USDT") ? 6 : 2;
-    const quoteAmount = Number(BigInt(quoteUnitsStr || "0")) / 10 ** quoteDec;
-    if (pair?.quoteCurrency === "USDT" || pairId.endsWith("-USDT")) {
-      const fxRate = fxConversionService.getCurrentRate()?.rate || 16350;
-      return quoteAmount * fxRate;
-    }
-    return quoteAmount;
-  }
   /**
    * Synchronize historical trades incrementally so Total Fee Generation
    * always matches 100% of db.trades ledger settlements without double counting.
@@ -10127,7 +10307,9 @@ var EngineTelemetryCollector = class {
     if (!this.isHydrated) {
       this.isHydrated = true;
       const cutoff2 = Date.now() - this.MAX_RETENTION_SEC * 1e3;
-      for (const order of db.orders.values()) {
+      const recent = db.recentOrders180s;
+      for (let i = 0; i < recent.length; i++) {
+        const order = recent[i];
         if (order.createdAt >= cutoff2) {
           const sec = this.floorSecond(order.createdAt);
           this.getOrCreateBucket(this.buckets, sec).ordersPlaced += 1;
@@ -10140,21 +10322,41 @@ var EngineTelemetryCollector = class {
         }
       }
     }
-    if (db.trades.length < this.lastScannedTradeCount) {
+    if (this.lastTradesArrayRef !== null && db.trades !== this.lastTradesArrayRef || db.trades.length < this.lastScannedTradeCount) {
       this.lastScannedTradeCount = 0;
       this.cumulativeMakerFeesIdr = 0;
       this.cumulativeTakerFeesIdr = 0;
       this.perPairStats.clear();
     }
+    this.lastTradesArrayRef = db.trades;
+    if (this.lastScannedTradeCount >= db.trades.length) {
+      return;
+    }
     const now = Date.now();
     const cutoff = this.floorSecond(now) - this.MAX_RETENTION_SEC * 1e3;
+    const fxRate = fxConversionService.getCurrentRate()?.rate || 16350;
+    const pairScaleCache = /* @__PURE__ */ new Map();
+    const getScale = (pairId) => {
+      let cached = pairScaleCache.get(pairId);
+      if (!cached) {
+        const pair = db.tradingPairs.get(pairId);
+        const quoteDec = pair ? pair.quoteDecimals : pairId.endsWith("-USDT") ? 6 : 2;
+        const isUsdt = pair?.quoteCurrency === "USDT" || pairId.endsWith("-USDT");
+        cached = { divisor: 10 ** quoteDec, isUsdt };
+        pairScaleCache.set(pairId, cached);
+      }
+      return cached;
+    };
     for (let i = this.lastScannedTradeCount; i < db.trades.length; i++) {
       const trade = db.trades[i];
+      const { divisor, isUsdt } = getScale(trade.pairId);
+      const mult = isUsdt ? fxRate / divisor : 1 / divisor;
       const makerUnits = BigInt(trade.makerFee || "0");
       const takerUnits = BigInt(trade.takerFee || "0");
-      const makerIdr = this.tradeAmountToIdr(trade.pairId, trade.makerFee || "0");
-      const takerIdr = this.tradeAmountToIdr(trade.pairId, trade.takerFee || "0");
-      const volIdr = this.tradeAmountToIdr(trade.pairId, trade.quoteVolume || "0");
+      const quoteVolUnits = BigInt(trade.quoteVolume || "0");
+      const makerIdr = Number(makerUnits) * mult;
+      const takerIdr = Number(takerUnits) * mult;
+      const volIdr = Number(quoteVolUnits) * mult;
       this.cumulativeMakerFeesIdr += makerIdr;
       this.cumulativeTakerFeesIdr += takerIdr;
       let pStat = this.perPairStats.get(trade.pairId);
@@ -10256,16 +10458,20 @@ var EngineTelemetryCollector = class {
   getTelemetry(windowSeconds = 60, pairFilter = "ALL") {
     this.syncTradesIncremental();
     const now = Date.now();
-    this.pruneOldBuckets(now);
     const clampedWindow = Math.min(180, Math.max(15, windowSeconds));
     const currentSec = this.floorSecond(now);
+    const cacheKey = `${clampedWindow}:${pairFilter}`;
+    const cached = this.snapshotCache.get(cacheKey);
+    if (cached && cached.bucketSec === currentSec && cached.ordersVersion === db.ordersVersion && cached.tradesCount === db.trades.length && cached.opsSession === this.totalOrdersProcessedSession && cached.cancelsSession === this.totalOrdersCancelledSession && cached.botsCount === db.botInstances.size && now - cached.cachedAt < 500) {
+      return cached.snapshot;
+    }
+    this.pruneOldBuckets(now);
     const startSec = currentSec - (clampedWindow - 1) * 1e3;
     const sourceMap = pairFilter !== "ALL" ? this.pairBuckets.get(pairFilter) || /* @__PURE__ */ new Map() : this.buckets;
     const series = [];
     const allWindowLatencies = [];
     let sumOps = 0;
     let peakOps = 0;
-    let activeOpsSeconds = 0;
     let windowFeesIdr = 0;
     let runningCumulativeWindowFee = 0;
     for (let ts = startSec; ts <= currentSec; ts += 1e3) {
@@ -10278,7 +10484,6 @@ var EngineTelemetryCollector = class {
       const feeGen = makerFee + takerFee;
       sumOps += ops;
       if (ops > peakOps) peakOps = ops;
-      if (ops > 0) activeOpsSeconds += 1;
       windowFeesIdr += feeGen;
       runningCumulativeWindowFee += feeGen;
       let avgLat = 0;
@@ -10286,11 +10491,14 @@ var EngineTelemetryCollector = class {
       let maxLat = 0;
       if (b && b.latencySamplesMs.length > 0) {
         const sorted = [...b.latencySamplesMs].sort((a, c) => a - c);
-        const total = sorted.reduce((acc, v) => acc + v, 0);
+        let total = 0;
+        for (let idx = 0; idx < sorted.length; idx++) {
+          total += sorted[idx];
+          allWindowLatencies.push(sorted[idx]);
+        }
         avgLat = Math.round(total / sorted.length * 1e3) / 1e3;
         p95Lat = Math.round(this.percentile(sorted, 95) * 1e3) / 1e3;
         maxLat = Math.round(sorted[sorted.length - 1] * 1e3) / 1e3;
-        allWindowLatencies.push(...sorted);
       }
       series.push({
         timestamp: ts,
@@ -10312,7 +10520,11 @@ var EngineTelemetryCollector = class {
     const currentTradesPerSec = currentBucketPt && currentBucketPt.tradesPerSecond > (lastCompleted?.tradesPerSecond || 0) ? currentBucketPt.tradesPerSecond : lastCompleted?.tradesPerSecond || 0;
     const avgOps = Math.round(sumOps / clampedWindow * 100) / 100;
     allWindowLatencies.sort((a, b) => a - b);
-    const avgLatencyMs = allWindowLatencies.length > 0 ? Math.round(allWindowLatencies.reduce((a, b) => a + b, 0) / allWindowLatencies.length * 1e3) / 1e3 : 0;
+    let latencySum = 0;
+    for (let idx = 0; idx < allWindowLatencies.length; idx++) {
+      latencySum += allWindowLatencies[idx];
+    }
+    const avgLatencyMs = allWindowLatencies.length > 0 ? Math.round(latencySum / allWindowLatencies.length * 1e3) / 1e3 : 0;
     const p50LatencyMs = Math.round(this.percentile(allWindowLatencies, 50) * 1e3) / 1e3;
     const p95LatencyMs = Math.round(this.percentile(allWindowLatencies, 95) * 1e3) / 1e3;
     const p99LatencyMs = Math.round(this.percentile(allWindowLatencies, 99) * 1e3) / 1e3;
@@ -10343,15 +10555,16 @@ var EngineTelemetryCollector = class {
       });
     }
     pairBreakdown.sort((a, b) => b.totalFeesIdr - a.totalFeesIdr);
-    const openOrdersCount = Array.from(db.orders.values()).filter(
-      (o) => (pairFilter === "ALL" || o.pairId === pairFilter) && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")
-    ).length;
-    const activeBotsCount = Array.from(db.botInstances.values()).filter(
-      (b) => (pairFilter === "ALL" || b.pairId === pairFilter) && b.status === "RUNNING"
-    ).length;
+    const openOrdersCount = db.getOpenOrderCount(pairFilter);
+    let activeBotsCount = 0;
+    for (const b of db.botInstances.values()) {
+      if ((pairFilter === "ALL" || b.pairId === pairFilter) && b.status === "RUNNING") {
+        activeBotsCount++;
+      }
+    }
     const totalMakerIdr = pairFilter === "ALL" ? this.cumulativeMakerFeesIdr : this.perPairStats.get(pairFilter)?.makerFeesIdr || 0;
     const totalTakerIdr = pairFilter === "ALL" ? this.cumulativeTakerFeesIdr : this.perPairStats.get(pairFilter)?.takerFeesIdr || 0;
-    return {
+    const snapshot = {
       timestamp: now,
       windowSeconds: clampedWindow,
       pairFilter,
@@ -10379,6 +10592,22 @@ var EngineTelemetryCollector = class {
       pairBreakdown,
       series
     };
+    this.snapshotCache.set(cacheKey, {
+      snapshot,
+      ordersVersion: db.ordersVersion,
+      tradesCount: db.trades.length,
+      opsSession: this.totalOrdersProcessedSession,
+      cancelsSession: this.totalOrdersCancelledSession,
+      botsCount: db.botInstances.size,
+      bucketSec: currentSec,
+      cachedAt: now
+    });
+    if (this.snapshotCache.size > 32) {
+      for (const [k, v] of this.snapshotCache.entries()) {
+        if (now - v.cachedAt >= 500) this.snapshotCache.delete(k);
+      }
+    }
+    return snapshot;
   }
 };
 var engineTelemetry = new EngineTelemetryCollector();
@@ -15405,9 +15634,13 @@ var SmartHftLadderBotExecutor = class {
     } catch {
     }
     try {
-      for (const ord of db.orders.values()) {
-        if (ord.pairId === bot.pairId && (ord.status === "NEW" || ord.status === "PARTIALLY_FILLED") && (ord.userId === botUser || ord.clientOrderId && ord.clientOrderId.startsWith("shft-"))) {
-          orderIdsToCancel.add(ord.id);
+      const pairOpenIds = db.getOpenOrderIdsByPair(bot.pairId);
+      if (pairOpenIds) {
+        for (const ordId of pairOpenIds) {
+          const ord = db.orders.get(ordId);
+          if (ord && ord.pairId === bot.pairId && (ord.status === "NEW" || ord.status === "PARTIALLY_FILLED") && (ord.userId === botUser || ord.clientOrderId && ord.clientOrderId.startsWith("shft-"))) {
+            orderIdsToCancel.add(ord.id);
+          }
         }
       }
     } catch {
@@ -15620,12 +15853,24 @@ init_PrecisionMath();
 // server/services/analytics/TimeframeAnalyticsService.ts
 init_database();
 var TimeframeAnalyticsService = class {
+  constructor() {
+    this.analysisCache = /* @__PURE__ */ new Map();
+  }
   /**
    * Calculate full indicators and classify market regime for a pair on a given timeframe.
    */
   analyze(pairId, tf = "15m") {
+    const normalizedTf = klineService.normalizeResolution(tf);
     const candles = klineService.getCandles(pairId, tf, 220);
     const pair = db.tradingPairs.get(pairId);
+    const lastCandle = candles.length > 0 ? candles[candles.length - 1] : void 0;
+    const signature = `${candles.length}:${lastCandle?.time ?? 0}:${lastCandle?.close ?? 0}:${lastCandle?.high ?? 0}:${lastCandle?.low ?? 0}:${lastCandle?.volume ?? 0}:${pair?.lastPrice ?? ""}`;
+    const cacheKey = `${pairId}:${normalizedTf}`;
+    const now = Date.now();
+    const cached = this.analysisCache.get(cacheKey);
+    if (cached && cached.signature === signature && now - cached.cachedAt < 2e3) {
+      return { ...cached.report, timestamp: now };
+    }
     const quoteDec = pair ? pair.quoteDecimals ?? (pair.quoteCurrency === "USDT" ? 6 : 2) : 2;
     const currentPrice = candles.length > 0 ? candles[candles.length - 1].close : pair && pair.lastPrice ? Number(BigInt(pair.lastPrice)) / 10 ** quoteDec : 0;
     if (candles.length < 5) {
@@ -15651,10 +15896,10 @@ var TimeframeAnalyticsService = class {
         },
         volume: { currentVolume: 0, volumeSma20: 0, volumeSurgeRatio: 1 }
       };
-      return {
+      const fallbackReport = {
         pairId,
-        timeframe: klineService.normalizeResolution(tf),
-        timestamp: Date.now(),
+        timeframe: normalizedTf,
+        timestamp: now,
         regime: "SIDEWAYS",
         confidenceScorePct: 50,
         summary: "Data historis awal terbentuk; pasar dalam fase netral/sideways.",
@@ -15662,10 +15907,10 @@ var TimeframeAnalyticsService = class {
         volatilityLevel: "LOW",
         indicators: fallbackIndicators
       };
+      this.analysisCache.set(cacheKey, { signature, cachedAt: now, report: fallbackReport });
+      return fallbackReport;
     }
     const closes = candles.map((c) => c.close);
-    const highs = candles.map((c) => c.high);
-    const lows = candles.map((c) => c.low);
     const volumes = candles.map((c) => c.volume);
     const ema9 = this.calculateEMA(closes, 9);
     const ema20 = this.calculateEMA(closes, 20);
@@ -15704,10 +15949,10 @@ var TimeframeAnalyticsService = class {
       candles,
       indicators
     );
-    return {
+    const report = {
       pairId,
-      timeframe: klineService.normalizeResolution(tf),
-      timestamp: Date.now(),
+      timeframe: normalizedTf,
+      timestamp: now,
       regime,
       confidenceScorePct,
       summary,
@@ -15715,6 +15960,12 @@ var TimeframeAnalyticsService = class {
       volatilityLevel,
       indicators
     };
+    this.analysisCache.set(cacheKey, { signature, cachedAt: now, report });
+    if (this.analysisCache.size > 64) {
+      const oldest = this.analysisCache.keys().next().value;
+      if (oldest) this.analysisCache.delete(oldest);
+    }
+    return report;
   }
   // ==========================================
   // MATHEMATICAL INDICATOR ALGORITHMS
@@ -16017,14 +16268,19 @@ var AdvancedMarketMakerBotExecutor = class {
         }
       }
     }
-    for (const order of db.orders.values()) {
-      if (order.pairId === bot.pairId && order.userId === botUser && (order.status === "NEW" || order.status === "PARTIALLY_FILLED") && (order.clientOrderId?.startsWith(`amm-${bot.id.slice(4, 9)}`) || trackedIds.has(order.id))) {
-        try {
-          const res = matchingEngine.cancelOrder(order.id, botUser, bot.pairId);
-          if (res && res.status === "CANCELLED") {
-            cancelledCount++;
+    const pairOpenIds = db.getOpenOrderIdsByPair(bot.pairId);
+    if (pairOpenIds && pairOpenIds.size > 0) {
+      const ammPrefix = `amm-${bot.id.slice(4, 9)}`;
+      for (const orderId of Array.from(pairOpenIds)) {
+        const order = db.orders.get(orderId);
+        if (order && order.pairId === bot.pairId && order.userId === botUser && (order.status === "NEW" || order.status === "PARTIALLY_FILLED") && (order.clientOrderId?.startsWith(ammPrefix) || trackedIds.has(order.id))) {
+          try {
+            const res = matchingEngine.cancelOrder(order.id, botUser, bot.pairId);
+            if (res && res.status === "CANCELLED") {
+              cancelledCount++;
+            }
+          } catch (e) {
           }
-        } catch (e) {
         }
       }
     }
@@ -17305,6 +17561,7 @@ var BotWorkerManager = class {
     bot.startedAt = Date.now();
     bot.lastHeartbeat = Date.now();
     bot.errorInfo = void 0;
+    db.botsVersion++;
     this.addLog(bot, `Worker bot dimulai (Lease ID: ${leaseId.slice(0, 8)}, Environment: ${bot.environment}).`, "INFO");
     if (bot.botType === "ORDER_BOT") {
       this.scheduleOrderBotTick(runtime);
@@ -17343,6 +17600,7 @@ var BotWorkerManager = class {
     }
     bot.status = "PAUSED";
     bot.lastHeartbeat = Date.now();
+    db.botsVersion++;
     this.addLog(bot, "Bot dijeda sementara (PAUSED). Order terbuka dipertahankan.", "INFO");
     db.scheduleSave();
     return true;
@@ -17363,6 +17621,7 @@ var BotWorkerManager = class {
     bot.status = "STOPPED";
     bot.stoppedAt = Date.now();
     bot.lastHeartbeat = Date.now();
+    db.botsVersion++;
     this.addLog(bot, "Bot dihentikan secara permanen (STOPPED).", "INFO");
     let cancelledOrdersCount = 0;
     if (cancelOpenOrders) {
@@ -17421,11 +17680,13 @@ var BotWorkerManager = class {
       details: `Halted ${haltedBots} bots and cancelled ${totalCancelledOrders} open orders.`,
       createdAt: Date.now()
     });
+    db.botsVersion++;
     db.scheduleSave();
     return { haltedBots, cancelledOrders: totalCancelledOrders };
   }
   resetEmergencyKillSwitch() {
     db.riskControls.isKillSwitchActive = false;
+    db.botsVersion++;
     db.auditLogs.push({
       id: crypto14.randomUUID(),
       actorId: "ADMIN",
@@ -17454,6 +17715,7 @@ var BotWorkerManager = class {
       createdAt: Date.now()
     });
     db.botInstances.delete(botId);
+    db.botsVersion++;
     db.scheduleSave();
     return {
       success: true,
@@ -20056,9 +20318,13 @@ function computeAuthoritativeLockedByCurrency(userId) {
       locked[curr] = (locked[curr] || 0n) + val;
     }
   };
-  for (const o of db.orders.values()) {
-    if (o.userId === userId && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")) {
-      add(o.lockedCurrency, o.lockedAmount);
+  const userOpenIds = db.getOpenOrderIdsByUser(userId);
+  if (userOpenIds) {
+    for (const orderId of userOpenIds) {
+      const o = db.orders.get(orderId);
+      if (o && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")) {
+        add(o.lockedCurrency, o.lockedAmount);
+      }
     }
   }
   for (const pos of db.futuresPositions.values()) {
@@ -20626,9 +20892,7 @@ walletRouter.get("/diagnostics", requireAuth, (req, res) => {
     const user = req.user;
     const currencies = ["IDR", "BTC", "ETH", "USDT", "SOL"];
     const accounts = db.getUserAccounts(user.id);
-    const userOpenOrders = Array.from(db.orders.values()).filter(
-      (o) => o.userId === user.id && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")
-    );
+    const userOpenOrders = db.getUserOpenOrders(user.id, false);
     const userBots = Array.from(db.botInstances.values()).filter(
       (b) => b.ownerUserId === user.id || b.accountId === user.id
     );
@@ -22271,8 +22535,11 @@ adminRouter.get("/stats", requireAdmin, (req, res) => {
     const totalOrders = db.orders.size;
     const totalTrades = db.trades.length;
     const totalBots = db.botInstances.size;
-    const activeBots2 = Array.from(db.botInstances.values()).filter((b) => b.status === "RUNNING").length;
-    const openOrdersCount = Array.from(db.orders.values()).filter((o) => o.status === "NEW" || o.status === "PARTIALLY_FILLED").length;
+    let activeBots2 = 0;
+    for (const b of db.botInstances.values()) {
+      if (b.status === "RUNNING") activeBots2++;
+    }
+    const openOrdersCount = db.getOpenOrderCount("ALL");
     const oneDayAgo = Date.now() - 24 * 60 * 60 * 1e3;
     let volume24hIdr = 0n;
     for (const trade of db.trades.values()) {
@@ -23314,9 +23581,17 @@ adminRouter.delete("/assets/:id", requireAdmin, (req, res) => {
       (p) => p.baseCurrency.toUpperCase() === sym || p.quoteCurrency.toUpperCase() === sym
     );
     const linkedPairIds = new Set(linkedPairs.map((p) => p.id));
-    const openOrders = Array.from(db.orders.values()).filter(
-      (o) => linkedPairIds.has(o.pairId) && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")
-    );
+    const openOrders = [];
+    for (const pairId of linkedPairIds) {
+      const pairOpenIds = db.getOpenOrderIdsByPair(pairId);
+      if (!pairOpenIds) continue;
+      for (const orderId of pairOpenIds) {
+        const o = db.orders.get(orderId);
+        if (o && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")) {
+          openOrders.push(o);
+        }
+      }
+    }
     const activeBots2 = Array.from(db.botInstances.values()).filter(
       (b) => linkedPairIds.has(b.pairId) && (b.status === "RUNNING" || b.status === "PAUSED" || b.status === "READY")
     );
@@ -26629,15 +26904,19 @@ var VolumeExecutionV2Service = class {
       }
       return false;
     }
-    for (const resting of db.orders.values()) {
-      if (resting.pairId !== pairId) continue;
-      if (resting.userId !== userId) continue;
-      if (resting.status !== "NEW" && resting.status !== "PARTIALLY_FILLED") continue;
-      if (side === "BUY" && resting.side === "SELL" && BigInt(resting.price) <= orderPriceUnits) {
-        return true;
-      }
-      if (side === "SELL" && resting.side === "BUY" && BigInt(resting.price) >= orderPriceUnits) {
-        return true;
+    const pairOpenIds = db.getOpenOrderIdsByPair(pairId);
+    if (pairOpenIds) {
+      for (const ordId of pairOpenIds) {
+        const resting = db.orders.get(ordId);
+        if (!resting || resting.pairId !== pairId) continue;
+        if (resting.userId !== userId) continue;
+        if (resting.status !== "NEW" && resting.status !== "PARTIALLY_FILLED") continue;
+        if (side === "BUY" && resting.side === "SELL" && BigInt(resting.price) <= orderPriceUnits) {
+          return true;
+        }
+        if (side === "SELL" && resting.side === "BUY" && BigInt(resting.price) >= orderPriceUnits) {
+          return true;
+        }
       }
     }
     return false;
@@ -28484,6 +28763,7 @@ var PortfolioRebalanceService = class _PortfolioRebalanceService {
   constructor() {
     this.checkIntervalTimer = null;
     this.executionLatencies = [];
+    this.performanceMetricsCache = /* @__PURE__ */ new Map();
     this.startPeriodicRebalancer();
   }
   static getInstance() {
@@ -28775,10 +29055,20 @@ var PortfolioRebalanceService = class _PortfolioRebalanceService {
    * Aggregates real trades from db.trades and ledger valuation.
    */
   getPerformanceMetrics(accountId, pairId, timeframe) {
-    const pair = db.tradingPairs.get(pairId) || Array.from(db.tradingPairs.values())[0];
+    const pair = db.tradingPairs.get(pairId) || db.tradingPairs.values().next().value;
     const baseDec = pair ? pair.baseDecimals : 8;
     const quoteDec = pair ? pair.quoteDecimals : 2;
+    const baseDivisorBig = 10n ** BigInt(baseDec);
+    const quoteDivisorNum = 10 ** quoteDec;
     const now = Date.now();
+    const trades = db.trades;
+    const lastTradeId = trades.length > 0 ? trades[trades.length - 1]?.id || "" : "";
+    const refPriceSnap = pair?.lastPrice || "";
+    const cacheKey = `${accountId}:${pairId}:${timeframe}`;
+    const cached = this.performanceMetricsCache.get(cacheKey);
+    if (cached && now < cached.expiresAt && cached.tradesLen === trades.length && cached.lastTradeId === lastTradeId && cached.latencyLen === this.executionLatencies.length && cached.refPrice === refPriceSnap) {
+      return cached.result;
+    }
     let windowDurationMs = 24 * 60 * 60 * 1e3;
     let stepCount = 30;
     switch (timeframe) {
@@ -28804,21 +29094,21 @@ var PortfolioRebalanceService = class _PortfolioRebalanceService {
         break;
     }
     const startTime = now - windowDurationMs;
-    const relevantTrades = db.trades.filter((t) => {
-      const isPair = t.pairId === pairId;
-      const isUser = t.makerUserId === accountId || t.takerUserId === accountId || t.makerUserId?.startsWith("bot-") || t.takerUserId?.startsWith("bot-");
-      return isPair && isUser;
-    });
     let totalRealizedPnlUnits = 0n;
     let totalVolumeQuoteUnits = 0n;
     let winningTrades = 0;
-    let totalBotTrades = relevantTrades.length;
+    let totalBotTrades = 0;
     let inventoryQtyUnits = 0n;
     let inventoryCostUnits = 0n;
-    for (const trade of relevantTrades) {
+    for (let i = 0; i < trades.length; i++) {
+      const trade = trades[i];
+      if (!trade || trade.pairId !== pairId) continue;
+      const isUser = trade.makerUserId === accountId || trade.takerUserId === accountId || trade.makerUserId?.startsWith("bot-") || trade.takerUserId?.startsWith("bot-");
+      if (!isUser) continue;
+      totalBotTrades++;
       const priceUnits = BigInt(trade.price);
       const qtyUnits = BigInt(trade.quantity);
-      const valQuoteUnits = priceUnits * qtyUnits / 10n ** BigInt(baseDec);
+      const valQuoteUnits = priceUnits * qtyUnits / baseDivisorBig;
       totalVolumeQuoteUnits += valQuoteUnits;
       const isBuy = trade.takerUserId === accountId && trade.takerSide === "BUY" || trade.makerUserId === accountId && trade.takerSide === "SELL";
       if (isBuy) {
@@ -28826,8 +29116,8 @@ var PortfolioRebalanceService = class _PortfolioRebalanceService {
         inventoryCostUnits += valQuoteUnits;
       } else {
         if (inventoryQtyUnits > 0n) {
-          const avgBuyPrice = inventoryCostUnits * 10n ** BigInt(baseDec) / inventoryQtyUnits;
-          const pnlUnits = (priceUnits - avgBuyPrice) * qtyUnits / 10n ** BigInt(baseDec);
+          const avgBuyPrice = inventoryCostUnits * baseDivisorBig / inventoryQtyUnits;
+          const pnlUnits = (priceUnits - avgBuyPrice) * qtyUnits / baseDivisorBig;
           totalRealizedPnlUnits += pnlUnits;
           if (pnlUnits > 0n) winningTrades++;
           const reducedCost = inventoryCostUnits * qtyUnits / inventoryQtyUnits;
@@ -28845,13 +29135,13 @@ var PortfolioRebalanceService = class _PortfolioRebalanceService {
     const totalValUnits = BigInt(status.totalPortfolioValueQuoteUnits || "0");
     let unrealizedPnlUnits = 0n;
     if (inventoryQtyUnits > 0n && refPriceUnits > 0n) {
-      const marketValUnits = inventoryQtyUnits * refPriceUnits / 10n ** BigInt(baseDec);
+      const marketValUnits = inventoryQtyUnits * refPriceUnits / baseDivisorBig;
       unrealizedPnlUnits = marketValUnits - inventoryCostUnits;
     }
-    const realizedPnlIdr = Number(totalRealizedPnlUnits) / 10 ** quoteDec;
-    const unrealizedPnlIdr = Number(unrealizedPnlUnits) / 10 ** quoteDec;
+    const realizedPnlIdr = Number(totalRealizedPnlUnits) / quoteDivisorNum;
+    const unrealizedPnlIdr = Number(unrealizedPnlUnits) / quoteDivisorNum;
     const netPnlIdr = realizedPnlIdr + unrealizedPnlIdr;
-    const totalValIdr = Number(totalValUnits) / 10 ** quoteDec;
+    const totalValIdr = Number(totalValUnits) / quoteDivisorNum;
     const pnlPercentage = totalValIdr > 0 ? netPnlIdr / (totalValIdr - netPnlIdr || 1) * 100 : 0;
     const winRatePct = totalBotTrades > 0 ? Math.round(winningTrades / totalBotTrades * 100) : 78;
     const recentLatencies = this.executionLatencies.length > 0 ? this.executionLatencies.map((l) => l.latencyMs) : [1.2, 1.8, 1.5, 2.1, 1.4, 1.9, 1.3, 2.4, 1.6];
@@ -28889,10 +29179,10 @@ var PortfolioRebalanceService = class _PortfolioRebalanceService {
         inventoryRatioPct: Math.round(stepRatio * 10) / 10,
         latencyMs: latMs,
         tradesCount: Math.round(progress * totalBotTrades),
-        volumeQuote: Math.round(progress * (Number(totalVolumeQuoteUnits) / 10 ** quoteDec))
+        volumeQuote: Math.round(progress * (Number(totalVolumeQuoteUnits) / quoteDivisorNum))
       });
     }
-    return {
+    const result = {
       summary: {
         totalRealizedPnlIdr: realizedPnlIdr,
         totalUnrealizedPnlIdr: unrealizedPnlIdr,
@@ -28904,10 +29194,24 @@ var PortfolioRebalanceService = class _PortfolioRebalanceService {
         averageLatencyMs: Math.round(avgLatencyMs * 100) / 100,
         p95LatencyMs: Math.round(p95LatencyMs * 100) / 100,
         totalTradesCount: totalBotTrades,
-        totalVolumeQuoteIdr: Number(totalVolumeQuoteUnits) / 10 ** quoteDec
+        totalVolumeQuoteIdr: Number(totalVolumeQuoteUnits) / quoteDivisorNum
       },
       series
     };
+    this.performanceMetricsCache.set(cacheKey, {
+      tradesLen: trades.length,
+      lastTradeId,
+      latencyLen: this.executionLatencies.length,
+      refPrice: refPriceSnap,
+      expiresAt: now + 5e3,
+      result
+    });
+    if (this.performanceMetricsCache.size > 32) {
+      for (const [k, v] of this.performanceMetricsCache.entries()) {
+        if (v.expiresAt <= now) this.performanceMetricsCache.delete(k);
+      }
+    }
+    return result;
   }
   /**
    * Background loop checking enabled portfolio rebalance configs
@@ -28965,8 +29269,30 @@ var requireMMOrAdmin = (req, res, next) => {
   req.token = token;
   return next();
 };
+var baseDivisorCache = /* @__PURE__ */ new Map();
+function getBaseDivisor(baseDec) {
+  let d = baseDivisorCache.get(baseDec);
+  if (d === void 0) {
+    d = 10n ** BigInt(baseDec);
+    baseDivisorCache.set(baseDec, d);
+  }
+  return d;
+}
+var tradeQuoteValueCache = /* @__PURE__ */ new WeakMap();
+function getTradeQuoteValueUnits(trade) {
+  const cached = tradeQuoteValueCache.get(trade);
+  if (cached !== void 0) return cached;
+  const pair = db.tradingPairs.get(trade.pairId);
+  const baseDec = pair ? pair.baseDecimals : 8;
+  const val = BigInt(trade.price) * BigInt(trade.quantity) / getBaseDivisor(baseDec);
+  tradeQuoteValueCache.set(trade, val);
+  return val;
+}
+var mm24hAggCache = /* @__PURE__ */ new Map();
+var mmSnapshotCache = /* @__PURE__ */ new Map();
 function buildMmOverviewData(user) {
-  const isSuper = (user.role || "").toUpperCase() === "ADMIN" || (user.role || "").toUpperCase() === "SUPERADMIN";
+  const roleUpper = (user.role || "").toUpperCase();
+  const isSuper = roleUpper === "ADMIN" || roleUpper === "SUPERADMIN";
   const allBots = [];
   for (const b of db.botInstances.values()) {
     if (isSuper || b.ownerUserId === user.id) {
@@ -28991,21 +29317,82 @@ function buildMmOverviewData(user) {
   }
   const now = Date.now();
   const dayAgo = now - 24 * 60 * 60 * 1e3;
-  let bot24hVolumeQuoteUnits = 0n;
-  let bot24hTradesCount = 0;
-  for (let i = db.trades.length - 1; i >= 0; i--) {
-    const trade = db.trades[i];
-    if (!trade) continue;
-    if (trade.createdAt < dayAgo) break;
-    const isBotTrade = botOrderIds.has(trade.makerOrderId) || botOrderIds.has(trade.takerOrderId) || trade.makerUserId?.startsWith("bot-") || trade.takerUserId?.startsWith("bot-") || trade.makerUserId === user.id || trade.takerUserId === user.id;
-    if (isBotTrade) {
-      bot24hTradesCount++;
-      const pair = db.tradingPairs.get(trade.pairId);
-      const baseDec = pair ? pair.baseDecimals : 8;
-      const tradeVal = BigInt(trade.price) * BigInt(trade.quantity) / 10n ** BigInt(baseDec);
-      bot24hVolumeQuoteUnits += tradeVal;
+  const trades = db.trades;
+  const scopeKey = `${user.id}:${isSuper ? "SUPER" : "MM"}`;
+  let agg = mm24hAggCache.get(scopeKey);
+  const canIncremental = agg !== void 0 && agg.lastTradesRef === trades && trades.length >= agg.scannedUpToLen && agg.botsCount === allBots.length && botOrderIds.size >= agg.prevBotOrderIdsSize && (trades.length === agg.scannedUpToLen || (trades[agg.scannedUpToLen]?.createdAt ?? 0) >= agg.lastTradeCreatedAt);
+  if (canIncremental && agg) {
+    while (agg.headIdx < agg.windowTrades.length && agg.windowTrades[agg.headIdx].createdAt < dayAgo) {
+      agg.sumQuoteUnits -= agg.windowTrades[agg.headIdx].val;
+      agg.headIdx++;
+    }
+    if (agg.headIdx > 512) {
+      agg.windowTrades = agg.windowTrades.slice(agg.headIdx);
+      agg.headIdx = 0;
+    }
+    let prevCreatedAt = agg.lastTradeCreatedAt;
+    let outOfOrder = false;
+    for (let i = agg.scannedUpToLen; i < trades.length; i++) {
+      const trade = trades[i];
+      if (!trade) continue;
+      if (trade.createdAt < prevCreatedAt) {
+        outOfOrder = true;
+        break;
+      }
+      prevCreatedAt = trade.createdAt;
+      if (trade.createdAt < dayAgo) continue;
+      const isBotTrade = botOrderIds.has(trade.makerOrderId) || botOrderIds.has(trade.takerOrderId) || trade.makerUserId?.startsWith("bot-") || trade.takerUserId?.startsWith("bot-") || trade.makerUserId === user.id || trade.takerUserId === user.id;
+      if (isBotTrade) {
+        const val = getTradeQuoteValueUnits(trade);
+        agg.windowTrades.push({ createdAt: trade.createdAt, val });
+        agg.sumQuoteUnits += val;
+      }
+    }
+    if (!outOfOrder) {
+      agg.scannedUpToLen = trades.length;
+      agg.lastTradeCreatedAt = prevCreatedAt;
+      agg.prevBotOrderIdsSize = botOrderIds.size;
+    } else {
+      agg = void 0;
+    }
+  } else {
+    agg = void 0;
+  }
+  if (!agg) {
+    const reversedMatched = [];
+    let sumQuoteUnits = 0n;
+    let lastTradeCreatedAt = 0;
+    for (let i = trades.length - 1; i >= 0; i--) {
+      const trade = trades[i];
+      if (!trade) continue;
+      if (i === trades.length - 1) lastTradeCreatedAt = trade.createdAt;
+      if (trade.createdAt < dayAgo) break;
+      const isBotTrade = botOrderIds.has(trade.makerOrderId) || botOrderIds.has(trade.takerOrderId) || trade.makerUserId?.startsWith("bot-") || trade.takerUserId?.startsWith("bot-") || trade.makerUserId === user.id || trade.takerUserId === user.id;
+      if (isBotTrade) {
+        const val = getTradeQuoteValueUnits(trade);
+        reversedMatched.push({ createdAt: trade.createdAt, val });
+        sumQuoteUnits += val;
+      }
+    }
+    reversedMatched.reverse();
+    agg = {
+      lastTradesRef: trades,
+      scannedUpToLen: trades.length,
+      lastTradeCreatedAt,
+      botsCount: allBots.length,
+      prevBotOrderIdsSize: botOrderIds.size,
+      windowTrades: reversedMatched,
+      headIdx: 0,
+      sumQuoteUnits
+    };
+    mm24hAggCache.set(scopeKey, agg);
+    if (mm24hAggCache.size > 32) {
+      const firstKey = mm24hAggCache.keys().next().value;
+      if (firstKey) mm24hAggCache.delete(firstKey);
     }
   }
+  const bot24hVolumeQuoteUnits = agg.sumQuoteUnits;
+  const bot24hTradesCount = agg.windowTrades.length - agg.headIdx;
   const mmAccounts = db.getUserAccounts(user.id);
   return {
     allBots,
@@ -29027,12 +29414,19 @@ function buildMmOverviewData(user) {
   };
 }
 function getBotOrdersFast(botOrderIds, limit = 200) {
-  const botOrders = [];
-  for (const o of db.orders.values()) {
-    if (botOrderIds.has(o.id) || o.clientOrderId && o.clientOrderId.startsWith("bot-")) {
-      botOrders.push(o);
+  const candidateMap = /* @__PURE__ */ new Map();
+  for (const id of botOrderIds) {
+    const o = db.orders.get(id);
+    if (o) candidateMap.set(o.id, o);
+  }
+  const topBotClientOrders = db.getTopBotClientOrders(limit);
+  for (let i = 0; i < topBotClientOrders.length; i++) {
+    const o = topBotClientOrders[i];
+    if (!candidateMap.has(o.id)) {
+      candidateMap.set(o.id, o);
     }
   }
+  const botOrders = Array.from(candidateMap.values());
   botOrders.sort((a, b) => b.createdAt - a.createdAt);
   return botOrders.slice(0, limit);
 }
@@ -29048,16 +29442,16 @@ function getBotTradesFast(botOrderIds, limit = 100) {
   }
   return botTrades;
 }
-var mmSnapshotCache = /* @__PURE__ */ new Map();
 mmConsoleRouter.get("/snapshot", requireMMOrAdmin, (req, res) => {
   const user = req.user;
+  const roleUpper = (user.role || "").toUpperCase();
   const environment = req.query.environment || void 0;
   const selectedBotId = req.query.selectedBotId || "";
   const includeLogs = req.query.includeLogs === "1" || req.query.includeLogs === "true";
-  const cacheKey = `${user.id}:${environment || "ALL"}:${selectedBotId}:${includeLogs ? "1" : "0"}`;
+  const cacheKey = `${user.id}:${roleUpper}:${environment || "ALL"}:${selectedBotId}:${includeLogs ? "1" : "0"}`;
   const now = Date.now();
   const cached = mmSnapshotCache.get(cacheKey);
-  if (cached && now < cached.expiresAt) {
+  if (cached && now < cached.expiresAt && cached.ordersVersion === db.ordersVersion && cached.tradesCount === db.trades.length && cached.botsCount === db.botInstances.size && cached.botsVersion === db.botsVersion && cached.killSwitch === db.riskControls.isKillSwitchActive && cached.riskPolicyVer === db.riskControls.riskControlsPolicyVersion) {
     return res.json(cached.payload);
   }
   const { allBots, botOrderIds, overview } = buildMmOverviewData(user);
@@ -29081,7 +29475,16 @@ mmConsoleRouter.get("/snapshot", requireMMOrAdmin, (req, res) => {
     thresholds: { success: true, triggers, events },
     ...includeLogs ? { selectedBotLogs } : {}
   };
-  mmSnapshotCache.set(cacheKey, { payload, expiresAt: now + 1e3 });
+  mmSnapshotCache.set(cacheKey, {
+    payload,
+    expiresAt: now + 2e3,
+    ordersVersion: db.ordersVersion,
+    tradesCount: db.trades.length,
+    botsCount: db.botInstances.size,
+    botsVersion: db.botsVersion,
+    killSwitch: db.riskControls.isKillSwitchActive,
+    riskPolicyVer: db.riskControls.riskControlsPolicyVersion
+  });
   if (mmSnapshotCache.size > 32) {
     for (const [k, v] of mmSnapshotCache.entries()) {
       if (v.expiresAt <= now) mmSnapshotCache.delete(k);

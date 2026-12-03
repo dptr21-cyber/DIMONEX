@@ -444,8 +444,11 @@ adminRouter.get('/stats', requireAdmin, (req, res) => {
     const totalOrders = db.orders.size;
     const totalTrades = db.trades.length;
     const totalBots = db.botInstances.size;
-    const activeBots = Array.from(db.botInstances.values()).filter(b => b.status === 'RUNNING').length;
-    const openOrdersCount = Array.from(db.orders.values()).filter(o => o.status === 'NEW' || o.status === 'PARTIALLY_FILLED').length;
+    let activeBots = 0;
+    for (const b of db.botInstances.values()) {
+      if (b.status === 'RUNNING') activeBots++;
+    }
+    const openOrdersCount = db.getOpenOrderCount('ALL');
 
     // 24h Volume IDR
     const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
@@ -1694,9 +1697,17 @@ adminRouter.delete('/assets/:id', requireAdmin, (req, res) => {
     );
     const linkedPairIds = new Set(linkedPairs.map(p => p.id));
 
-    const openOrders = Array.from(db.orders.values()).filter(
-      o => linkedPairIds.has(o.pairId) && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')
-    );
+    const openOrders = [];
+    for (const pairId of linkedPairIds) {
+      const pairOpenIds = db.getOpenOrderIdsByPair(pairId);
+      if (!pairOpenIds) continue;
+      for (const orderId of pairOpenIds) {
+        const o = db.orders.get(orderId);
+        if (o && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')) {
+          openOrders.push(o);
+        }
+      }
+    }
 
     const activeBots = Array.from(db.botInstances.values()).filter(
       b =>

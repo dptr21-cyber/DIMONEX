@@ -13,7 +13,8 @@
  * - Section E: Live Monitoring Dashboard (Real-time Market Price, Spread, Liquidity, 8-Regime Classifier, Technical Indicators, Active Order Ladder, Audit Logs)
  */
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { safeFetchJson, runSingleFlight } from '../../lib/safeFetch.js';
 import {
   ShieldCheck,
   AlertTriangle,
@@ -188,43 +189,82 @@ export const AdvancedMarketMakerSection: React.FC<Props> = ({
     setEmergencyStop(Boolean(cfg.emergency_stop));
   }, [activeBot]);
 
+  const monitoringAbortRef = useRef<AbortController | null>(null);
+  const analyticsAbortRef = useRef<AbortController | null>(null);
+
   const fetchMonitoring = useCallback(async () => {
     if (!selectedBotId) return;
-    try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(`/api/mm/advanced-bot/${selectedBotId}/monitoring`, {
-        headers,
-      });
-      const data = await res.json();
-      if (data.success && data.monitoring) {
-        setMonitoring(data.monitoring);
+    return runSingleFlight(`mm:adv-monitoring:${selectedBotId}`, async () => {
+      monitoringAbortRef.current?.abort();
+      const controller = new AbortController();
+      monitoringAbortRef.current = controller;
+      try {
+        const headers = await getAuthHeaders();
+        const res = await safeFetchJson<{ success?: boolean; monitoring?: any }>(
+          `/api/mm/advanced-bot/${selectedBotId}/monitoring`,
+          {
+            headers,
+            signal: controller.signal,
+            cache: 'no-store',
+          }
+        );
+        if (!res.aborted && res.ok && res.data?.success && res.data.monitoring) {
+          setMonitoring(res.data.monitoring);
+        }
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          console.error('Error fetching monitoring telemetry:', err);
+        }
       }
-    } catch (err) {
-      console.error('Error fetching monitoring telemetry:', err);
-    }
+    });
   }, [selectedBotId]);
 
   const fetchAnalytics = useCallback(async () => {
     if (!pairId) return;
-    try {
-      const res = await fetch(`/api/mm/analytics/${pairId}?timeframe=${analysisTf}`);
-      const data = await res.json();
-      if (data.success && data.report) {
-        setRegimeReport(data.report);
+    return runSingleFlight(`mm:adv-analytics:${pairId}:${analysisTf}`, async () => {
+      analyticsAbortRef.current?.abort();
+      const controller = new AbortController();
+      analyticsAbortRef.current = controller;
+      try {
+        const res = await safeFetchJson<{ success?: boolean; report?: any }>(
+          `/api/mm/analytics/${pairId}?timeframe=${analysisTf}`,
+          {
+            signal: controller.signal,
+            cache: 'no-store',
+          }
+        );
+        if (!res.aborted && res.ok && res.data?.success && res.data.report) {
+          setRegimeReport(res.data.report);
+        }
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          console.error('Error fetching timeframe analytics:', err);
+        }
       }
-    } catch (err) {
-      console.error('Error fetching timeframe analytics:', err);
-    }
+    });
   }, [pairId, analysisTf]);
 
   useEffect(() => {
     fetchMonitoring();
     fetchAnalytics();
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       fetchMonitoring();
       fetchAnalytics();
-    }, 2000);
-    return () => clearInterval(interval);
+    }, 2500);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        fetchMonitoring();
+        fetchAnalytics();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      monitoringAbortRef.current?.abort();
+      analyticsAbortRef.current?.abort();
+    };
   }, [fetchMonitoring, fetchAnalytics]);
 
   const handleCreateBot = async (e: React.FormEvent) => {

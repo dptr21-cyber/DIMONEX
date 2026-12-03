@@ -577,7 +577,16 @@ export const MMConsoleView: React.FC<Props> = ({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       loadData();
     }, 4000);
-    return () => clearInterval(timer);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        loadData();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [loadData]);
 
   // Fetch logs immediately when switching selectedBotId (snapshot keeps them refreshed afterward)

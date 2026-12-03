@@ -43,10 +43,14 @@ function computeAuthoritativeLockedByCurrency(userId: string): Record<string, bi
     }
   };
 
-  // 1. Spot Open Orders
-  for (const o of db.orders.values()) {
-    if (o.userId === userId && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')) {
-      add(o.lockedCurrency, o.lockedAmount);
+  // 1. Spot Open Orders (O(user open orders) index lookup)
+  const userOpenIds = db.getOpenOrderIdsByUser(userId);
+  if (userOpenIds) {
+    for (const orderId of userOpenIds) {
+      const o = db.orders.get(orderId);
+      if (o && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')) {
+        add(o.lockedCurrency, o.lockedAmount);
+      }
     }
   }
 
@@ -722,9 +726,7 @@ walletRouter.get('/diagnostics', requireAuth, (req, res) => {
     const accounts = db.getUserAccounts(user.id);
 
     // 2. Open Orders on Matching Engine for this User
-    const userOpenOrders = Array.from(db.orders.values()).filter(
-      o => o.userId === user.id && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')
-    );
+    const userOpenOrders = db.getUserOpenOrders(user.id, false);
 
     // 3. Active Bots for this User
     const userBots = Array.from(db.botInstances.values()).filter(

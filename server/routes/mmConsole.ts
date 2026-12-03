@@ -52,9 +52,65 @@ const requireMMOrAdmin = (req: Request, res: Response, next: Function) => {
   return next();
 };
 
-// Helper: build MM Console overview + botOrderIds in one pass
-function buildMmOverviewData(user: any) {
-  const isSuper = (user.role || '').toUpperCase() === 'ADMIN' || (user.role || '').toUpperCase() === 'SUPERADMIN';
+import { Trade } from '../db/types.js';
+
+// Caches for O(1) trade valuation & rolling 24h aggregation without altering BigInt math
+const baseDivisorCache = new Map<number, bigint>();
+function getBaseDivisor(baseDec: number): bigint {
+  let d = baseDivisorCache.get(baseDec);
+  if (d === undefined) {
+    d = 10n ** BigInt(baseDec);
+    baseDivisorCache.set(baseDec, d);
+  }
+  return d;
+}
+
+const tradeQuoteValueCache = new WeakMap<Trade, bigint>();
+function getTradeQuoteValueUnits(trade: Trade): bigint {
+  const cached = tradeQuoteValueCache.get(trade);
+  if (cached !== undefined) return cached;
+  const pair = db.tradingPairs.get(trade.pairId);
+  const baseDec = pair ? pair.baseDecimals : 8;
+  const val = (BigInt(trade.price) * BigInt(trade.quantity)) / getBaseDivisor(baseDec);
+  tradeQuoteValueCache.set(trade, val);
+  return val;
+}
+
+interface Mm24hAggState {
+  lastTradesRef: Trade[];
+  scannedUpToLen: number;
+  lastTradeCreatedAt: number;
+  botsCount: number;
+  prevBotOrderIdsSize: number;
+  windowTrades: Array<{ createdAt: number; val: bigint }>;
+  headIdx: number;
+  sumQuoteUnits: bigint;
+}
+
+const mm24hAggCache = new Map<string, Mm24hAggState>();
+const mmSnapshotCache = new Map<
+  string,
+  {
+    payload: any;
+    expiresAt: number;
+    ordersVersion: number;
+    tradesCount: number;
+    botsCount: number;
+    botsVersion: number;
+    killSwitch: boolean;
+    riskPolicyVer?: number;
+  }
+>();
+
+export function resetMmConsoleCaches(): void {
+  mm24hAggCache.clear();
+  mmSnapshotCache.clear();
+}
+
+// Helper: build MM Console overview + botOrderIds using O(delta) 24h trade aggregation
+export function buildMmOverviewData(user: any) {
+  const roleUpper = (user.role || '').toUpperCase();
+  const isSuper = roleUpper === 'ADMIN' || roleUpper === 'SUPERADMIN';
   const allBots: BotInstance[] = [];
   for (const b of db.botInstances.values()) {
     if (isSuper || b.ownerUserId === user.id) {
@@ -80,33 +136,114 @@ function buildMmOverviewData(user: any) {
     }
   }
 
-  // Calculate 24h trading volume generated specifically by bots in IDR quote units (reverse scan stops before dayAgo)
+  // Calculate 24h trading volume generated specifically by bots in IDR quote units
   const now = Date.now();
   const dayAgo = now - 24 * 60 * 60 * 1000;
-  let bot24hVolumeQuoteUnits = 0n;
-  let bot24hTradesCount = 0;
+  const trades = db.trades;
+  const scopeKey = `${user.id}:${isSuper ? 'SUPER' : 'MM'}`;
+  let agg = mm24hAggCache.get(scopeKey);
 
-  for (let i = db.trades.length - 1; i >= 0; i--) {
-    const trade = db.trades[i];
-    if (!trade) continue;
-    if (trade.createdAt < dayAgo) break;
-    const isBotTrade =
-      botOrderIds.has(trade.makerOrderId) ||
-      botOrderIds.has(trade.takerOrderId) ||
-      trade.makerUserId?.startsWith('bot-') ||
-      trade.takerUserId?.startsWith('bot-') ||
-      trade.makerUserId === user.id ||
-      trade.takerUserId === user.id;
+  const canIncremental =
+    agg !== undefined &&
+    agg.lastTradesRef === trades &&
+    trades.length >= agg.scannedUpToLen &&
+    agg.botsCount === allBots.length &&
+    botOrderIds.size >= agg.prevBotOrderIdsSize &&
+    (trades.length === agg.scannedUpToLen ||
+      (trades[agg.scannedUpToLen]?.createdAt ?? 0) >= agg.lastTradeCreatedAt);
 
-    if (isBotTrade) {
-      bot24hTradesCount++;
-      const pair = db.tradingPairs.get(trade.pairId);
-      const baseDec = pair ? pair.baseDecimals : 8;
-      const tradeVal = (BigInt(trade.price) * BigInt(trade.quantity)) / (10n ** BigInt(baseDec));
-      bot24hVolumeQuoteUnits += tradeVal;
+  if (canIncremental && agg) {
+    // Evict entries older than 24h from the rolling queue
+    while (agg.headIdx < agg.windowTrades.length && agg.windowTrades[agg.headIdx].createdAt < dayAgo) {
+      agg.sumQuoteUnits -= agg.windowTrades[agg.headIdx].val;
+      agg.headIdx++;
+    }
+    if (agg.headIdx > 512) {
+      agg.windowTrades = agg.windowTrades.slice(agg.headIdx);
+      agg.headIdx = 0;
+    }
+
+    // Consume only newly appended trades
+    let prevCreatedAt = agg.lastTradeCreatedAt;
+    let outOfOrder = false;
+    for (let i = agg.scannedUpToLen; i < trades.length; i++) {
+      const trade = trades[i];
+      if (!trade) continue;
+      if (trade.createdAt < prevCreatedAt) {
+        outOfOrder = true;
+        break;
+      }
+      prevCreatedAt = trade.createdAt;
+      if (trade.createdAt < dayAgo) continue;
+      const isBotTrade =
+        botOrderIds.has(trade.makerOrderId) ||
+        botOrderIds.has(trade.takerOrderId) ||
+        trade.makerUserId?.startsWith('bot-') ||
+        trade.takerUserId?.startsWith('bot-') ||
+        trade.makerUserId === user.id ||
+        trade.takerUserId === user.id;
+
+      if (isBotTrade) {
+        const val = getTradeQuoteValueUnits(trade);
+        agg.windowTrades.push({ createdAt: trade.createdAt, val });
+        agg.sumQuoteUnits += val;
+      }
+    }
+
+    if (!outOfOrder) {
+      agg.scannedUpToLen = trades.length;
+      agg.lastTradeCreatedAt = prevCreatedAt;
+      agg.prevBotOrderIdsSize = botOrderIds.size;
+    } else {
+      agg = undefined;
+    }
+  } else {
+    agg = undefined;
+  }
+
+  if (!agg) {
+    const reversedMatched: Array<{ createdAt: number; val: bigint }> = [];
+    let sumQuoteUnits = 0n;
+    let lastTradeCreatedAt = 0;
+    for (let i = trades.length - 1; i >= 0; i--) {
+      const trade = trades[i];
+      if (!trade) continue;
+      if (i === trades.length - 1) lastTradeCreatedAt = trade.createdAt;
+      if (trade.createdAt < dayAgo) break;
+      const isBotTrade =
+        botOrderIds.has(trade.makerOrderId) ||
+        botOrderIds.has(trade.takerOrderId) ||
+        trade.makerUserId?.startsWith('bot-') ||
+        trade.takerUserId?.startsWith('bot-') ||
+        trade.makerUserId === user.id ||
+        trade.takerUserId === user.id;
+
+      if (isBotTrade) {
+        const val = getTradeQuoteValueUnits(trade);
+        reversedMatched.push({ createdAt: trade.createdAt, val });
+        sumQuoteUnits += val;
+      }
+    }
+    reversedMatched.reverse();
+    agg = {
+      lastTradesRef: trades,
+      scannedUpToLen: trades.length,
+      lastTradeCreatedAt,
+      botsCount: allBots.length,
+      prevBotOrderIdsSize: botOrderIds.size,
+      windowTrades: reversedMatched,
+      headIdx: 0,
+      sumQuoteUnits,
+    };
+    mm24hAggCache.set(scopeKey, agg);
+    if (mm24hAggCache.size > 32) {
+      const firstKey = mm24hAggCache.keys().next().value;
+      if (firstKey) mm24hAggCache.delete(firstKey);
     }
   }
 
+  const bot24hVolumeQuoteUnits = agg.sumQuoteUnits;
+  const bot24hTradesCount = agg.windowTrades.length - agg.headIdx;
   const mmAccounts = db.getUserAccounts(user.id);
 
   return {
@@ -129,13 +266,22 @@ function buildMmOverviewData(user: any) {
   };
 }
 
-function getBotOrdersFast(botOrderIds: Set<string>, limit = 200) {
-  const botOrders = [];
-  for (const o of db.orders.values()) {
-    if (botOrderIds.has(o.id) || (o.clientOrderId && o.clientOrderId.startsWith('bot-'))) {
-      botOrders.push(o);
+export function getBotOrdersFast(botOrderIds: Set<string>, limit = 200) {
+  const candidateMap = new Map<string, any>();
+  // 1. Direct O(1) lookups for orders explicitly referenced in bot deployedOrderIds
+  for (const id of botOrderIds) {
+    const o = db.orders.get(id);
+    if (o) candidateMap.set(o.id, o);
+  }
+  // 2. O(1) cached top-N bot-* orders (sorted descending by createdAt)
+  const topBotClientOrders = db.getTopBotClientOrders(limit);
+  for (let i = 0; i < topBotClientOrders.length; i++) {
+    const o = topBotClientOrders[i];
+    if (!candidateMap.has(o.id)) {
+      candidateMap.set(o.id, o);
     }
   }
+  const botOrders = Array.from(candidateMap.values());
   botOrders.sort((a, b) => b.createdAt - a.createdAt);
   return botOrders.slice(0, limit);
 }
@@ -153,18 +299,26 @@ function getBotTradesFast(botOrderIds: Set<string>, limit = 100) {
   return botTrades;
 }
 
-const mmSnapshotCache = new Map<string, { payload: any; expiresAt: number }>();
-
 // 0. Consolidated MM Dashboard Snapshot (replaces 6-7 concurrent polling requests with 1 HTTP call)
 mmConsoleRouter.get('/snapshot', requireMMOrAdmin, (req, res) => {
   const user = (req as any).user;
+  const roleUpper = (user.role || '').toUpperCase();
   const environment = (req.query.environment as Environment | undefined) || undefined;
   const selectedBotId = (req.query.selectedBotId as string | undefined) || '';
   const includeLogs = req.query.includeLogs === '1' || req.query.includeLogs === 'true';
-  const cacheKey = `${user.id}:${environment || 'ALL'}:${selectedBotId}:${includeLogs ? '1' : '0'}`;
+  const cacheKey = `${user.id}:${roleUpper}:${environment || 'ALL'}:${selectedBotId}:${includeLogs ? '1' : '0'}`;
   const now = Date.now();
   const cached = mmSnapshotCache.get(cacheKey);
-  if (cached && now < cached.expiresAt) {
+  if (
+    cached &&
+    now < cached.expiresAt &&
+    cached.ordersVersion === db.ordersVersion &&
+    cached.tradesCount === db.trades.length &&
+    cached.botsCount === db.botInstances.size &&
+    cached.botsVersion === db.botsVersion &&
+    cached.killSwitch === db.riskControls.isKillSwitchActive &&
+    cached.riskPolicyVer === db.riskControls.riskControlsPolicyVersion
+  ) {
     return res.json(cached.payload);
   }
 
@@ -194,7 +348,16 @@ mmConsoleRouter.get('/snapshot', requireMMOrAdmin, (req, res) => {
     ...(includeLogs ? { selectedBotLogs } : {}),
   };
 
-  mmSnapshotCache.set(cacheKey, { payload, expiresAt: now + 1000 });
+  mmSnapshotCache.set(cacheKey, {
+    payload,
+    expiresAt: now + 2000,
+    ordersVersion: db.ordersVersion,
+    tradesCount: db.trades.length,
+    botsCount: db.botInstances.size,
+    botsVersion: db.botsVersion,
+    killSwitch: db.riskControls.isKillSwitchActive,
+    riskPolicyVer: db.riskControls.riskControlsPolicyVersion,
+  });
   if (mmSnapshotCache.size > 32) {
     for (const [k, v] of mmSnapshotCache.entries()) {
       if (v.expiresAt <= now) mmSnapshotCache.delete(k);

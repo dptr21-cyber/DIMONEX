@@ -89,6 +89,7 @@ class EngineTelemetryCollector {
 
   // Incremental trade scanner state for exact fee totals
   private lastScannedTradeCount = 0;
+  private lastTradesArrayRef: Trade[] | null = null;
   private cumulativeMakerFeesIdr = 0;
   private cumulativeTakerFeesIdr = 0;
   private perPairStats: Map<string, {
@@ -98,6 +99,18 @@ class EngineTelemetryCollector {
     makerFeesIdr: number;
     takerFeesIdr: number;
     volumeIdr: number;
+  }> = new Map();
+
+  // Short-lived state-versioned snapshot cache to avoid redundant sorting/series assembly under concurrent polls
+  private snapshotCache: Map<string, {
+    snapshot: EngineTelemetrySnapshot;
+    ordersVersion: number;
+    tradesCount: number;
+    opsSession: number;
+    cancelsSession: number;
+    botsCount: number;
+    bucketSec: number;
+    cachedAt: number;
   }> = new Map();
 
   private floorSecond(tsMs: number): number {
@@ -134,17 +147,6 @@ class EngineTelemetryCollector {
     }
   }
 
-  private tradeAmountToIdr(pairId: string, quoteUnitsStr: string): number {
-    const pair = db.tradingPairs.get(pairId);
-    const quoteDec = pair ? pair.quoteDecimals : (pairId.endsWith('-USDT') ? 6 : 2);
-    const quoteAmount = Number(BigInt(quoteUnitsStr || '0')) / (10 ** quoteDec);
-    if (pair?.quoteCurrency === 'USDT' || pairId.endsWith('-USDT')) {
-      const fxRate = fxConversionService.getCurrentRate()?.rate || 16350;
-      return quoteAmount * fxRate;
-    }
-    return quoteAmount;
-  }
-
   /**
    * Synchronize historical trades incrementally so Total Fee Generation
    * always matches 100% of db.trades ledger settlements without double counting.
@@ -152,9 +154,11 @@ class EngineTelemetryCollector {
   private syncTradesIncremental() {
     if (!this.isHydrated) {
       this.isHydrated = true;
-      // Seed recent order counts from db.orders within retention window
+      // Seed recent order counts from O(recent) index instead of full db.orders scan
       const cutoff = Date.now() - this.MAX_RETENTION_SEC * 1000;
-      for (const order of db.orders.values()) {
+      const recent = db.recentOrders180s;
+      for (let i = 0; i < recent.length; i++) {
+        const order = recent[i];
         if (order.createdAt >= cutoff) {
           const sec = this.floorSecond(order.createdAt);
           this.getOrCreateBucket(this.buckets, sec).ordersPlaced += 1;
@@ -168,24 +172,50 @@ class EngineTelemetryCollector {
       }
     }
 
-    // Handle array truncation if db.saveToDisk sliced db.trades
-    if (db.trades.length < this.lastScannedTradeCount) {
+    // Handle array truncation or replacement if db.saveToDisk sliced db.trades
+    if (
+      (this.lastTradesArrayRef !== null && db.trades !== this.lastTradesArrayRef) ||
+      db.trades.length < this.lastScannedTradeCount
+    ) {
       this.lastScannedTradeCount = 0;
       this.cumulativeMakerFeesIdr = 0;
       this.cumulativeTakerFeesIdr = 0;
       this.perPairStats.clear();
     }
+    this.lastTradesArrayRef = db.trades;
+
+    if (this.lastScannedTradeCount >= db.trades.length) {
+      return;
+    }
 
     const now = Date.now();
     const cutoff = this.floorSecond(now) - this.MAX_RETENTION_SEC * 1000;
+    const fxRate = fxConversionService.getCurrentRate()?.rate || 16350;
+    const pairScaleCache = new Map<string, { divisor: number; isUsdt: boolean }>();
+
+    const getScale = (pairId: string) => {
+      let cached = pairScaleCache.get(pairId);
+      if (!cached) {
+        const pair = db.tradingPairs.get(pairId);
+        const quoteDec = pair ? pair.quoteDecimals : (pairId.endsWith('-USDT') ? 6 : 2);
+        const isUsdt = pair?.quoteCurrency === 'USDT' || pairId.endsWith('-USDT');
+        cached = { divisor: 10 ** quoteDec, isUsdt };
+        pairScaleCache.set(pairId, cached);
+      }
+      return cached;
+    };
 
     for (let i = this.lastScannedTradeCount; i < db.trades.length; i++) {
       const trade: Trade = db.trades[i];
+      const { divisor, isUsdt } = getScale(trade.pairId);
+      const mult = isUsdt ? fxRate / divisor : 1 / divisor;
+
       const makerUnits = BigInt(trade.makerFee || '0');
       const takerUnits = BigInt(trade.takerFee || '0');
-      const makerIdr = this.tradeAmountToIdr(trade.pairId, trade.makerFee || '0');
-      const takerIdr = this.tradeAmountToIdr(trade.pairId, trade.takerFee || '0');
-      const volIdr = this.tradeAmountToIdr(trade.pairId, trade.quoteVolume || '0');
+      const quoteVolUnits = BigInt(trade.quoteVolume || '0');
+      const makerIdr = Number(makerUnits) * mult;
+      const takerIdr = Number(takerUnits) * mult;
+      const volIdr = Number(quoteVolUnits) * mult;
 
       this.cumulativeMakerFeesIdr += makerIdr;
       this.cumulativeTakerFeesIdr += takerIdr;
@@ -307,10 +337,25 @@ class EngineTelemetryCollector {
     this.syncTradesIncremental();
 
     const now = Date.now();
-    this.pruneOldBuckets(now);
-
     const clampedWindow = Math.min(180, Math.max(15, windowSeconds));
     const currentSec = this.floorSecond(now);
+    const cacheKey = `${clampedWindow}:${pairFilter}`;
+    const cached = this.snapshotCache.get(cacheKey);
+    if (
+      cached &&
+      cached.bucketSec === currentSec &&
+      cached.ordersVersion === db.ordersVersion &&
+      cached.tradesCount === db.trades.length &&
+      cached.opsSession === this.totalOrdersProcessedSession &&
+      cached.cancelsSession === this.totalOrdersCancelledSession &&
+      cached.botsCount === db.botInstances.size &&
+      now - cached.cachedAt < 500
+    ) {
+      return cached.snapshot;
+    }
+
+    this.pruneOldBuckets(now);
+
     const startSec = currentSec - (clampedWindow - 1) * 1000;
 
     const sourceMap = pairFilter !== 'ALL'
@@ -322,7 +367,6 @@ class EngineTelemetryCollector {
 
     let sumOps = 0;
     let peakOps = 0;
-    let activeOpsSeconds = 0;
     let windowFeesIdr = 0;
     let runningCumulativeWindowFee = 0;
 
@@ -337,7 +381,6 @@ class EngineTelemetryCollector {
 
       sumOps += ops;
       if (ops > peakOps) peakOps = ops;
-      if (ops > 0) activeOpsSeconds += 1;
 
       windowFeesIdr += feeGen;
       runningCumulativeWindowFee += feeGen;
@@ -348,11 +391,14 @@ class EngineTelemetryCollector {
 
       if (b && b.latencySamplesMs.length > 0) {
         const sorted = [...b.latencySamplesMs].sort((a, c) => a - c);
-        const total = sorted.reduce((acc, v) => acc + v, 0);
+        let total = 0;
+        for (let idx = 0; idx < sorted.length; idx++) {
+          total += sorted[idx];
+          allWindowLatencies.push(sorted[idx]);
+        }
         avgLat = Math.round((total / sorted.length) * 1000) / 1000;
         p95Lat = Math.round(this.percentile(sorted, 95) * 1000) / 1000;
         maxLat = Math.round(sorted[sorted.length - 1] * 1000) / 1000;
-        allWindowLatencies.push(...sorted);
       }
 
       series.push({
@@ -384,8 +430,12 @@ class EngineTelemetryCollector {
     const avgOps = Math.round((sumOps / clampedWindow) * 100) / 100;
 
     allWindowLatencies.sort((a, b) => a - b);
+    let latencySum = 0;
+    for (let idx = 0; idx < allWindowLatencies.length; idx++) {
+      latencySum += allWindowLatencies[idx];
+    }
     const avgLatencyMs = allWindowLatencies.length > 0
-      ? Math.round((allWindowLatencies.reduce((a, b) => a + b, 0) / allWindowLatencies.length) * 1000) / 1000
+      ? Math.round((latencySum / allWindowLatencies.length) * 1000) / 1000
       : 0;
     const p50LatencyMs = Math.round(this.percentile(allWindowLatencies, 50) * 1000) / 1000;
     const p95LatencyMs = Math.round(this.percentile(allWindowLatencies, 95) * 1000) / 1000;
@@ -423,13 +473,15 @@ class EngineTelemetryCollector {
     }
     pairBreakdown.sort((a, b) => b.totalFeesIdr - a.totalFeesIdr);
 
-    const openOrdersCount = Array.from(db.orders.values()).filter(
-      o => (pairFilter === 'ALL' || o.pairId === pairFilter) && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')
-    ).length;
+    // O(1) authoritative open orders count (global or per-pair) — avoids O(N) full scan over db.orders
+    const openOrdersCount = db.getOpenOrderCount(pairFilter);
 
-    const activeBotsCount = Array.from(db.botInstances.values()).filter(
-      b => (pairFilter === 'ALL' || b.pairId === pairFilter) && b.status === 'RUNNING'
-    ).length;
+    let activeBotsCount = 0;
+    for (const b of db.botInstances.values()) {
+      if ((pairFilter === 'ALL' || b.pairId === pairFilter) && b.status === 'RUNNING') {
+        activeBotsCount++;
+      }
+    }
 
     const totalMakerIdr = pairFilter === 'ALL'
       ? this.cumulativeMakerFeesIdr
@@ -438,7 +490,7 @@ class EngineTelemetryCollector {
       ? this.cumulativeTakerFeesIdr
       : (this.perPairStats.get(pairFilter)?.takerFeesIdr || 0);
 
-    return {
+    const snapshot: EngineTelemetrySnapshot = {
       timestamp: now,
       windowSeconds: clampedWindow,
       pairFilter,
@@ -468,6 +520,24 @@ class EngineTelemetryCollector {
       pairBreakdown,
       series
     };
+
+    this.snapshotCache.set(cacheKey, {
+      snapshot,
+      ordersVersion: db.ordersVersion,
+      tradesCount: db.trades.length,
+      opsSession: this.totalOrdersProcessedSession,
+      cancelsSession: this.totalOrdersCancelledSession,
+      botsCount: db.botInstances.size,
+      bucketSec: currentSec,
+      cachedAt: now,
+    });
+    if (this.snapshotCache.size > 32) {
+      for (const [k, v] of this.snapshotCache.entries()) {
+        if (now - v.cachedAt >= 500) this.snapshotCache.delete(k);
+      }
+    }
+
+    return snapshot;
   }
 }
 

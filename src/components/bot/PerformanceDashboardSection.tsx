@@ -8,10 +8,10 @@
  * using interactive D3.js SVG visualizations.
  */
 
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import * as d3 from 'd3';
 import { TrendingUp, RefreshCw } from 'lucide-react';
-import { safeFetchJson } from '../../lib/safeFetch.js';
+import { safeFetchJson, runSingleFlight } from '../../lib/safeFetch.js';
 import { TradingPairItem, PerformanceMetricPoint } from '../../types/index.js';
 import { SegmentedTabs } from '../ui/Tabs.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
@@ -68,37 +68,64 @@ export const PerformanceDashboardSection: React.FC<PerformanceDashboardSectionPr
     );
   }, [tradingPairs, selectedPairId]);
 
-  const loadMetrics = async (pairId: string, timeframe: string) => {
-    setIsLoading(true);
-    const token = localStorage.getItem('dimonex_auth_token');
-    try {
-      const res = await safeFetchJson<any>(
-        `/api/mm/performance/metrics?pairId=${pairId}&timeframe=${timeframe}`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-        }
-      );
+  const onSetFeedbackRef = useRef(onSetFeedback);
+  onSetFeedbackRef.current = onSetFeedback;
+  const abortCtrlRef = useRef<AbortController | null>(null);
 
-      if (res.ok && res.data) {
-        setSummary(res.data.summary);
-        setSeriesData(res.data.series || []);
-      } else {
-        onSetFeedback({ type: 'error', text: res.data?.error || 'Gagal memuat metrik kinerja.' });
+  const loadMetrics = useCallback(async (pairId: string, timeframe: string) => {
+    return runSingleFlight(`mm:performance:${pairId}:${timeframe}`, async () => {
+      abortCtrlRef.current?.abort();
+      const controller = new AbortController();
+      abortCtrlRef.current = controller;
+      setIsLoading(true);
+      const token = localStorage.getItem('dimonex_auth_token');
+      try {
+        const res = await safeFetchJson<any>(
+          `/api/mm/performance/metrics?pairId=${pairId}&timeframe=${timeframe}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: controller.signal,
+            cache: 'no-store',
+          }
+        );
+
+        if (res.aborted) return;
+        if (res.ok && res.data) {
+          setSummary(res.data.summary);
+          setSeriesData(res.data.series || []);
+        } else {
+          onSetFeedbackRef.current({ type: 'error', text: res.data?.error || 'Gagal memuat metrik kinerja.' });
+        }
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          onSetFeedbackRef.current({ type: 'error', text: err.message });
+        }
+      } finally {
+        if (abortCtrlRef.current === controller) {
+          setIsLoading(false);
+        }
       }
-    } catch (err: any) {
-      onSetFeedback({ type: 'error', text: err.message });
-    } finally {
-      setIsLoading(false);
-    }
-  };
+    });
+  }, []);
 
   useEffect(() => {
     loadMetrics(selectedPairId, selectedTimeframe);
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       loadMetrics(selectedPairId, selectedTimeframe);
     }, 15000);
-    return () => clearInterval(interval);
-  }, [selectedPairId, selectedTimeframe]);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        loadMetrics(selectedPairId, selectedTimeframe);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      abortCtrlRef.current?.abort();
+    };
+  }, [selectedPairId, selectedTimeframe, loadMetrics]);
 
   const formatIDR = (val: number): string => {
     return new Intl.NumberFormat('id-ID', {

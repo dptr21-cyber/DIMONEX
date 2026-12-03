@@ -242,20 +242,33 @@ export const BotConsoleView: React.FC<Props> = ({
     loadActiveBots();
     loadBotOpenOrders();
 
-    const pollInterval = isWebSocketSupported() ? 25000 : 5000;
+    return () => {
+      isDisposed = true;
+      if (reconnectTimeout) clearTimeout(reconnectTimeout);
+      if (ws) ws.close();
+    };
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) return;
+    const pollInterval = wsConnected ? 30000 : (isWebSocketSupported() ? 15000 : 8000);
     const fallbackInterval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       loadActiveBots();
       loadBotOpenOrders();
     }, pollInterval);
-
-    return () => {
-      isDisposed = true;
-      if (reconnectTimeout) clearTimeout(reconnectTimeout);
-      clearInterval(fallbackInterval);
-      if (ws) ws.close();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        loadActiveBots();
+        loadBotOpenOrders();
+      }
     };
-  }, [user]);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      clearInterval(fallbackInterval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [user, wsConnected]);
 
   // Set default prices when pair changes using accurate quoteDecimals
   useEffect(() => {

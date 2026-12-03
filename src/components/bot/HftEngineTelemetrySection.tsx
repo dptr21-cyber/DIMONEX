@@ -11,7 +11,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import * as d3 from 'd3';
 import { Play, Pause, RefreshCw } from 'lucide-react';
-import { safeFetchJson } from '../../lib/safeFetch.js';
+import { safeFetchJson, runSingleFlight } from '../../lib/safeFetch.js';
 import {
   TradingPairItem,
   EngineTelemetrySnapshot,
@@ -75,49 +75,76 @@ export const HftEngineTelemetrySection: React.FC<Props> = ({
   const opsSvgRef = useRef<SVGSVGElement | null>(null);
   const latencySvgRef = useRef<SVGSVGElement | null>(null);
   const feesSvgRef = useRef<SVGSVGElement | null>(null);
+  const onSetFeedbackRef = useRef(onSetFeedback);
+  onSetFeedbackRef.current = onSetFeedback;
+  const abortCtrlRef = useRef<AbortController | null>(null);
 
   const fetchTelemetry = useCallback(
     async (showSpinner = false) => {
-      if (showSpinner) setIsLoading(true);
-      const token = localStorage.getItem('dimonex_auth_token');
-      try {
-        const res = await safeFetchJson<EngineTelemetrySnapshot & { error?: string }>(
-          `/api/mm/engine/telemetry?windowSec=${windowSeconds}&pairId=${encodeURIComponent(pairFilter)}`,
-          {
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
-          }
-        );
+      return runSingleFlight(`mm:telemetry:${windowSeconds}:${pairFilter}`, async () => {
+        if (showSpinner) setIsLoading(true);
+        abortCtrlRef.current?.abort();
+        const controller = new AbortController();
+        abortCtrlRef.current = controller;
+        const token = localStorage.getItem('dimonex_auth_token');
+        try {
+          const res = await safeFetchJson<EngineTelemetrySnapshot & { error?: string }>(
+            `/api/mm/engine/telemetry?windowSec=${windowSeconds}&pairId=${encodeURIComponent(pairFilter)}`,
+            {
+              headers: token ? { Authorization: `Bearer ${token}` } : {},
+              signal: controller.signal,
+              cache: 'no-store',
+            }
+          );
 
-        if (res.ok && res.data && res.data.summary) {
-          setSnapshot(res.data);
-          setLastUpdated(Date.now());
-        } else if (showSpinner) {
-          onSetFeedback({
-            type: 'error',
-            text: res.data?.error || 'Gagal memuat telemetri matching engine.',
-          });
+          if (res.aborted) return;
+          if (res.ok && res.data && res.data.summary) {
+            setSnapshot(res.data);
+            setLastUpdated(Date.now());
+          } else if (showSpinner) {
+            onSetFeedbackRef.current({
+              type: 'error',
+              text: res.data?.error || 'Gagal memuat telemetri matching engine.',
+            });
+          }
+        } catch (err: any) {
+          if (err?.name === 'AbortError') return;
+          if (showSpinner) {
+            onSetFeedbackRef.current({ type: 'error', text: err?.message || 'Koneksi telemetri terputus.' });
+          }
+        } finally {
+          if (abortCtrlRef.current === controller) {
+            setIsLoading(false);
+          }
         }
-      } catch (err: any) {
-        if (showSpinner) {
-          onSetFeedback({ type: 'error', text: err?.message || 'Koneksi telemetri terputus.' });
-        }
-      } finally {
-        setIsLoading(false);
-      }
+      });
     },
-    [windowSeconds, pairFilter, onSetFeedback]
+    [windowSeconds, pairFilter]
   );
 
   useEffect(() => {
     fetchTelemetry(true);
+    return () => {
+      abortCtrlRef.current?.abort();
+    };
   }, [fetchTelemetry]);
 
   useEffect(() => {
     if (!isStreaming) return;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       fetchTelemetry(false);
     }, 1500);
-    return () => clearInterval(timer);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        fetchTelemetry(false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [isStreaming, fetchTelemetry]);
 
   const formatIDR = (val: number): string => {

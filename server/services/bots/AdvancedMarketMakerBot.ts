@@ -89,20 +89,26 @@ export class AdvancedMarketMakerBotExecutor {
       }
     }
 
-    // 2. Scan memory book for any orphaned open orders placed by this bot
-    for (const order of db.orders.values()) {
-      if (
-        order.pairId === bot.pairId &&
-        order.userId === botUser &&
-        (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED') &&
-        (order.clientOrderId?.startsWith(`amm-${bot.id.slice(4, 9)}`) || trackedIds.has(order.id))
-      ) {
-        try {
-          const res = matchingEngine.cancelOrder(order.id, botUser, bot.pairId);
-          if (res && res.status === 'CANCELLED') {
-            cancelledCount++;
-          }
-        } catch (e) {}
+    // 2. Scan indexed open orders for this pair to catch any orphaned open orders placed by this bot
+    const pairOpenIds = db.getOpenOrderIdsByPair(bot.pairId);
+    if (pairOpenIds && pairOpenIds.size > 0) {
+      const ammPrefix = `amm-${bot.id.slice(4, 9)}`;
+      for (const orderId of Array.from(pairOpenIds)) {
+        const order = db.orders.get(orderId);
+        if (
+          order &&
+          order.pairId === bot.pairId &&
+          order.userId === botUser &&
+          (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED') &&
+          (order.clientOrderId?.startsWith(ammPrefix) || trackedIds.has(order.id))
+        ) {
+          try {
+            const res = matchingEngine.cancelOrder(order.id, botUser, bot.pairId);
+            if (res && res.status === 'CANCELLED') {
+              cancelledCount++;
+            }
+          } catch (e) {}
+        }
       }
     }
 

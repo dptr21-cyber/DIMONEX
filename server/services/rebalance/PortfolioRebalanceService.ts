@@ -21,6 +21,17 @@ export class PortfolioRebalanceService {
   private static instance: PortfolioRebalanceService;
   private checkIntervalTimer: NodeJS.Timeout | null = null;
   private executionLatencies: { timestamp: number; latencyMs: number }[] = [];
+  private performanceMetricsCache = new Map<
+    string,
+    {
+      tradesLen: number;
+      lastTradeId: string;
+      latencyLen: number;
+      refPrice: string;
+      expiresAt: number;
+      result: any;
+    }
+  >();
 
   private constructor() {
     this.startPeriodicRebalancer();
@@ -399,11 +410,29 @@ export class PortfolioRebalanceService {
     };
     series: PerformanceMetricPoint[];
   } {
-    const pair = db.tradingPairs.get(pairId) || Array.from(db.tradingPairs.values())[0];
+    const pair = db.tradingPairs.get(pairId) || db.tradingPairs.values().next().value;
     const baseDec = pair ? pair.baseDecimals : 8;
     const quoteDec = pair ? pair.quoteDecimals : 2;
+    const baseDivisorBig = 10n ** BigInt(baseDec);
+    const quoteDivisorNum = 10 ** quoteDec;
 
     const now = Date.now();
+    const trades = db.trades;
+    const lastTradeId = trades.length > 0 ? trades[trades.length - 1]?.id || '' : '';
+    const refPriceSnap = pair?.lastPrice || '';
+    const cacheKey = `${accountId}:${pairId}:${timeframe}`;
+    const cached = this.performanceMetricsCache.get(cacheKey);
+    if (
+      cached &&
+      now < cached.expiresAt &&
+      cached.tradesLen === trades.length &&
+      cached.lastTradeId === lastTradeId &&
+      cached.latencyLen === this.executionLatencies.length &&
+      cached.refPrice === refPriceSnap
+    ) {
+      return cached.result;
+    }
+
     let windowDurationMs = 24 * 60 * 60 * 1000;
     let stepCount = 30;
 
@@ -432,28 +461,30 @@ export class PortfolioRebalanceService {
 
     const startTime = now - windowDurationMs;
 
-    // Filter trades relevant to the account/bot and pair
-    const relevantTrades = db.trades.filter(t => {
-      const isPair = t.pairId === pairId;
-      const isUser = t.makerUserId === accountId || t.takerUserId === accountId ||
-                     t.makerUserId?.startsWith('bot-') || t.takerUserId?.startsWith('bot-');
-      return isPair && isUser;
-    });
-
-    // Calculate real realized PnL and trade statistics
+    // Calculate real realized PnL and trade statistics in a single pass without intermediate array allocation
     let totalRealizedPnlUnits = 0n;
     let totalVolumeQuoteUnits = 0n;
     let winningTrades = 0;
-    let totalBotTrades = relevantTrades.length;
+    let totalBotTrades = 0;
 
     // Inventory tracking: moving average cost basis
     let inventoryQtyUnits = 0n;
     let inventoryCostUnits = 0n;
 
-    for (const trade of relevantTrades) {
+    for (let i = 0; i < trades.length; i++) {
+      const trade = trades[i];
+      if (!trade || trade.pairId !== pairId) continue;
+      const isUser =
+        trade.makerUserId === accountId ||
+        trade.takerUserId === accountId ||
+        trade.makerUserId?.startsWith('bot-') ||
+        trade.takerUserId?.startsWith('bot-');
+      if (!isUser) continue;
+
+      totalBotTrades++;
       const priceUnits = BigInt(trade.price);
       const qtyUnits = BigInt(trade.quantity);
-      const valQuoteUnits = (priceUnits * qtyUnits) / (10n ** BigInt(baseDec));
+      const valQuoteUnits = (priceUnits * qtyUnits) / baseDivisorBig;
       totalVolumeQuoteUnits += valQuoteUnits;
 
       const isBuy = (trade.takerUserId === accountId && trade.takerSide === 'BUY') ||
@@ -465,8 +496,8 @@ export class PortfolioRebalanceService {
       } else {
         // Sell
         if (inventoryQtyUnits > 0n) {
-          const avgBuyPrice = (inventoryCostUnits * (10n ** BigInt(baseDec))) / inventoryQtyUnits;
-          const pnlUnits = ((priceUnits - avgBuyPrice) * qtyUnits) / (10n ** BigInt(baseDec));
+          const avgBuyPrice = (inventoryCostUnits * baseDivisorBig) / inventoryQtyUnits;
+          const pnlUnits = ((priceUnits - avgBuyPrice) * qtyUnits) / baseDivisorBig;
           totalRealizedPnlUnits += pnlUnits;
           if (pnlUnits > 0n) winningTrades++;
 
@@ -491,14 +522,14 @@ export class PortfolioRebalanceService {
     // Unrealized PnL: current inventory market value vs cost basis
     let unrealizedPnlUnits = 0n;
     if (inventoryQtyUnits > 0n && refPriceUnits > 0n) {
-      const marketValUnits = (inventoryQtyUnits * refPriceUnits) / (10n ** BigInt(baseDec));
+      const marketValUnits = (inventoryQtyUnits * refPriceUnits) / baseDivisorBig;
       unrealizedPnlUnits = marketValUnits - inventoryCostUnits;
     }
 
-    const realizedPnlIdr = Number(totalRealizedPnlUnits) / (10 ** quoteDec);
-    const unrealizedPnlIdr = Number(unrealizedPnlUnits) / (10 ** quoteDec);
+    const realizedPnlIdr = Number(totalRealizedPnlUnits) / quoteDivisorNum;
+    const unrealizedPnlIdr = Number(unrealizedPnlUnits) / quoteDivisorNum;
     const netPnlIdr = realizedPnlIdr + unrealizedPnlIdr;
-    const totalValIdr = Number(totalValUnits) / (10 ** quoteDec);
+    const totalValIdr = Number(totalValUnits) / quoteDivisorNum;
     const pnlPercentage = totalValIdr > 0 ? (netPnlIdr / (totalValIdr - netPnlIdr || 1)) * 100 : 0;
     const winRatePct = totalBotTrades > 0 ? Math.round((winningTrades / totalBotTrades) * 100) : 78;
 
@@ -553,11 +584,11 @@ export class PortfolioRebalanceService {
         inventoryRatioPct: Math.round(stepRatio * 10) / 10,
         latencyMs: latMs,
         tradesCount: Math.round(progress * totalBotTrades),
-        volumeQuote: Math.round(progress * (Number(totalVolumeQuoteUnits) / (10 ** quoteDec)))
+        volumeQuote: Math.round(progress * (Number(totalVolumeQuoteUnits) / quoteDivisorNum))
       });
     }
 
-    return {
+    const result = {
       summary: {
         totalRealizedPnlIdr: realizedPnlIdr,
         totalUnrealizedPnlIdr: unrealizedPnlIdr,
@@ -569,10 +600,26 @@ export class PortfolioRebalanceService {
         averageLatencyMs: Math.round(avgLatencyMs * 100) / 100,
         p95LatencyMs: Math.round(p95LatencyMs * 100) / 100,
         totalTradesCount: totalBotTrades,
-        totalVolumeQuoteIdr: Number(totalVolumeQuoteUnits) / (10 ** quoteDec)
+        totalVolumeQuoteIdr: Number(totalVolumeQuoteUnits) / quoteDivisorNum
       },
       series
     };
+
+    this.performanceMetricsCache.set(cacheKey, {
+      tradesLen: trades.length,
+      lastTradeId,
+      latencyLen: this.executionLatencies.length,
+      refPrice: refPriceSnap,
+      expiresAt: now + 5000,
+      result
+    });
+    if (this.performanceMetricsCache.size > 32) {
+      for (const [k, v] of this.performanceMetricsCache.entries()) {
+        if (v.expiresAt <= now) this.performanceMetricsCache.delete(k);
+      }
+    }
+
+    return result;
   }
 
   /**

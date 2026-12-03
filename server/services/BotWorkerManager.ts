@@ -441,6 +441,7 @@ export class BotWorkerManager {
     bot.startedAt = Date.now();
     bot.lastHeartbeat = Date.now();
     bot.errorInfo = undefined;
+    db.botsVersion++;
     this.addLog(bot, `Worker bot dimulai (Lease ID: ${leaseId.slice(0, 8)}, Environment: ${bot.environment}).`, 'INFO');
 
     if (bot.botType === 'ORDER_BOT') {
@@ -484,6 +485,7 @@ export class BotWorkerManager {
 
     bot.status = 'PAUSED';
     bot.lastHeartbeat = Date.now();
+    db.botsVersion++;
     this.addLog(bot, 'Bot dijeda sementara (PAUSED). Order terbuka dipertahankan.', 'INFO');
     db.scheduleSave();
     return true;
@@ -507,6 +509,7 @@ export class BotWorkerManager {
     bot.status = 'STOPPED';
     bot.stoppedAt = Date.now();
     bot.lastHeartbeat = Date.now();
+    db.botsVersion++;
     this.addLog(bot, 'Bot dihentikan secara permanen (STOPPED).', 'INFO');
 
     let cancelledOrdersCount = 0;
@@ -570,12 +573,14 @@ export class BotWorkerManager {
       createdAt: Date.now()
     });
 
+    db.botsVersion++;
     db.scheduleSave();
     return { haltedBots, cancelledOrders: totalCancelledOrders };
   }
 
   public resetEmergencyKillSwitch() {
     db.riskControls.isKillSwitchActive = false;
+    db.botsVersion++;
     db.auditLogs.push({
       id: crypto.randomUUID(),
       actorId: 'ADMIN',
@@ -610,6 +615,7 @@ export class BotWorkerManager {
     });
 
     db.botInstances.delete(botId);
+    db.botsVersion++;
     db.scheduleSave();
 
     return {

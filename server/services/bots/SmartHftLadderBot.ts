@@ -515,15 +515,20 @@ export class SmartHftLadderBotExecutor {
       }
     } catch {}
 
-    // Deep reconciliation against db.orders
+    // Deep reconciliation against indexed open orders for this pair
     try {
-      for (const ord of db.orders.values()) {
-        if (
-          ord.pairId === bot.pairId &&
-          (ord.status === 'NEW' || ord.status === 'PARTIALLY_FILLED') &&
-          (ord.userId === botUser || (ord.clientOrderId && ord.clientOrderId.startsWith('shft-')))
-        ) {
-          orderIdsToCancel.add(ord.id);
+      const pairOpenIds = db.getOpenOrderIdsByPair(bot.pairId);
+      if (pairOpenIds) {
+        for (const ordId of pairOpenIds) {
+          const ord = db.orders.get(ordId);
+          if (
+            ord &&
+            ord.pairId === bot.pairId &&
+            (ord.status === 'NEW' || ord.status === 'PARTIALLY_FILLED') &&
+            (ord.userId === botUser || (ord.clientOrderId && ord.clientOrderId.startsWith('shft-')))
+          ) {
+            orderIdsToCancel.add(ord.id);
+          }
         }
       }
     } catch {}

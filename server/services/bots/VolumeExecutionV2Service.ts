@@ -448,16 +448,20 @@ class VolumeExecutionV2Service {
       return false;
     }
 
-    // Fallback scan over authoritative db.orders when getRawOrders isn't used
-    for (const resting of db.orders.values()) {
-      if (resting.pairId !== pairId) continue;
-      if (resting.userId !== userId) continue;
-      if (resting.status !== 'NEW' && resting.status !== 'PARTIALLY_FILLED') continue;
-      if (side === 'BUY' && resting.side === 'SELL' && BigInt(resting.price) <= orderPriceUnits) {
-        return true;
-      }
-      if (side === 'SELL' && resting.side === 'BUY' && BigInt(resting.price) >= orderPriceUnits) {
-        return true;
+    // Fallback scan over indexed open orders for pairId when getRawOrders isn't used
+    const pairOpenIds = db.getOpenOrderIdsByPair(pairId);
+    if (pairOpenIds) {
+      for (const ordId of pairOpenIds) {
+        const resting = db.orders.get(ordId);
+        if (!resting || resting.pairId !== pairId) continue;
+        if (resting.userId !== userId) continue;
+        if (resting.status !== 'NEW' && resting.status !== 'PARTIALLY_FILLED') continue;
+        if (side === 'BUY' && resting.side === 'SELL' && BigInt(resting.price) <= orderPriceUnits) {
+          return true;
+        }
+        if (side === 'SELL' && resting.side === 'BUY' && BigInt(resting.price) >= orderPriceUnits) {
+          return true;
+        }
       }
     }
     return false;

@@ -102,12 +102,27 @@ export interface MarketRegimeReport {
 }
 
 export class TimeframeAnalyticsService {
+  private analysisCache = new Map<
+    string,
+    { signature: string; cachedAt: number; report: MarketRegimeReport }
+  >();
+
   /**
    * Calculate full indicators and classify market regime for a pair on a given timeframe.
    */
   public analyze(pairId: string, tf: string = '15m'): MarketRegimeReport {
+    const normalizedTf = klineService.normalizeResolution(tf);
     const candles = klineService.getCandles(pairId, tf, 220);
     const pair = db.tradingPairs.get(pairId);
+    const lastCandle = candles.length > 0 ? candles[candles.length - 1] : undefined;
+    const signature = `${candles.length}:${lastCandle?.time ?? 0}:${lastCandle?.close ?? 0}:${lastCandle?.high ?? 0}:${lastCandle?.low ?? 0}:${lastCandle?.volume ?? 0}:${pair?.lastPrice ?? ''}`;
+    const cacheKey = `${pairId}:${normalizedTf}`;
+    const now = Date.now();
+    const cached = this.analysisCache.get(cacheKey);
+    if (cached && cached.signature === signature && now - cached.cachedAt < 2000) {
+      return { ...cached.report, timestamp: now };
+    }
+
     const quoteDec = pair ? (pair.quoteDecimals ?? (pair.quoteCurrency === 'USDT' ? 6 : 2)) : 2;
 
     const currentPrice = candles.length > 0 
@@ -139,10 +154,10 @@ export class TimeframeAnalyticsService {
         volume: { currentVolume: 0, volumeSma20: 0, volumeSurgeRatio: 1.0 }
       };
 
-      return {
+      const fallbackReport: MarketRegimeReport = {
         pairId,
-        timeframe: klineService.normalizeResolution(tf),
-        timestamp: Date.now(),
+        timeframe: normalizedTf,
+        timestamp: now,
         regime: 'SIDEWAYS',
         confidenceScorePct: 50,
         summary: 'Data historis awal terbentuk; pasar dalam fase netral/sideways.',
@@ -150,11 +165,11 @@ export class TimeframeAnalyticsService {
         volatilityLevel: 'LOW',
         indicators: fallbackIndicators
       };
+      this.analysisCache.set(cacheKey, { signature, cachedAt: now, report: fallbackReport });
+      return fallbackReport;
     }
 
     const closes = candles.map(c => c.close);
-    const highs = candles.map(c => c.high);
-    const lows = candles.map(c => c.low);
     const volumes = candles.map(c => c.volume);
 
     // 1. Moving Averages
@@ -214,10 +229,10 @@ export class TimeframeAnalyticsService {
       indicators
     );
 
-    return {
+    const report: MarketRegimeReport = {
       pairId,
-      timeframe: klineService.normalizeResolution(tf),
-      timestamp: Date.now(),
+      timeframe: normalizedTf,
+      timestamp: now,
       regime,
       confidenceScorePct,
       summary,
@@ -225,6 +240,12 @@ export class TimeframeAnalyticsService {
       volatilityLevel,
       indicators
     };
+    this.analysisCache.set(cacheKey, { signature, cachedAt: now, report });
+    if (this.analysisCache.size > 64) {
+      const oldest = this.analysisCache.keys().next().value;
+      if (oldest) this.analysisCache.delete(oldest);
+    }
+    return report;
   }
 
   // ==========================================

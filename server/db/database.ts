@@ -226,6 +226,17 @@ class DatabaseStore {
   orders: Map<string, Order>;
   ordersByUser: Map<string, Set<string>> = new Map();
   openOrderIds: Set<string> = new Set();
+  openOrderIdsByPair: Map<string, Set<string>> = new Map();
+  openOrderIdsByUser: Map<string, Set<string>> = new Map();
+  botClientOrderIds: Set<string> = new Set();
+  recentOrders180s: Array<{ pairId: string; createdAt: number }> = [];
+  ordersVersion = 0;
+  botsVersion = 0;
+  private topBotClientOrdersSorted: Order[] = [];
+  private topBotClientOrdersPending: Order[] = [];
+  private topBotClientOrdersDirty = false;
+  private topBotClientOrdersTrackedIds: Set<string> = new Set();
+  private lastRecentPruneAt = 0;
   trades: Trade[] = [];
   fiatTransactions: Map<string, FiatTransaction> = new Map();
   cryptoTransactions: Map<string, CryptoTransaction> = new Map();
@@ -303,7 +314,9 @@ class DatabaseStore {
     });
 
     this.orders = new TrackedMap<string, Order>({
-      onWrite: (id, order) => {
+      onWrite: (id, order, prev) => {
+        this.ordersVersion++;
+
         let userSet = this.ordersByUser.get(order.userId);
         if (!userSet) {
           userSet = new Set();
@@ -311,10 +324,58 @@ class DatabaseStore {
         }
         userSet.add(id);
 
-        if (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED') {
+        const isOpen = order.status === 'NEW' || order.status === 'PARTIALLY_FILLED';
+        if (isOpen) {
           this.openOrderIds.add(id);
+          let pairOpen = this.openOrderIdsByPair.get(order.pairId);
+          if (!pairOpen) {
+            pairOpen = new Set();
+            this.openOrderIdsByPair.set(order.pairId, pairOpen);
+          }
+          pairOpen.add(id);
+
+          let userOpen = this.openOrderIdsByUser.get(order.userId);
+          if (!userOpen) {
+            userOpen = new Set();
+            this.openOrderIdsByUser.set(order.userId, userOpen);
+          }
+          userOpen.add(id);
         } else {
           this.openOrderIds.delete(id);
+          this.openOrderIdsByPair.get(order.pairId)?.delete(id);
+          const uOpen = this.openOrderIdsByUser.get(order.userId);
+          if (uOpen) {
+            uOpen.delete(id);
+            if (uOpen.size === 0) this.openOrderIdsByUser.delete(order.userId);
+          }
+        }
+
+        if (order.clientOrderId && order.clientOrderId.startsWith('bot-')) {
+          this.botClientOrderIds.add(id);
+          if (!this.topBotClientOrdersDirty) {
+            this.topBotClientOrdersPending.push(order);
+            this.topBotClientOrdersTrackedIds.add(id);
+            if (this.topBotClientOrdersPending.length > 1000) {
+              this.compactTopBotClientOrdersCache(500);
+            }
+          }
+        } else if (prev?.clientOrderId?.startsWith('bot-')) {
+          this.botClientOrderIds.delete(id);
+          if (this.topBotClientOrdersTrackedIds.has(id)) {
+            this.topBotClientOrdersDirty = true;
+          }
+        }
+
+        if (!prev) {
+          const now = Date.now();
+          if (order.createdAt >= now - 200_000) {
+            this.recentOrders180s.push({ pairId: order.pairId, createdAt: order.createdAt });
+            if (this.recentOrders180s.length > 10_000 && now - this.lastRecentPruneAt > 5_000) {
+              this.lastRecentPruneAt = now;
+              const cutoff = now - 190_000;
+              this.recentOrders180s = this.recentOrders180s.filter(r => r.createdAt >= cutoff);
+            }
+          }
         }
 
         if (!this.isHydrating) {
@@ -322,12 +383,31 @@ class DatabaseStore {
         }
       },
       onRemove: (id, prev) => {
+        this.ordersVersion++;
         this.ordersByUser.get(prev.userId)?.delete(id);
         this.openOrderIds.delete(id);
+        this.openOrderIdsByPair.get(prev.pairId)?.delete(id);
+        const uOpen = this.openOrderIdsByUser.get(prev.userId);
+        if (uOpen) {
+          uOpen.delete(id);
+          if (uOpen.size === 0) this.openOrderIdsByUser.delete(prev.userId);
+        }
+        if (this.botClientOrderIds.delete(id) && this.topBotClientOrdersTrackedIds.has(id)) {
+          this.topBotClientOrdersDirty = true;
+        }
       },
       onClear: () => {
+        this.ordersVersion++;
         this.ordersByUser.clear();
         this.openOrderIds.clear();
+        this.openOrderIdsByPair.clear();
+        this.openOrderIdsByUser.clear();
+        this.botClientOrderIds.clear();
+        this.recentOrders180s = [];
+        this.topBotClientOrdersSorted = [];
+        this.topBotClientOrdersPending = [];
+        this.topBotClientOrdersTrackedIds.clear();
+        this.topBotClientOrdersDirty = false;
       },
     });
 
@@ -901,13 +981,19 @@ class DatabaseStore {
     for (const asset of this.assets.values()) {
       if (asset.symbol) set.add(asset.symbol.toUpperCase());
     }
-    for (const sym of this.deletedAssetSymbols) {
-      // Remove deleted symbol if no active trading pair references it
-      const hasPair = Array.from(this.tradingPairs.values()).some(
-        p => p.baseCurrency.toUpperCase() === sym || p.quoteCurrency.toUpperCase() === sym
-      );
-      if (!hasPair && sym !== 'IDR') {
-        set.delete(sym);
+    if (this.deletedAssetSymbols.size > 0) {
+      for (const sym of this.deletedAssetSymbols) {
+        if (sym === 'IDR') continue;
+        let hasPair = false;
+        for (const p of this.tradingPairs.values()) {
+          if (p.baseCurrency.toUpperCase() === sym || p.quoteCurrency.toUpperCase() === sym) {
+            hasPair = true;
+            break;
+          }
+        }
+        if (!hasPair) {
+          set.delete(sym);
+        }
       }
     }
     return Array.from(set);
@@ -916,10 +1002,13 @@ class DatabaseStore {
   getUserAccounts(userId: string): LedgerAccount[] {
     const result: LedgerAccount[] = [];
     const currencies = this.getAllCurrencies();
+    const currencySet = new Set<string>(currencies);
+    const prefix = `${userId}:`;
     for (const key of this.accountIndex.keys()) {
-      if (key.startsWith(`${userId}:`)) {
-        const curr = key.split(':')[1];
-        if (curr && !currencies.includes(curr)) {
+      if (key.startsWith(prefix)) {
+        const curr = key.slice(prefix.length);
+        if (curr && !currencySet.has(curr)) {
+          currencySet.add(curr);
           currencies.push(curr);
         }
       }
@@ -928,6 +1017,124 @@ class DatabaseStore {
       result.push(this.createOrGetAccount(userId, curr));
     }
     return result;
+  }
+
+  private compactTopBotClientOrdersCache(keepCount = 500): void {
+    const dedup = new Map<string, Order>();
+    for (let i = 0; i < this.topBotClientOrdersSorted.length; i++) {
+      const o = this.topBotClientOrdersSorted[i];
+      dedup.set(o.id, o);
+    }
+    for (let i = 0; i < this.topBotClientOrdersPending.length; i++) {
+      const o = this.topBotClientOrdersPending[i];
+      dedup.set(o.id, o);
+    }
+    const merged = Array.from(dedup.values());
+    merged.sort((a, b) => b.createdAt - a.createdAt);
+    if (merged.length > keepCount) {
+      merged.length = keepCount;
+    }
+    this.topBotClientOrdersSorted = merged;
+    this.topBotClientOrdersPending = [];
+    this.topBotClientOrdersTrackedIds.clear();
+    for (let i = 0; i < merged.length; i++) {
+      this.topBotClientOrdersTrackedIds.add(merged[i].id);
+    }
+  }
+
+  public getTopBotClientOrders(limit = 200): Order[] {
+    if (this.botClientOrderIds.size === 0) return [];
+    const cacheCapacity = Math.max(500, limit);
+    if (this.topBotClientOrdersDirty || limit > 500) {
+      const all: Order[] = [];
+      for (const id of this.botClientOrderIds) {
+        const o = this.orders.get(id);
+        if (o) all.push(o);
+      }
+      all.sort((a, b) => b.createdAt - a.createdAt);
+      if (limit <= 500) {
+        this.topBotClientOrdersSorted = all.slice(0, cacheCapacity);
+        this.topBotClientOrdersPending = [];
+        this.topBotClientOrdersTrackedIds.clear();
+        for (const o of this.topBotClientOrdersSorted) {
+          this.topBotClientOrdersTrackedIds.add(o.id);
+        }
+        this.topBotClientOrdersDirty = false;
+      }
+      return all.slice(0, limit);
+    }
+
+    if (this.topBotClientOrdersPending.length > 0) {
+      this.compactTopBotClientOrdersCache(cacheCapacity);
+    }
+    return this.topBotClientOrdersSorted.slice(0, limit);
+  }
+
+  public getOpenOrderCount(pairFilter = 'ALL'): number {
+    if (!pairFilter || pairFilter === 'ALL') {
+      return this.openOrderIds.size;
+    }
+    return this.openOrderIdsByPair.get(pairFilter)?.size || 0;
+  }
+
+  public getOpenOrderIdsByPair(pairId: string): ReadonlySet<string> | undefined {
+    return this.openOrderIdsByPair.get(pairId);
+  }
+
+  public getOpenOrderIdsByUser(userId: string): ReadonlySet<string> | undefined {
+    return this.openOrderIdsByUser.get(userId);
+  }
+
+  public reconcileOpenOrderIndexes(): {
+    totalOrders: number;
+    openOrders: number;
+    pairsWithOpenOrders: number;
+  } {
+    this.ordersByUser.clear();
+    this.openOrderIds.clear();
+    this.openOrderIdsByPair.clear();
+    this.openOrderIdsByUser.clear();
+    this.botClientOrderIds.clear();
+    this.topBotClientOrdersSorted = [];
+    this.topBotClientOrdersPending = [];
+    this.topBotClientOrdersTrackedIds.clear();
+    this.topBotClientOrdersDirty = true;
+
+    for (const [id, order] of this.orders.entries()) {
+      let userSet = this.ordersByUser.get(order.userId);
+      if (!userSet) {
+        userSet = new Set();
+        this.ordersByUser.set(order.userId, userSet);
+      }
+      userSet.add(id);
+
+      if (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED') {
+        this.openOrderIds.add(id);
+        let pairOpen = this.openOrderIdsByPair.get(order.pairId);
+        if (!pairOpen) {
+          pairOpen = new Set();
+          this.openOrderIdsByPair.set(order.pairId, pairOpen);
+        }
+        pairOpen.add(id);
+
+        let userOpen = this.openOrderIdsByUser.get(order.userId);
+        if (!userOpen) {
+          userOpen = new Set();
+          this.openOrderIdsByUser.set(order.userId, userOpen);
+        }
+        userOpen.add(id);
+      }
+
+      if (order.clientOrderId && order.clientOrderId.startsWith('bot-')) {
+        this.botClientOrderIds.add(id);
+      }
+    }
+
+    return {
+      totalOrders: this.orders.size,
+      openOrders: this.openOrderIds.size,
+      pairsWithOpenOrders: this.openOrderIdsByPair.size,
+    };
   }
 
   public getUserOrders(userId: string): Order[] {
@@ -944,10 +1151,9 @@ class DatabaseStore {
   public getUserOpenOrders(userId: string, includeMMBotOrders = false): Order[] {
     const list: Order[] = [];
     if (!includeMMBotOrders) {
-      const ids = this.ordersByUser.get(userId);
+      const ids = this.openOrderIdsByUser.get(userId);
       if (!ids || ids.size === 0) return [];
       for (const id of ids) {
-        if (!this.openOrderIds.has(id)) continue;
         const o = this.orders.get(id);
         if (o && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')) {
           list.push(o);
