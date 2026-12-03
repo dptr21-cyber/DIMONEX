@@ -13,6 +13,7 @@ import { PageHeader } from '../ui/PanelHeader.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
 import { Button } from '../ui/Button.js';
 import { Input } from '../ui/Input.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 
 interface Props {
   user: UserProfile | null;
@@ -55,7 +56,7 @@ export const KycView: React.FC<Props> = ({ user, onKycUpdated, onOpenAuthModal }
     setIsSubmitting(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/kyc/submit', {
+      const res = await apiFetch('/api/kyc/submit', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

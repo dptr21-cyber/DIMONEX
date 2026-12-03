@@ -28,7 +28,6 @@ import { KycView } from './components/kyc/KycView.js';
 import { SecurityView } from './components/security/SecurityView.js';
 import { AdminView } from './components/admin/AdminView.js';
 import { BotConsoleView } from './components/bot/BotConsoleView.js';
-import { MMConsoleView } from './components/bot/MMConsoleView.js';
 import { TradingBotsView } from './components/bot/TradingBotsView.js';
 import { ModularStrategyDashboard } from './components/bot/modular/ModularStrategyDashboard.js';
 import { CopyTradingView } from './components/copy/CopyTradingView.js';
@@ -45,11 +44,12 @@ import { StatusBadge } from './components/ui/StatusBadge.js';
 import { SegmentedTabs } from './components/ui/Tabs.js';
 import { TradingPairItem, TradeItem, OrderItem, UserProfile, UserBalance, AppLanguage, SpotLayoutPreset } from './types/index.js';
 import { formatCrypto, formatQuotePrice, formatPairVolume, safeBigInt, formatUnitsToDecimal } from './lib/formatters.js';
-import { safeFetchJson, runSingleFlight } from './lib/safeFetch.js';
+import { safeFetchJson, runSingleFlight, apiFetch } from './lib/safeFetch.js';
+import { resolveCoreWsUrl, getCrossAppUrls } from './lib/envConfig.js';
 import { loadAssetRegistry, hydrateAssetRegistryFromList } from './lib/assetRegistry.js';
 import { isWebSocketSupported, reportWebSocketSuccess, reportWebSocketFailure } from './utils/wsHelper.js';
 import { SpotPreferencesModal, SPOT_LAYOUT_LABELS } from './components/trading/SpotPreferencesModal.js';
-import { ChevronDown, Search, Zap, Bot, Building2, SlidersHorizontal, Eye, EyeOff, Cpu } from 'lucide-react';
+import { ChevronDown, Search, Zap, Bot, Building2, SlidersHorizontal, Eye, EyeOff, Cpu, ExternalLink } from 'lucide-react';
 
 export type ActiveViewType =
   | 'OVERVIEW'
@@ -91,13 +91,15 @@ function AppContent() {
     return 'TRADE';
   });
 
-  const [botConsoleMode, setBotConsoleMode] = useState<'STRATEGIES' | 'MODULAR_BOT' | 'AUTOMATED' | 'MM_CONSOLE'>('MODULAR_BOT');
+  const [botConsoleMode, setBotConsoleMode] = useState<'STRATEGIES' | 'MODULAR_BOT' | 'AUTOMATED'>('MODULAR_BOT');
   const [lang, setLangState] = useState<AppLanguage>(() => {
     return (localStorage.getItem('dimonex_lang') as AppLanguage) || 'EN';
   });
   const [displayCurrency, setDisplayCurrency] = useState<'USDT' | 'IDR'>('IDR');
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [user, setUser] = useState<UserProfile | null>(null);
+  const userRef = useRef<UserProfile | null>(null);
+  userRef.current = user;
 
   // Order book sub-view mode (Book vs Depth D3) on trading terminal
   const [orderBookTab, setOrderBookTab] = useState<'BOOK' | 'DEPTH'>('BOOK');
@@ -187,13 +189,13 @@ function AppContent() {
 
   const refreshUnreadNotifications = useCallback(async () => {
     const token = localStorage.getItem('dimonex_auth_token');
-    if (!token) {
+    if (!token && !userRef.current) {
       setUnreadNotificationsCount(0);
       return;
     }
     try {
       const res = await safeFetchJson<{ unreadCount: number }>('/api/notifications/unread-count', {
-        headers: { Authorization: `Bearer ${token}` },
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       });
       if (res.ok && typeof res.data?.unreadCount === 'number') {
         setUnreadNotificationsCount(res.data.unreadCount);
@@ -265,7 +267,13 @@ function AppContent() {
   };
 
   const handleLogout = () => {
+    const token = localStorage.getItem('dimonex_auth_token');
+    apiFetch('/api/auth/logout', {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    }).catch(() => {});
     localStorage.removeItem('dimonex_auth_token');
+    userRef.current = null;
     setUser(null);
     setBalances([]);
     setOpenOrders([]);
@@ -320,11 +328,11 @@ function AppContent() {
 
   const refreshBalances = useCallback(async () => {
     const token = localStorage.getItem('dimonex_auth_token');
-    if (!token) return;
+    if (!token && !userRef.current) return;
     return runSingleFlight('app:balances', async () => {
       try {
         const res = await safeFetchJson<UserBalance[]>('/api/wallet/balances', {
-          headers: { 'Authorization': `Bearer ${token}` }
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         });
         if (res.ok && Array.isArray(res.data)) {
           setBalances(applyPendingOptimisticLocks(res.data));
@@ -335,7 +343,7 @@ function AppContent() {
 
   const refreshUserOrders = useCallback(async (optimisticOrder?: OrderItem) => {
     const token = localStorage.getItem('dimonex_auth_token');
-    if (!token) return;
+    if (!token && !userRef.current) return;
 
     if (optimisticOrder) {
       setOpenOrders(prev => {
@@ -351,9 +359,10 @@ function AppContent() {
     return runSingleFlight('app:user-orders', async () => {
       setIsLoadingOrders(true);
       try {
+        const authHeaders = token ? { Authorization: `Bearer ${token}` } : undefined;
         const [openRes, histRes] = await Promise.all([
-          safeFetchJson<OrderItem[]>('/api/trading/orders/open', { headers: { 'Authorization': `Bearer ${token}` } }),
-          safeFetchJson<OrderItem[]>('/api/trading/orders/history', { headers: { 'Authorization': `Bearer ${token}` } })
+          safeFetchJson<OrderItem[]>('/api/trading/orders/open', { headers: authHeaders }),
+          safeFetchJson<OrderItem[]>('/api/trading/orders/history', { headers: authHeaders })
         ]);
         const histOrders = histRes.ok && Array.isArray(histRes.data) ? histRes.data : [];
         if (histRes.ok && Array.isArray(histRes.data)) setOrderHistory(histOrders);
@@ -403,54 +412,55 @@ function AppContent() {
     } catch (e) {}
 
     const token = localStorage.getItem('dimonex_auth_token');
-    if (token) {
-      try {
-        const res = await safeFetchJson<any>('/api/auth/me', {
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
-        if (res.ok && res.data?.user) {
-          const data = res.data;
-          const serverPrefs = data.preferences || data.user?.preferences;
-          const restoredLayout: SpotLayoutPreset =
-            serverPrefs?.spotLayout &&
-            ['CLASSIC', 'PRO_TERMINAL', 'CHART_FOCUS'].includes(serverPrefs.spotLayout)
-              ? serverPrefs.spotLayout
-              : 'CLASSIC';
-          const restoredHideTrades =
-            typeof serverPrefs?.hideRecentTradesInChartFocus === 'boolean'
-              ? serverPrefs.hideRecentTradesInChartFocus
-              : true;
+    try {
+      const res = await safeFetchJson<any>('/api/auth/me', {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (res.ok && res.data?.user) {
+        const data = res.data;
+        const serverPrefs = data.preferences || data.user?.preferences;
+        const restoredLayout: SpotLayoutPreset =
+          serverPrefs?.spotLayout &&
+          ['CLASSIC', 'PRO_TERMINAL', 'CHART_FOCUS'].includes(serverPrefs.spotLayout)
+            ? serverPrefs.spotLayout
+            : 'CLASSIC';
+        const restoredHideTrades =
+          typeof serverPrefs?.hideRecentTradesInChartFocus === 'boolean'
+            ? serverPrefs.hideRecentTradesInChartFocus
+            : true;
 
-          setUser({
-            ...data.user,
-            preferences: {
-              spotLayout: restoredLayout,
-              hideRecentTradesInChartFocus: restoredHideTrades,
-              updatedAt: serverPrefs?.updatedAt,
-            },
-            kycStatus: data.kyc?.status || 'approved',
-            kycTier: data.kyc?.tierLevel || 2,
-            fullName: data.kyc?.fullName || (data.user.email.includes('admin') ? 'Super Admin' : 'Active Trader')
-          });
-          setSpotLayout(restoredLayout);
-          setHideRecentTradesInChartFocus(restoredHideTrades);
-          writeLocalSpotPrefs(
-            { spotLayout: restoredLayout, hideRecentTradesInChartFocus: restoredHideTrades },
-            data.user.id
-          );
-          refreshBalances();
-          refreshUserOrders();
-          refreshUnreadNotifications();
-        } else if (res.status === 401) {
-          localStorage.removeItem('dimonex_auth_token');
-          setUser(null);
-          setUnreadNotificationsCount(0);
-          const guestPrefs = readLocalSpotPrefs();
-          setSpotLayout(guestPrefs.spotLayout);
-          setHideRecentTradesInChartFocus(guestPrefs.hideRecentTradesInChartFocus);
-        }
-      } catch (e) {}
-    }
+        const restoredUser: UserProfile = {
+          ...data.user,
+          preferences: {
+            spotLayout: restoredLayout,
+            hideRecentTradesInChartFocus: restoredHideTrades,
+            updatedAt: serverPrefs?.updatedAt,
+          },
+          kycStatus: data.kyc?.status || 'approved',
+          kycTier: data.kyc?.tierLevel || 2,
+          fullName: data.kyc?.fullName || (data.user.email.includes('admin') ? 'Super Admin' : 'Active Trader')
+        };
+        userRef.current = restoredUser;
+        setUser(restoredUser);
+        setSpotLayout(restoredLayout);
+        setHideRecentTradesInChartFocus(restoredHideTrades);
+        writeLocalSpotPrefs(
+          { spotLayout: restoredLayout, hideRecentTradesInChartFocus: restoredHideTrades },
+          data.user.id
+        );
+        refreshBalances();
+        refreshUserOrders();
+        refreshUnreadNotifications();
+      } else if (res.status === 401) {
+        localStorage.removeItem('dimonex_auth_token');
+        userRef.current = null;
+        setUser(null);
+        setUnreadNotificationsCount(0);
+        const guestPrefs = readLocalSpotPrefs();
+        setSpotLayout(guestPrefs.spotLayout);
+        setHideRecentTradesInChartFocus(guestPrefs.hideRecentTradesInChartFocus);
+      }
+    } catch (e) {}
   }, [refreshBalances, refreshUserOrders, refreshUnreadNotifications]);
 
   const fetchPairMarketData = useCallback(async () => {
@@ -573,7 +583,7 @@ function AppContent() {
       lastBgReconcileRef.current = now;
 
       fetchPairMarketData();
-      if (localStorage.getItem('dimonex_auth_token')) {
+      if (localStorage.getItem('dimonex_auth_token') || userRef.current) {
         refreshUserOrders();
       }
     }, 3000);
@@ -585,7 +595,7 @@ function AppContent() {
     let isDisposed = false;
 
     const schedulePrivateSync = () => {
-      if (!localStorage.getItem('dimonex_auth_token')) return;
+      if (!localStorage.getItem('dimonex_auth_token') && !userRef.current) return;
       if (wsOrderSyncTimerRef.current) return;
       wsOrderSyncTimerRef.current = setTimeout(() => {
         wsOrderSyncTimerRef.current = null;
@@ -600,8 +610,7 @@ function AppContent() {
         return;
       }
       try {
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const wsUrl = `${protocol}//${window.location.host}/ws`;
+        const wsUrl = resolveCoreWsUrl();
         socket = new WebSocket(wsUrl);
 
         socket.onopen = () => {
@@ -618,7 +627,7 @@ function AppContent() {
                 action: 'subscribe',
                 channel: `notifications:${user.id}`,
                 userId: user.id,
-                token: wsToken,
+                ...(wsToken ? { token: wsToken } : {}),
               })
             );
             socket.send(
@@ -626,7 +635,7 @@ function AppContent() {
                 action: 'subscribe',
                 channel: `orders:${user.id}`,
                 userId: user.id,
-                token: wsToken,
+                ...(wsToken ? { token: wsToken } : {}),
               })
             );
           }
@@ -704,7 +713,7 @@ function AppContent() {
     );
 
     const token = localStorage.getItem('dimonex_auth_token');
-    if (token && user) {
+    if (user) {
       setIsSavingSpotPreferences(true);
       try {
         const res = await safeFetchJson<{ success?: boolean; preferences?: any; error?: string }>(
@@ -713,7 +722,7 @@ function AppContent() {
             method: 'PUT',
             headers: {
               'Content-Type': 'application/json',
-              'Authorization': `Bearer ${token}`,
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
             },
             body: JSON.stringify({
               spotLayout: nextLayout,
@@ -763,7 +772,7 @@ function AppContent() {
 
   const handleCancelOrder = async (orderId: string, orderPairId?: string) => {
     const token = localStorage.getItem('dimonex_auth_token');
-    if (!token) {
+    if (!token && !userRef.current) {
       showToast('warning', 'Login Diperlukan', 'Silakan login terlebih dahulu untuk membatalkan order');
       return;
     }
@@ -782,7 +791,7 @@ function AppContent() {
 
       let res = await safeFetchJson<any>(`/api/trading/order/${orderId}?pairId=${encodeURIComponent(targetPairId)}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       });
 
       if (!res.ok) {
@@ -790,7 +799,7 @@ function AppContent() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}`
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({ orderId, pairId: targetPairId })
         });
@@ -1419,32 +1428,40 @@ function AppContent() {
 
           {currentView === 'BOT' && (
             <div className="flex-1 flex flex-col p-4 lg:p-6 bg-[#090D12] overflow-y-auto space-y-4">
-              <SegmentedTabs
-                activeTab={botConsoleMode}
-                onChange={setBotConsoleMode}
-                tabs={[
-                  {
-                    id: 'MODULAR_BOT',
-                    label: 'Modular Strategy Bot',
-                    icon: <Cpu className="w-3.5 h-3.5" />,
-                  },
-                  {
-                    id: 'STRATEGIES',
-                    label: 'Bot Trading Strategies',
-                    icon: <Zap className="w-3.5 h-3.5" />,
-                  },
-                  {
-                    id: 'AUTOMATED',
-                    label: 'Automated Quantitative Bots',
-                    icon: <Bot className="w-3.5 h-3.5" />,
-                  },
-                  {
-                    id: 'MM_CONSOLE',
-                    label: 'Market Maker Operator',
-                    icon: <Building2 className="w-3.5 h-3.5" />,
-                  },
-                ]}
-              />
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <SegmentedTabs
+                  activeTab={botConsoleMode}
+                  onChange={setBotConsoleMode}
+                  tabs={[
+                    {
+                      id: 'MODULAR_BOT',
+                      label: 'Modular Strategy Bot',
+                      icon: <Cpu className="w-3.5 h-3.5" />,
+                    },
+                    {
+                      id: 'STRATEGIES',
+                      label: 'Bot Trading Strategies',
+                      icon: <Zap className="w-3.5 h-3.5" />,
+                    },
+                    {
+                      id: 'AUTOMATED',
+                      label: 'Automated Quantitative Bots',
+                      icon: <Bot className="w-3.5 h-3.5" />,
+                    },
+                  ]}
+                />
+
+                {user && ['MM', 'ADMIN', 'SUPERADMIN'].includes((user.role || '').toUpperCase()) && (
+                  <a
+                    href={getCrossAppUrls().consoleUrl}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-[8px] bg-[#17212B] hover:bg-[#1D2832] border border-[#2B3944] hover:border-[#8DA5B1] text-xs font-semibold text-[#E4EBEF] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Building2 className="w-3.5 h-3.5 text-[#35B887]" />
+                    <span>Open Dedicated MM Console</span>
+                    <ExternalLink className="w-3.5 h-3.5 text-[#8DA5B1]" />
+                  </a>
+                )}
+              </div>
 
               {botConsoleMode === 'MODULAR_BOT' && (
                 <ModularStrategyDashboard
@@ -1477,15 +1494,6 @@ function AppContent() {
                   displayCurrency={displayCurrency}
                   onRefreshBalances={refreshBalances}
                   onRefreshOrders={refreshUserOrders}
-                />
-              )}
-
-              {botConsoleMode === 'MM_CONSOLE' && (
-                <MMConsoleView
-                  user={user}
-                  tradingPairs={pairs}
-                  onOpenAuthModal={() => setIsAuthModalOpen(true)}
-                  onOpenSecurityView={() => handleSelectView('SECURITY')}
                 />
               )}
             </div>

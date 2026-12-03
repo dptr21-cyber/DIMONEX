@@ -38,7 +38,8 @@ import {
 import { UserProfile, TradingPairItem, UserBalance, OrderItem } from '../../types/index.js';
 import { formatIDR, formatCrypto, formatDateTime, safeBigInt, formatQuotePrice } from '../../lib/formatters.js';
 import { isWebSocketSupported, reportWebSocketSuccess, reportWebSocketFailure } from '../../utils/wsHelper.js';
-import { runSingleFlight } from '../../lib/safeFetch.js';
+import { apiFetch, runSingleFlight } from '../../lib/safeFetch.js';
+import { resolveCoreWsUrl } from '../../lib/envConfig.js';
 import { Button } from '../ui/Button.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
 import { PanelHeader } from '../ui/PanelHeader.js';
@@ -149,8 +150,7 @@ export const BotConsoleView: React.FC<Props> = ({
         return;
       }
       try {
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const wsUrl = `${protocol}//${window.location.host}/ws`;
+        const wsUrl = resolveCoreWsUrl();
         ws = new WebSocket(wsUrl);
 
         ws.onopen = () => {
@@ -308,7 +308,7 @@ export const BotConsoleView: React.FC<Props> = ({
   const loadUserApiKeys = async () => {
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/api-keys/list', {
+      const res = await apiFetch('/api/api-keys/list', {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
@@ -328,7 +328,7 @@ export const BotConsoleView: React.FC<Props> = ({
     setActionError(null);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/api-keys/create', {
+      const res = await apiFetch('/api/api-keys/create', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -360,7 +360,7 @@ export const BotConsoleView: React.FC<Props> = ({
     return runSingleFlight('bot-console:list', async () => {
       try {
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/bot/list', {
+        const res = await apiFetch('/api/bot/list', {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
@@ -380,7 +380,7 @@ export const BotConsoleView: React.FC<Props> = ({
     return runSingleFlight('bot-console:open-orders', async () => {
       try {
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/bot/open-orders', {
+        const res = await apiFetch('/api/bot/open-orders', {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
@@ -417,7 +417,7 @@ export const BotConsoleView: React.FC<Props> = ({
 
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/bot/grid/deploy', {
+      const res = await apiFetch('/api/bot/grid/deploy', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -459,7 +459,7 @@ export const BotConsoleView: React.FC<Props> = ({
 
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/bot/layers/deploy', {
+      const res = await apiFetch('/api/bot/layers/deploy', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -502,7 +502,7 @@ export const BotConsoleView: React.FC<Props> = ({
 
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/bot/smart-trade/deploy', {
+      const res = await apiFetch('/api/bot/smart-trade/deploy', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -545,7 +545,7 @@ export const BotConsoleView: React.FC<Props> = ({
 
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/bot/volume/deploy', {
+      const res = await apiFetch('/api/bot/volume/deploy', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -588,7 +588,7 @@ export const BotConsoleView: React.FC<Props> = ({
     setActionError(null);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/bot/stop', {
+      const res = await apiFetch('/api/bot/stop', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -617,7 +617,7 @@ export const BotConsoleView: React.FC<Props> = ({
   const handleCancelSingleOrder = async (orderId: string, pairId: string) => {
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/trading/order/cancel', {
+      const res = await apiFetch('/api/trading/order/cancel', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -641,7 +641,7 @@ export const BotConsoleView: React.FC<Props> = ({
     setActionError(null);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/bot/cancel-all', {
+      const res = await apiFetch('/api/bot/cancel-all', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

@@ -2,8 +2,9 @@
 
 Dokumen ini menjelaskan **kelayakan arsitektur** serta langkah-langkah untuk meluncurkan instance virtual dan men-deploy platform **DIMONEX Spot & Futures Crypto Exchange**.
 
-> 📘 **Untuk lingkungan Alibaba Cloud ECS (8 GB RAM, Docker PostgreSQL 16 + Redis 7, PM2 `ecosystem.config.cjs`, Nginx)**, lihat panduan utama terbaru:
-> - **[docs/DEPLOYMENT_ECS.md](./docs/DEPLOYMENT_ECS.md)** — Setup produksi ECS 8 GB RAM, tuning Postgres/Redis, PM2 single-writer, Nginx, & update aman dari GitHub.
+> 📘 **Untuk lingkungan produksi multi-domain (`dimonex.fun`, `app.dimonex.fun`, `console.dimonex.fun`, `api.dimonex.fun`) dan Alibaba Cloud ECS (8 GB RAM, Docker PostgreSQL 16 + Redis 7, PM2 `ecosystem.config.cjs`, Nginx)**, lihat panduan utama terbaru:
+> - **[docs/ARCHITECTURE_SPLIT.md](./docs/ARCHITECTURE_SPLIT.md)** — Arsitektur 3 frontend terpisah (`dist/{landing,exchange,console}`) + 2 backend PM2 (`dimonex-exchange` & `dimonex-mm-api`).
+> - **[docs/DEPLOYMENT_ECS.md](./docs/DEPLOYMENT_ECS.md)** — Setup produksi ECS 8 GB RAM, tuning Postgres/Redis, PM2, Nginx multi-domain, & update aman dari GitHub.
 > - **[docs/DATABASE_MIGRATION_PLAN.md](./docs/DATABASE_MIGRATION_PLAN.md)** — Rencana migrasi zero-loss JSON ke PostgreSQL 16, skema `006`, skrip export, & verifikasi integritas saldo otomatis.
 
 ---
@@ -120,8 +121,13 @@ Konfigurasi environment variables di file `/var/www/dimonex/DIMONEX/.env` (lihat
 cat << 'EOF' > /var/www/dimonex/DIMONEX/.env
 NODE_ENV=production
 PORT=3000
+MM_API_PORT=3001
+CORE_INTERNAL_URL=http://127.0.0.1:3000
 SESSION_SECRET=<GANTI_DENGAN_SECRET_ACAK_MINIMAL_64_KARAKTER>
 API_KEY_ENCRYPTION_KEY=<GANTI_DENGAN_ENCRYPTION_KEY_64_KARAKTER>
+INTERNAL_IPC_SECRET=<GANTI_DENGAN_SECRET_INTERNAL_64_KARAKTER>
+CORS_ALLOWED_ORIGINS=https://dimonex.fun,https://www.dimonex.fun,https://app.dimonex.fun,https://console.dimonex.fun
+COOKIE_DOMAIN=.dimonex.fun
 ALLOW_SIMULATED_DEPOSITS=false
 DISABLE_DEV_SEED=true
 ENABLE_DISK_MIRROR=true
@@ -133,7 +139,13 @@ POSTGRES_PASSWORD=<PASSWORD_POSTGRES_KUAT>
 REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
 REDIS_PASSWORD=<PASSWORD_REDIS_KUAT>
-APP_URL=https://exchange.domain-anda.com
+VITE_API_BASE_URL=https://api.dimonex.fun
+VITE_MM_API_BASE_URL=https://api.dimonex.fun
+VITE_WS_CORE_URL=wss://api.dimonex.fun/ws
+VITE_WS_MM_URL=wss://api.dimonex.fun/ws/mm/v1
+VITE_LANDING_URL=https://dimonex.fun
+VITE_EXCHANGE_URL=https://app.dimonex.fun
+VITE_CONSOLE_URL=https://console.dimonex.fun
 EOF
 ```
 
@@ -142,7 +154,7 @@ Generate secret kriptografis yang kuat dengan:
 openssl rand -hex 32
 ```
 
-Jalankan PostgreSQL 16 & Redis 7 via Docker Compose, migrasi snapshot JSON ke PostgreSQL (jika sudah ada data di `server/data/`), build, dan verifikasi:
+Jalankan PostgreSQL 16 & Redis 7 via Docker Compose, migrasi snapshot JSON ke PostgreSQL (jika sudah ada data di `server/data/`), build semua target, dan verifikasi:
 
 ```bash
 cd /var/www/dimonex/DIMONEX
@@ -150,25 +162,27 @@ docker compose up -d postgres redis
 npm run db:export
 npm run db:migrate
 npm run db:verify
-npm run build
+npm run build:all
 npx tsx server/tests/run_tests.ts
 npx tsx server/tests/test_security_and_integrity.ts
 ```
 
 ---
 
-## 6. Langkah 4 — Jalankan 24/7 dengan PM2 (Wajib Single-Instance Fork Mode)
+## 6. Langkah 4 — Jalankan 24/7 dengan PM2 (Dual Process: Core + MM API)
 
-Repository sudah menyediakan file produksi **`ecosystem.config.cjs`** (`script: 'server.js'`, `instances: 1`, `exec_mode: 'fork'`, `max_memory_restart: '4G'`, `--max-old-space-size=4096`).
+Repository sudah menyediakan file produksi **`ecosystem.config.cjs`** yang menjalankan dua proses:
+1. `dimonex-exchange` (`server.js`, port `3000`, `instances: 1`, `exec_mode: 'fork'`, `max_memory_restart: '4G'`)
+2. `dimonex-mm-api` (`mm-api.js`, port `3001`, `instances: 1`, `exec_mode: 'fork'`, `max_memory_restart: '1G'`)
 
-> ⚠️ **Penting:** Jangan jalankan `cluster` mode (`instances > 1`) atau wrapper `npm start` di PM2. Arsitektur in-memory `OrderBook` wajib single-writer agar tidak terjadi *split-brain* saldo dan order book.
+> ⚠️ **Penting:** Jangan jalankan `cluster` mode (`instances > 1`) atau wrapper `npm start` pada `dimonex-exchange`. Arsitektur in-memory `OrderBook` wajib single-writer agar tidak terjadi *split-brain* saldo dan order book.
 
-Pastikan `npm run build` sudah dijalankan terlebih dahulu sehingga bundle `server.js` tersedia, kemudian aktifkan PM2:
+Pastikan `npm run build:all` sudah dijalankan terlebih dahulu sehingga `server.js`, `mm-api.js`, dan `dist/{landing,exchange,console}` tersedia, kemudian aktifkan PM2:
 
 ```bash
 cd /var/www/dimonex/DIMONEX
-pm2 delete dimonex-exchange 2>/dev/null || true
-pm2 start ecosystem.config.cjs
+pm2 delete dimonex-exchange dimonex-mm-api 2>/dev/null || true
+pm2 start ecosystem.config.cjs --env production
 pm2 save
 pm2 startup systemd
 # Jalankan perintah 'sudo env PATH=...' yang muncul dari output pm2 startup
@@ -177,7 +191,7 @@ pm2 startup systemd
 Pantau log dan konsumsi memori asli proses Node.js:
 ```bash
 pm2 status
-pm2 logs dimonex-exchange
+pm2 logs
 ```
 
 ### Mengatasi `JavaScript heap out of memory` di EC2
@@ -193,64 +207,26 @@ Jika Anda melihat error `FATAL ERROR: Ineffective mark-compacts near heap limit 
 ### Update Kode Terbaru dari GitHub di EC2
 ```bash
 cd /var/www/dimonex/DIMONEX
-git pull origin main
+git pull --ff-only origin main
 npm ci
-npm run build
-pm2 restart dimonex-exchange
+npm run build:all
+pm2 reload ecosystem.config.cjs --env production --update-env
 ```
 
 ---
 
-## 7. Langkah 5 — Nginx Reverse Proxy, WebSocket (`/ws`), & SSL/TLS
+## 7. Langkah 5 — Nginx Multi-Domain Reverse Proxy, WebSocket, & SSL/TLS
 
-Buat konfigurasi Nginx di `/etc/nginx/sites-available/dimonex`:
-
-```nginx
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-
-server {
-    listen 80;
-    server_name exchange.domain-anda.com;
-
-    # Endpoint WebSocket real-time (L2 Depth, Live Trades, Candles)
-    location /ws {
-        proxy_pass http://127.0.0.1:3000/ws;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 86400s;
-        proxy_send_timeout 86400s;
-    }
-
-    # REST API & Frontend SPA
-    location / {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        client_max_body_size 10m;
-    }
-}
-```
-
-Aktifkan konfigurasi Nginx dan pasang sertifikat HTTPS gratis via Let's Encrypt:
+Gunakan blueprint multi-domain resmi dari `deployments/nginx/dimonex-multi-domain.conf` (`dimonex.fun`, `app.dimonex.fun`, `console.dimonex.fun`, dan `api.dimonex.fun` -> Core `:3000` + MM API `:3001`):
 
 ```bash
-sudo ln -s /etc/nginx/sites-available/dimonex /etc/nginx/sites-enabled/
+sudo cp /var/www/dimonex/DIMONEX/deployments/nginx/dimonex-multi-domain.conf /etc/nginx/sites-available/dimonex.conf
+sudo ln -sf /etc/nginx/sites-available/dimonex.conf /etc/nginx/sites-enabled/dimonex.conf
 sudo rm -f /etc/nginx/sites-enabled/default
 sudo nginx -t && sudo systemctl reload nginx
 
-# Pasang SSL/TLS (pastikan DNS A-record domain sudah diarahkan ke Public IP EC2)
-sudo certbot --nginx -d exchange.domain-anda.com
+# Pasang SSL/TLS untuk keempat domain (pastikan DNS A-record sudah diarahkan ke Public IP EC2)
+sudo certbot --nginx -d dimonex.fun -d www.dimonex.fun -d app.dimonex.fun -d console.dimonex.fun -d api.dimonex.fun
 ```
 
 ---
@@ -260,9 +236,10 @@ sudo certbot --nginx -d exchange.domain-anda.com
 1. **Cek Health & Telemetry**:
    ```bash
    curl -s http://127.0.0.1:3000/health
+   curl -s http://127.0.0.1:3001/health
    curl -s http://127.0.0.1:3000/metrics
    ```
-   Akses juga `https://exchange.domain-anda.com` dan buka tab **MM Console -> HFT Engine Telemetry** untuk memantau *Orders-Per-Second*, *Execution Latency (ms)*, dan *Total Fee Generation (IDR)* secara real-time.
+   Akses juga `https://console.dimonex.fun` untuk memantau **MM Console -> HFT Engine Telemetry**, *Orders-Per-Second*, *Execution Latency (ms)*, dan *Total Fee Generation (IDR)* secara real-time.
 
 2. **Backup State Ledger (`server/data/*.json`)**:
    - Aktifkan **AWS Data Lifecycle Manager (DLM)** untuk snapshot otomatis volume EBS setiap hari.

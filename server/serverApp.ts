@@ -63,6 +63,11 @@ import { modularBotRouter } from './routes/modularBot.js';
 import { modularBotOrchestrator } from './services/modularBot/ModularBotOrchestrator.js';
 import { botWorkerManager } from './services/BotWorkerManager.js';
 import { portfolioRebalanceService } from './services/rebalance/PortfolioRebalanceService.js';
+import { createCorsMiddleware } from './middleware/cors.js';
+import { internalBridgeRouter } from './routes/internalBridge.js';
+import { mmV1Router } from './routes/mmV1.js';
+import { mmConsoleWsService } from './websocket/MmConsoleWs.js';
+import { mmReadModelPublisher } from './services/MmReadModelPublisher.js';
 
 export async function startServer() {
   const app = express();
@@ -78,6 +83,8 @@ export async function startServer() {
     portVal || (process.env.PORT && process.env.PORT !== '8080' ? process.env.PORT : '3000'),
     10
   );
+
+  app.use(createCorsMiddleware());
 
   // Reject malformed percent-encoded URLs early (prevents URIError stacktrace spam from internet scanners like /%c0)
   app.use((req, res, next) => {
@@ -130,12 +137,38 @@ export async function startServer() {
     next();
   });
 
-  // WebSocket Server for High-Speed Market Data
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  // WebSocket Servers for Exchange Market Data (/ws) and MM Console (/ws/mm/v1) using explicit upgrade dispatch
+  const wss = new WebSocketServer({ noServer: true });
+  const mmWss = new WebSocketServer({ noServer: true });
   wss.on('error', (err: any) => {
     console.error('[DIMONEX] WebSocket Server error:', err?.message || err);
   });
+  mmWss.on('error', (err: any) => {
+    console.error('[DIMONEX MM WS] WebSocket Server error:', err?.message || err);
+  });
   marketWsService.initialize(wss);
+  mmConsoleWsService.initialize(mmWss);
+
+  server.on('upgrade', (request, socket, head) => {
+    let pathname = '/';
+    try {
+      pathname = new URL(request.url || '/', 'http://localhost').pathname;
+    } catch {}
+    if (pathname === '/ws') {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    } else if (pathname === '/ws/mm/v1') {
+      mmWss.handleUpgrade(request, socket, head, (ws) => {
+        mmWss.emit('connection', ws, request);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  // Internal signed Core bridge for standalone dimonex-mm-api process
+  app.use('/internal/core', internalBridgeRouter);
 
   // Mount API Endpoints
   app.use('/api/auth', authRouter);
@@ -158,6 +191,7 @@ export async function startServer() {
   app.use('/api/bot/volume-v2', volumeExecutionV2Router);
   app.use('/api/modular-bots', modularBotRouter);
   app.use('/api/bot', botRouter);
+  app.use('/api/mm/v1', mmV1Router);
   app.use('/api/mm', mmConsoleRouter);
   app.use('/api/bot/mm', mmConsoleRouter);
   app.use('/api/futures', futuresRouter);
@@ -294,6 +328,7 @@ export async function startServer() {
     copyTradingService.start();
     pnlService.startScheduler();
     modularBotOrchestrator.startRecovery();
+    mmReadModelPublisher.start();
   });
 
   // Clean graceful shutdown for Docker / PM2 / Cloud Run SIGTERM & SIGINT
@@ -320,6 +355,8 @@ export async function startServer() {
       earnService.stopScheduler();
       copyTradingService.stop();
       pnlService.stopScheduler();
+      mmReadModelPublisher.stop();
+      mmConsoleWsService.shutdown();
       fxConversionService.shutdown();
       marketWsService.shutdown();
     } catch {}

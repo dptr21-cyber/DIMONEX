@@ -9,7 +9,8 @@
  */
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
-import { runSingleFlight } from '../../../lib/safeFetch.js';
+import { apiFetch, runSingleFlight } from '../../../lib/safeFetch.js';
+import { resolveCoreWsUrl } from '../../../lib/envConfig.js';
 import {
   Activity,
   BarChart3,
@@ -73,7 +74,7 @@ export const ModularStrategyDashboard: React.FC<Props> = ({
 
   const loadStrategies = useCallback(async () => {
     try {
-      const res = await fetch('/api/modular-bots/strategies');
+      const res = await apiFetch('/api/modular-bots/strategies');
       if (res.ok) {
         const data = await res.json();
         setStrategies(data.strategies || []);
@@ -89,7 +90,7 @@ export const ModularStrategyDashboard: React.FC<Props> = ({
     return runSingleFlight('modular:bots-list', async () => {
       setIsLoading(true);
       try {
-        const res = await fetch('/api/modular-bots', {
+        const res = await apiFetch('/api/modular-bots', {
           headers: { Authorization: `Bearer ${localStorage.getItem('dimonex_auth_token') || localStorage.getItem('dimonex_token') || ''}` },
         });
         if (res.ok) {
@@ -136,8 +137,7 @@ export const ModularStrategyDashboard: React.FC<Props> = ({
       wsConnectedRef.current = false;
       return;
     }
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    const wsUrl = resolveCoreWsUrl();
     let ws: WebSocket | null = null;
     try {
       ws = new WebSocket(wsUrl);

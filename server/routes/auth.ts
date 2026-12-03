@@ -8,6 +8,12 @@
 
 import { Router, Request, Response } from 'express';
 import { AuthService, BlockedEmailDomainError } from '../auth/AuthService.js';
+import {
+  extractTokenFromRequest,
+  isTokenRevokedDistributed,
+  setSessionCookie,
+  clearSessionCookie,
+} from '../auth/tokenVerifier.js';
 import { db } from '../db/database.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 
@@ -19,13 +25,19 @@ const authRateLimiter = createRateLimiter({
   windowMs: 60_000,
 });
 
-// Middleware to extract logged-in user
-export const requireAuth = (req: Request, res: Response, next: Function) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+// Middleware to extract logged-in user (supports Bearer header, cross-subdomain HttpOnly cookie, or verified internal bridge actor)
+export const requireAuth = async (req: Request, res: Response, next: Function) => {
+  if ((req as any).internalActor) {
+    (req as any).user = (req as any).internalActor;
+    return next();
+  }
+  const token = extractTokenFromRequest(req);
+  if (!token) {
     return res.status(401).json({ error: 'Otorisasi diperlukan: Token tidak ditemukan' });
   }
-  const token = authHeader.slice(7);
+  if (await isTokenRevokedDistributed(token)) {
+    return res.status(401).json({ error: 'Sesi telah dicabut atau kedaluwarsa' });
+  }
   const user = AuthService.authenticateToken(token);
   if (!user) {
     return res.status(401).json({ error: 'Sesi telah kedaluwarsa atau tidak valid' });
@@ -72,6 +84,9 @@ authRouter.post('/register', authRateLimiter, (req, res) => {
       ip,
       typeof referralCode === 'string' ? referralCode : undefined
     );
+    if (result?.token) {
+      setSessionCookie(res, result.token);
+    }
     res.json(result);
   } catch (err: any) {
     if (err instanceof BlockedEmailDomainError) {
@@ -93,6 +108,9 @@ authRouter.post('/login', authRateLimiter, (req, res) => {
     }
     const ip = req.ip || '127.0.0.1';
     const result = AuthService.login(email, password, totpCode, ip);
+    if (result?.token) {
+      setSessionCookie(res, result.token);
+    }
     res.json(result);
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -259,10 +277,11 @@ authRouter.get('/sessions', requireAuth, (req, res) => {
 });
 
 // Logout
-authRouter.post('/logout', requireAuth, (req, res) => {
+authRouter.post('/logout', requireAuth, async (req, res) => {
   const token = (req as any).token;
-  AuthService.revokeToken(token);
+  await AuthService.revokeTokenAsync(token);
   db.sessions.delete(token);
   db.scheduleSave();
+  clearSessionCookie(res);
   res.json({ success: true, message: 'Berhasil keluar' });
 });

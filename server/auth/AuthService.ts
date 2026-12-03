@@ -8,25 +8,22 @@
 
 import crypto from 'crypto';
 import { db } from '../db/database.js';
-import { User, UserRole } from '../db/types.js';
+import { User } from '../db/types.js';
 import { vipRewardsService } from '../services/rewards/VipRewardsService.js';
+import {
+  getSessionSigningKey,
+  revokeTokenSync,
+  revokeTokenDistributed,
+  isTokenRevokedSync,
+  signSessionToken,
+  verifyStatelessToken,
+  type SessionTokenPayload,
+} from './tokenVerifier.js';
+
+export { getSessionSigningKey, type SessionTokenPayload };
 
 // Base32 character set for RFC-3548 / RFC-6238 TOTP
 const BASE32_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-
-// Cryptographic HMAC Secret for session tokens (prefer env var; never use predictable static secret)
-const SESSION_SECRET: string = (() => {
-  const configured = (process.env.SESSION_SECRET || '').trim();
-  if (configured.length >= 32) return configured;
-  if (process.env.NODE_ENV === 'production') {
-    console.warn('[DIMONEX Auth] WARNING: SESSION_SECRET is unset or <32 chars; generating ephemeral runtime key (tokens will not survive restarts).');
-  }
-  return configured || crypto.randomBytes(32).toString('hex');
-})();
-
-export function getSessionSigningKey(): string {
-  return SESSION_SECRET;
-}
 
 // Blocked disposable / spam / bot email domains for registration
 export const BLOCKED_REGISTRATION_DOMAINS: readonly string[] = [
@@ -45,69 +42,17 @@ export class BlockedEmailDomainError extends Error {
   }
 }
 
-export interface SessionTokenPayload {
-  userId: string;
-  email: string;
-  role: string;
-  iat: number;
-  exp: number;
-}
-
 export class AuthService {
-  // Bounded token revocation cache (sha256(token) -> expiresAtMs)
-  private static revokedTokens: Map<string, number> = new Map();
-
-  private static hashTokenForRevocation(token: string): string {
-    return crypto.createHash('sha256').update(token).digest('hex');
-  }
-
-  private static pruneRevokedTokens(now = Date.now()): void {
-    for (const [hash, exp] of this.revokedTokens.entries()) {
-      if (exp <= now) {
-        this.revokedTokens.delete(hash);
-      }
-    }
-    if (this.revokedTokens.size > 10_000) {
-      const overflow = this.revokedTokens.size - 10_000;
-      let removed = 0;
-      for (const key of this.revokedTokens.keys()) {
-        this.revokedTokens.delete(key);
-        removed++;
-        if (removed >= overflow) break;
-      }
-    }
-  }
-
   static revokeToken(token: string, expiresAtMs?: number): void {
-    if (!token || typeof token !== 'string') return;
-    let exp = expiresAtMs || Date.now() + 14 * 24 * 3600 * 1000;
-    if (!expiresAtMs && token.includes('.')) {
-      const parts = token.split('.');
-      if (parts.length === 2) {
-        try {
-          const payload: SessionTokenPayload = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf-8'));
-          if (payload && typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
-            exp = payload.exp;
-          }
-        } catch {}
-      }
-    }
-    if (this.revokedTokens.size > 1000) {
-      this.pruneRevokedTokens();
-    }
-    this.revokedTokens.set(this.hashTokenForRevocation(token), exp);
+    revokeTokenSync(token, expiresAtMs);
+  }
+
+  static async revokeTokenAsync(token: string, expiresAtMs?: number): Promise<void> {
+    await revokeTokenDistributed(token, expiresAtMs);
   }
 
   static isTokenRevoked(token: string): boolean {
-    if (!token || typeof token !== 'string') return false;
-    const hash = this.hashTokenForRevocation(token);
-    const exp = this.revokedTokens.get(hash);
-    if (!exp) return false;
-    if (exp <= Date.now()) {
-      this.revokedTokens.delete(hash);
-      return false;
-    }
-    return true;
+    return isTokenRevokedSync(token);
   }
 
   /**
@@ -130,7 +75,6 @@ export class AuthService {
 
   /**
    * Issues a cryptographically signed HMAC-SHA256 token.
-   * Self-contained and verifiable across all stateless Vercel Serverless Lambda instances.
    */
   static issueToken(user: User, device = 'Web Client', ip = '127.0.0.1'): string {
     const now = Date.now();
@@ -142,9 +86,7 @@ export class AuthService {
       iat: now,
       exp: expiresAt
     };
-    const payloadEncoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
-    const signature = crypto.createHmac('sha256', SESSION_SECRET).update(payloadEncoded).digest('base64url');
-    const token = `${payloadEncoded}.${signature}`;
+    const token = signSessionToken(payload);
 
     // Store in-memory session record
     db.sessions.set(token, {
@@ -405,34 +347,18 @@ export class AuthService {
     if (this.isTokenRevoked(token)) return null;
 
     // 1. Stateless Cryptographic HMAC Token verification
-    if (token.includes('.')) {
-      const parts = token.split('.');
-      if (parts.length === 2) {
-        const [payloadEncoded, signature] = parts;
-        try {
-          const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payloadEncoded).digest('base64url');
-          if (signature.length === expectedSig.length && crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSig))) {
-            const payload: SessionTokenPayload = JSON.parse(Buffer.from(payloadEncoded, 'base64url').toString('utf-8'));
-            if (payload && payload.exp > Date.now()) {
-              let user = db.users.get(payload.userId);
-              if (!user) {
-                // If container is fresh or cold start, reload from disk snapshot
-                db.loadFromDisk();
-                user = db.users.get(payload.userId);
-              }
-
-              // Fail closed: never auto-provision missing accounts from token claims
-              if (user && user.status === 'active') {
-                const { passwordHash, passwordSalt, ...safeUser } = user;
-                return safeUser;
-              }
-              return null;
-            }
-          }
-        } catch {
-          // Fall through to stateful check
-        }
+    const payload = verifyStatelessToken(token);
+    if (payload) {
+      let user = db.users.get(payload.userId);
+      if (!user) {
+        db.loadFromDisk();
+        user = db.users.get(payload.userId);
       }
+      if (user && user.status === 'active') {
+        const { passwordHash, passwordSalt, ...safeUser } = user;
+        return safeUser;
+      }
+      return null;
     }
 
     // 2. Fallback to stateful db.sessions for backward compatibility with older tokens

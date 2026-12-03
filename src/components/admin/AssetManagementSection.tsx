@@ -35,6 +35,7 @@ import { Button } from '../ui/Button.js';
 import { Modal } from '../ui/Modal.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
 import { loadAssetRegistry, updateLocalAssetCache } from '../../lib/assetRegistry.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 
 interface Props {
   onRefreshPairs: () => void;
@@ -214,11 +215,10 @@ export const AssetManagementSection: React.FC<Props> = ({ onRefreshPairs, onNoti
 
   const fetchAssets = useCallback(async () => {
     const token = localStorage.getItem('dimonex_auth_token');
-    if (!token) return;
     setIsLoading(true);
     try {
-      const res = await fetch('/api/admin/assets', {
-        headers: { Authorization: `Bearer ${token}` }
+      const res = await apiFetch('/api/admin/assets', {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       });
       const data = await res.json();
       if (res.ok && Array.isArray(data.assets)) {
@@ -327,10 +327,6 @@ export const AssetManagementSection: React.FC<Props> = ({ onRefreshPairs, onNoti
     }
 
     const token = localStorage.getItem('dimonex_auth_token');
-    if (!token) {
-      setFormError('Sesi admin tidak valid. Silakan login kembali.');
-      return;
-    }
 
     setIsSaving(true);
     try {
@@ -357,11 +353,11 @@ export const AssetManagementSection: React.FC<Props> = ({ onRefreshPairs, onNoti
         withdrawalEnabled: form.withdrawalEnabled
       };
 
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method,
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify(payload)
       });
@@ -396,18 +392,14 @@ export const AssetManagementSection: React.FC<Props> = ({ onRefreshPairs, onNoti
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     const token = localStorage.getItem('dimonex_auth_token');
-    if (!token) {
-      setDeleteError('Sesi admin tidak valid. Silakan login kembali.');
-      return;
-    }
 
     setIsDeleting(true);
     setDeleteError(null);
     try {
       const url = `/api/admin/assets/${encodeURIComponent(deleteTarget.id)}${deleteForce ? '?force=1' : ''}`;
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       });
       const data = await res.json();
 

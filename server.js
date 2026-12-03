@@ -3387,7 +3387,7 @@ var init_database = __esm({
 });
 
 // server/services/external/FxConversionService.ts
-import crypto7 from "crypto";
+import crypto8 from "crypto";
 import dns from "node:dns";
 var FX_FETCH_HEADERS, FxConversionService, fxConversionService;
 var init_FxConversionService = __esm({
@@ -3439,7 +3439,7 @@ var init_FxConversionService = __esm({
           quotaSavedCount: 0
         };
         const initialAudit = {
-          id: `fx-audit-${crypto7.randomUUID().slice(0, 8)}`,
+          id: `fx-audit-${crypto8.randomUUID().slice(0, 8)}`,
           timestamp: now,
           actor: "system@dimonex.id",
           previousRate: 16350,
@@ -3497,7 +3497,7 @@ var init_FxConversionService = __esm({
        * Cryptographic hash verification for immutable audit log integrity
        */
       computeAuditHash(actor, prev, next, ts, source) {
-        return crypto7.createHash("sha256").update(`${actor}:${prev}:${next}:${ts}:${source}:dimonex-fx-v1`).digest("hex");
+        return crypto8.createHash("sha256").update(`${actor}:${prev}:${next}:${ts}:${source}:dimonex-fx-v1`).digest("hex");
       }
       /**
        * Background runner to periodically sync rate based on configured interval
@@ -3576,7 +3576,7 @@ var init_FxConversionService = __esm({
           this.config.isManualLocked = Boolean(newConfig.isManualLocked);
         }
         db.auditLogs.unshift({
-          id: `audit-${crypto7.randomUUID().slice(0, 8)}`,
+          id: `audit-${crypto8.randomUUID().slice(0, 8)}`,
           actorId: actorEmail,
           action: "FX_CONFIG_UPDATE",
           resource: "USDT-IDR",
@@ -3614,7 +3614,7 @@ var init_FxConversionService = __esm({
         };
         this.config.isManualLocked = true;
         const auditEntry = {
-          id: `fx-audit-${crypto7.randomUUID().slice(0, 8)}`,
+          id: `fx-audit-${crypto8.randomUUID().slice(0, 8)}`,
           timestamp: now,
           actor: actorEmail,
           previousRate: prevRate,
@@ -3627,7 +3627,7 @@ var init_FxConversionService = __esm({
         this.auditHistory.unshift(auditEntry);
         if (this.auditHistory.length > 200) this.auditHistory.pop();
         db.auditLogs.unshift({
-          id: `audit-${crypto7.randomUUID().slice(0, 8)}`,
+          id: `audit-${crypto8.randomUUID().slice(0, 8)}`,
           actorId: actorEmail,
           action: "FX_RATE_UPDATE",
           resource: "USDT-IDR",
@@ -3700,7 +3700,7 @@ var init_FxConversionService = __esm({
         this.config.lastError = void 0;
         if (changedMeaningfully) {
           const auditEntry = {
-            id: `fx-audit-${crypto7.randomUUID().slice(0, 8)}`,
+            id: `fx-audit-${crypto8.randomUUID().slice(0, 8)}`,
             timestamp: now,
             actor: actorEmail,
             previousRate: prevRate,
@@ -3713,7 +3713,7 @@ var init_FxConversionService = __esm({
           this.auditHistory.unshift(auditEntry);
           if (this.auditHistory.length > 200) this.auditHistory.pop();
           db.auditLogs.unshift({
-            id: `audit-${crypto7.randomUUID().slice(0, 8)}`,
+            id: `audit-${crypto8.randomUUID().slice(0, 8)}`,
             actorId: actorEmail,
             action: "FX_RATE_LIVE_SYNC",
             resource: "USDT-IDR",
@@ -5951,7 +5951,7 @@ var init_PriceAggregatorService = __esm({
 import "dotenv/config";
 import express from "express";
 import http from "http";
-import { WebSocketServer as WebSocketServer2 } from "ws";
+import { WebSocketServer as WebSocketServer3 } from "ws";
 import { createServer as createViteServer } from "vite";
 import path6 from "path";
 import fs7 from "fs";
@@ -5963,7 +5963,7 @@ import { Router } from "express";
 
 // server/auth/AuthService.ts
 init_database();
-import crypto4 from "crypto";
+import crypto5 from "crypto";
 
 // server/services/rewards/VipRewardsService.ts
 init_database();
@@ -8060,352 +8060,8 @@ var VipRewardsService = class {
 };
 var vipRewardsService = new VipRewardsService();
 
-// server/auth/AuthService.ts
-var BASE32_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-var SESSION_SECRET = (() => {
-  const configured = (process.env.SESSION_SECRET || "").trim();
-  if (configured.length >= 32) return configured;
-  if (process.env.NODE_ENV === "production") {
-    console.warn("[DIMONEX Auth] WARNING: SESSION_SECRET is unset or <32 chars; generating ephemeral runtime key (tokens will not survive restarts).");
-  }
-  return configured || crypto4.randomBytes(32).toString("hex");
-})();
-function getSessionSigningKey() {
-  return SESSION_SECRET;
-}
-var BLOCKED_REGISTRATION_DOMAINS = [
-  "forexzig.com",
-  ...process.env.BLOCKED_EMAIL_DOMAINS ? process.env.BLOCKED_EMAIL_DOMAINS.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean) : []
-];
-var BlockedEmailDomainError = class extends Error {
-  constructor(domain, message) {
-    super(message);
-    this.name = "BlockedEmailDomainError";
-    this.domain = domain;
-  }
-};
-var AuthService = class {
-  static {
-    // Bounded token revocation cache (sha256(token) -> expiresAtMs)
-    this.revokedTokens = /* @__PURE__ */ new Map();
-  }
-  static hashTokenForRevocation(token) {
-    return crypto4.createHash("sha256").update(token).digest("hex");
-  }
-  static pruneRevokedTokens(now = Date.now()) {
-    for (const [hash, exp] of this.revokedTokens.entries()) {
-      if (exp <= now) {
-        this.revokedTokens.delete(hash);
-      }
-    }
-    if (this.revokedTokens.size > 1e4) {
-      const overflow = this.revokedTokens.size - 1e4;
-      let removed = 0;
-      for (const key of this.revokedTokens.keys()) {
-        this.revokedTokens.delete(key);
-        removed++;
-        if (removed >= overflow) break;
-      }
-    }
-  }
-  static revokeToken(token, expiresAtMs) {
-    if (!token || typeof token !== "string") return;
-    let exp = expiresAtMs || Date.now() + 14 * 24 * 3600 * 1e3;
-    if (!expiresAtMs && token.includes(".")) {
-      const parts = token.split(".");
-      if (parts.length === 2) {
-        try {
-          const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf-8"));
-          if (payload && typeof payload.exp === "number" && Number.isFinite(payload.exp)) {
-            exp = payload.exp;
-          }
-        } catch {
-        }
-      }
-    }
-    if (this.revokedTokens.size > 1e3) {
-      this.pruneRevokedTokens();
-    }
-    this.revokedTokens.set(this.hashTokenForRevocation(token), exp);
-  }
-  static isTokenRevoked(token) {
-    if (!token || typeof token !== "string") return false;
-    const hash = this.hashTokenForRevocation(token);
-    const exp = this.revokedTokens.get(hash);
-    if (!exp) return false;
-    if (exp <= Date.now()) {
-      this.revokedTokens.delete(hash);
-      return false;
-    }
-    return true;
-  }
-  /**
-   * Check whether an email belongs to a blocked domain or its subdomains.
-   */
-  static getBlockedDomain(email) {
-    const cleanEmail = email.trim().toLowerCase();
-    const atIdx = cleanEmail.lastIndexOf("@");
-    if (atIdx === -1) return null;
-    const domain = cleanEmail.slice(atIdx + 1).replace(/\.+$/, "");
-    if (!domain) return null;
-    for (const blocked of BLOCKED_REGISTRATION_DOMAINS) {
-      if (domain === blocked || domain.endsWith(`.${blocked}`)) {
-        return blocked;
-      }
-    }
-    return null;
-  }
-  /**
-   * Issues a cryptographically signed HMAC-SHA256 token.
-   * Self-contained and verifiable across all stateless Vercel Serverless Lambda instances.
-   */
-  static issueToken(user, device = "Web Client", ip = "127.0.0.1") {
-    const now = Date.now();
-    const expiresAt = now + 14 * 24 * 3600 * 1e3;
-    const payload = {
-      userId: user.id,
-      email: user.email,
-      role: user.role,
-      iat: now,
-      exp: expiresAt
-    };
-    const payloadEncoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
-    const signature = crypto4.createHmac("sha256", SESSION_SECRET).update(payloadEncoded).digest("base64url");
-    const token = `${payloadEncoded}.${signature}`;
-    db.sessions.set(token, {
-      userId: user.id,
-      token,
-      device,
-      ip,
-      expiresAt
-    });
-    if (process.env.VERCEL === "1") {
-      db.saveToDisk();
-    } else {
-      db.scheduleSave();
-    }
-    return token;
-  }
-  /**
-   * RFC 6238 TOTP Secret Generator (Base32 encoded)
-   */
-  static generateTotpSecret() {
-    const randomBytes = crypto4.randomBytes(20);
-    let secret = "";
-    for (let i = 0; i < randomBytes.length; i++) {
-      secret += BASE32_CHARS[randomBytes[i] % 32];
-    }
-    const otpauthUrl = `otpauth://totp/DIMONEX:trader?secret=${secret}&issuer=DIMONEX`;
-    return { secret, otpauthUrl };
-  }
-  /**
-   * Verify standard RFC 6238 6-digit TOTP code
-   */
-  static verifyTotpCode(secret, code, window = 1) {
-    const cleanCode = code.trim();
-    if (!/^\d{6}$/.test(cleanCode)) return false;
-    let bits = "";
-    for (let i = 0; i < secret.length; i++) {
-      const val = BASE32_CHARS.indexOf(secret.charAt(i).toUpperCase());
-      if (val === -1) continue;
-      bits += val.toString(2).padStart(5, "0");
-    }
-    const bytes = [];
-    for (let i = 0; i + 8 <= bits.length; i += 8) {
-      bytes.push(parseInt(bits.slice(i, i + 8), 2));
-    }
-    const key = Buffer.from(bytes);
-    const currentTimeStep = Math.floor(Date.now() / 1e3 / 30);
-    for (let step = currentTimeStep - window; step <= currentTimeStep + window; step++) {
-      const stepBuffer = Buffer.alloc(8);
-      stepBuffer.writeBigInt64BE(BigInt(step));
-      const hmac = crypto4.createHmac("sha1", key).update(stepBuffer).digest();
-      const offset = hmac[hmac.length - 1] & 15;
-      const binary = (hmac[offset] & 127) << 24 | (hmac[offset + 1] & 255) << 16 | (hmac[offset + 2] & 255) << 8 | hmac[offset + 3] & 255;
-      const otp = (binary % 1e6).toString().padStart(6, "0");
-      if (otp === cleanCode) {
-        return true;
-      }
-    }
-    return false;
-  }
-  /**
-   * Register a new user with default role 'user' and pending KYC.
-   */
-  static register(email, password, ip = "127.0.0.1", referralCode) {
-    const cleanEmail = email.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      throw new Error("Format alamat email tidak valid.");
-    }
-    const blockedDomain = this.getBlockedDomain(cleanEmail);
-    if (blockedDomain) {
-      db.auditLogs.push({
-        id: crypto4.randomUUID(),
-        actorId: cleanEmail,
-        action: "REGISTRATION_BLOCKED_DOMAIN",
-        resource: blockedDomain,
-        details: `Pendaftaran ditolak untuk domain terblokir ${blockedDomain} (IP: ${ip}) guna mencegah spam/bot.`,
-        createdAt: Date.now()
-      });
-      db.scheduleSave();
-      throw new BlockedEmailDomainError(
-        blockedDomain,
-        `Pendaftaran dari domain ${blockedDomain} diblokir untuk mencegah spam dan akun bot.`
-      );
-    }
-    for (const [_, u] of db.users.entries()) {
-      if (u.email === cleanEmail) {
-        throw new Error("Email sudah terdaftar. Silakan gunakan email lain atau masuk.");
-      }
-    }
-    if (password.length < 8) {
-      throw new Error("Kata sandi harus minimal 8 karakter");
-    }
-    const cleanReferralCode = referralCode ? referralCode.trim().toUpperCase() : "";
-    if (cleanReferralCode) {
-      if (!/^DMX-[A-Z0-9]{4,12}$/.test(cleanReferralCode)) {
-        throw new Error("Format kode referral tidak valid. Contoh: DMX-XXXXXX.");
-      }
-      const referrer = vipRewardsService.findUserByReferralCode(cleanReferralCode);
-      if (!referrer || referrer.status !== "active") {
-        throw new Error(`Kode referral "${cleanReferralCode}" tidak ditemukan atau tidak aktif.`);
-      }
-    }
-    const salt = db.generateSalt();
-    const hash = db.hashPassword(password, salt);
-    const userId = crypto4.randomUUID();
-    const now = Date.now();
-    const user = {
-      id: userId,
-      email: cleanEmail,
-      passwordHash: hash,
-      passwordSalt: salt,
-      role: "user",
-      status: "active",
-      isTotpEnabled: false,
-      failedLoginAttempts: 0,
-      createdAt: now,
-      updatedAt: now
-    };
-    db.users.set(user.id, user);
-    db.createOrGetAccount(user.id, "IDR", "0");
-    db.createOrGetAccount(user.id, "BTC", "0");
-    db.createOrGetAccount(user.id, "ETH", "0");
-    db.createOrGetAccount(user.id, "USDT", "0");
-    vipRewardsService.ensureUserReferralCode(user.id);
-    if (cleanReferralCode) {
-      vipRewardsService.bindReferralCode(user.id, cleanReferralCode);
-    }
-    const token = this.issueToken(user, "Web Browser / Chrome", ip);
-    const { passwordHash, passwordSalt, ...safeUser } = user;
-    return { user: safeUser, token };
-  }
-  /**
-   * Login with anti-brute force and 2FA TOTP enforcement.
-   */
-  static login(email, password, totpCode, ip = "127.0.0.1") {
-    const cleanEmail = email.trim().toLowerCase();
-    let targetUser;
-    for (const [_, u] of db.users.entries()) {
-      if (u.email === cleanEmail) {
-        targetUser = u;
-        break;
-      }
-    }
-    if (!targetUser) {
-      throw new Error("Email atau kata sandi tidak valid");
-    }
-    const now = Date.now();
-    if (targetUser.lockedUntil && targetUser.lockedUntil > now) {
-      const waitMinutes = Math.ceil((targetUser.lockedUntil - now) / 6e4);
-      throw new Error(`Akun terkunci sementara karena percobaan gagal berulang. Coba lagi dalam ${waitMinutes} menit.`);
-    }
-    const computedHash = db.hashPassword(password, targetUser.passwordSalt);
-    const computedBuf = Buffer.from(computedHash, "hex");
-    const storedBuf = Buffer.from(targetUser.passwordHash || "", "hex");
-    const passwordMatches = computedBuf.length > 0 && computedBuf.length === storedBuf.length && crypto4.timingSafeEqual(computedBuf, storedBuf);
-    if (!passwordMatches) {
-      targetUser.failedLoginAttempts += 1;
-      targetUser.updatedAt = now;
-      if (targetUser.failedLoginAttempts >= 5) {
-        targetUser.lockedUntil = now + 15 * 60 * 1e3;
-        targetUser.failedLoginAttempts = 0;
-        db.users.set(targetUser.id, targetUser);
-        db.scheduleSave();
-        throw new Error("Terlalu banyak percobaan gagal. Akun dibekukan selama 15 menit untuk keamanan.");
-      }
-      db.users.set(targetUser.id, targetUser);
-      db.scheduleSave();
-      throw new Error("Email atau kata sandi tidak valid");
-    }
-    if (targetUser.failedLoginAttempts !== 0 || targetUser.lockedUntil !== void 0) {
-      targetUser.failedLoginAttempts = 0;
-      targetUser.lockedUntil = void 0;
-      targetUser.updatedAt = now;
-      db.users.set(targetUser.id, targetUser);
-      db.scheduleSave();
-    }
-    if (targetUser.isTotpEnabled && targetUser.totpSecret) {
-      if (!totpCode) {
-        return { requiresTotp: true };
-      }
-      const isTotpValid = this.verifyTotpCode(targetUser.totpSecret, totpCode);
-      if (!isTotpValid) {
-        throw new Error("Kode 2FA TOTP tidak valid atau kedaluwarsa.");
-      }
-    }
-    const token = this.issueToken(targetUser, "Web Client / Dimonex Desktop", ip);
-    const { passwordHash, passwordSalt, ...safeUser } = targetUser;
-    return { user: safeUser, token };
-  }
-  /**
-   * Validate bearer token and return user.
-   * Supports both Stateless Cryptographic HMAC tokens (survives all serverless container recycles)
-   * and backward-compatible stateful in-memory tokens.
-   */
-  static authenticateToken(token) {
-    if (!token || typeof token !== "string") return null;
-    if (this.isTokenRevoked(token)) return null;
-    if (token.includes(".")) {
-      const parts = token.split(".");
-      if (parts.length === 2) {
-        const [payloadEncoded, signature] = parts;
-        try {
-          const expectedSig = crypto4.createHmac("sha256", SESSION_SECRET).update(payloadEncoded).digest("base64url");
-          if (signature.length === expectedSig.length && crypto4.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSig))) {
-            const payload = JSON.parse(Buffer.from(payloadEncoded, "base64url").toString("utf-8"));
-            if (payload && payload.exp > Date.now()) {
-              let user2 = db.users.get(payload.userId);
-              if (!user2) {
-                db.loadFromDisk();
-                user2 = db.users.get(payload.userId);
-              }
-              if (user2 && user2.status === "active") {
-                const { passwordHash: passwordHash2, passwordSalt: passwordSalt2, ...safeUser2 } = user2;
-                return safeUser2;
-              }
-              return null;
-            }
-          }
-        } catch {
-        }
-      }
-    }
-    const session = db.sessions.get(token);
-    if (!session || session.expiresAt < Date.now()) {
-      return null;
-    }
-    const user = db.users.get(session.userId);
-    if (!user || user.status !== "active") {
-      return null;
-    }
-    const { passwordHash, passwordSalt, ...safeUser } = user;
-    return safeUser;
-  }
-};
-
-// server/routes/auth.ts
-init_database();
+// server/auth/tokenVerifier.ts
+import crypto4 from "node:crypto";
 
 // server/db/redisClient.ts
 import { Redis } from "ioredis";
@@ -8419,6 +8075,9 @@ var RedisCacheManager = class {
     this.memRateLimits = /* @__PURE__ */ new Map();
     this.memIdempLocks = /* @__PURE__ */ new Map();
     this.cleanupTimer = null;
+    // Dedicated Redis Pub/Sub support for Core -> MM API real-time streaming
+    this.subscriber = null;
+    this.pubsubHandlers = /* @__PURE__ */ new Map();
     this.initClient();
     this.startMemoryCleanup();
   }
@@ -8615,11 +8274,123 @@ var RedisCacheManager = class {
     this.memIdempLocks.set(key, now + safeTtl);
     return true;
   }
+  async setFlagWithTtl(key, value, ttlMs) {
+    const safeTtl = Math.max(1e3, Math.round(ttlMs));
+    this.memCache.set(key, { value, expiresAt: Date.now() + safeTtl });
+    if (this.client && this.connected) {
+      try {
+        await this.client.set(key, value, "PX", safeTtl);
+      } catch {
+      }
+    }
+  }
+  async hasKey(key) {
+    const now = Date.now();
+    const local = this.memCache.get(key);
+    if (local) {
+      if (local.expiresAt > now) return true;
+      this.memCache.delete(key);
+    }
+    if (this.client && this.connected) {
+      try {
+        const exists = await this.client.exists(key);
+        return exists === 1;
+      } catch {
+      }
+    }
+    return false;
+  }
+  ensureSubscriber() {
+    if (!this.client || !this.enabled) return null;
+    if (this.subscriber) return this.subscriber;
+    try {
+      this.subscriber = this.client.duplicate();
+      this.subscriber.on("error", (err) => {
+        console.warn("[DIMONEX Redis PubSub] Subscriber error:", err.message);
+      });
+      this.subscriber.on("message", (channel, message) => {
+        const handlers = this.pubsubHandlers.get(channel);
+        if (!handlers) return;
+        for (const fn of handlers) {
+          try {
+            fn(message);
+          } catch {
+          }
+        }
+      });
+      this.subscriber.on("ready", () => {
+        if (!this.subscriber) return;
+        for (const ch of this.pubsubHandlers.keys()) {
+          this.subscriber.subscribe(ch).catch(() => {
+          });
+        }
+      });
+    } catch {
+      this.subscriber = null;
+    }
+    return this.subscriber;
+  }
+  async publish(channel, payload) {
+    const serialized = typeof payload === "string" ? payload : JSON.stringify(payload);
+    const localHandlers = this.pubsubHandlers.get(channel);
+    if (localHandlers && (!this.client || !this.connected)) {
+      for (const fn of localHandlers) {
+        try {
+          fn(serialized);
+        } catch {
+        }
+      }
+    }
+    if (this.client && this.connected) {
+      try {
+        await this.client.publish(channel, serialized);
+      } catch {
+      }
+    }
+  }
+  subscribe(channel, handler) {
+    let set = this.pubsubHandlers.get(channel);
+    const isNewChannel = !set;
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      this.pubsubHandlers.set(channel, set);
+    }
+    set.add(handler);
+    const sub = this.ensureSubscriber();
+    if (sub && isNewChannel) {
+      sub.subscribe(channel).catch(() => {
+      });
+    }
+    return () => {
+      const current = this.pubsubHandlers.get(channel);
+      if (!current) return;
+      current.delete(handler);
+      if (current.size === 0) {
+        this.pubsubHandlers.delete(channel);
+        if (this.subscriber) {
+          this.subscriber.unsubscribe(channel).catch(() => {
+          });
+        }
+      }
+    };
+  }
   async shutdown() {
     if (this.cleanupTimer) {
       clearInterval(this.cleanupTimer);
       this.cleanupTimer = null;
     }
+    if (this.subscriber) {
+      try {
+        await this.subscriber.quit();
+      } catch {
+        try {
+          this.subscriber.disconnect();
+        } catch {
+        }
+      }
+      this.subscriber = null;
+    }
+    this.pubsubHandlers.clear();
     if (this.client) {
       try {
         await this.client.quit();
@@ -8635,6 +8406,466 @@ var RedisCacheManager = class {
   }
 };
 var redisClient = new RedisCacheManager();
+
+// server/auth/tokenVerifier.ts
+var SESSION_COOKIE_NAME = "dimonex_session";
+var SESSION_SECRET = (() => {
+  const configured = (process.env.SESSION_SECRET || "").trim();
+  if (configured.length >= 32) return configured;
+  if (process.env.NODE_ENV === "production") {
+    console.warn(
+      "[DIMONEX Auth] WARNING: SESSION_SECRET is unset or <32 chars; generating ephemeral runtime key (tokens will not survive restarts)."
+    );
+  }
+  return configured || crypto4.randomBytes(32).toString("hex");
+})();
+function getSessionSigningKey() {
+  return SESSION_SECRET;
+}
+var localRevokedTokens = /* @__PURE__ */ new Map();
+function hashTokenForRevocation(token) {
+  return crypto4.createHash("sha256").update(token).digest("hex");
+}
+function pruneLocalRevokedTokens(now = Date.now()) {
+  for (const [hash, exp] of localRevokedTokens.entries()) {
+    if (exp <= now) localRevokedTokens.delete(hash);
+  }
+  if (localRevokedTokens.size > 1e4) {
+    const overflow = localRevokedTokens.size - 1e4;
+    let removed = 0;
+    for (const key of localRevokedTokens.keys()) {
+      localRevokedTokens.delete(key);
+      removed++;
+      if (removed >= overflow) break;
+    }
+  }
+}
+function extractTokenExpiryMs(token) {
+  let exp = Date.now() + 14 * 24 * 3600 * 1e3;
+  if (token.includes(".")) {
+    const parts = token.split(".");
+    if (parts.length === 2) {
+      try {
+        const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf-8"));
+        if (payload && typeof payload.exp === "number" && Number.isFinite(payload.exp)) {
+          exp = payload.exp;
+        }
+      } catch {
+      }
+    }
+  }
+  return exp;
+}
+function revokeTokenSync(token, expiresAtMs) {
+  if (!token || typeof token !== "string") return;
+  const exp = expiresAtMs || extractTokenExpiryMs(token);
+  const hash = hashTokenForRevocation(token);
+  if (localRevokedTokens.size > 1e3) pruneLocalRevokedTokens();
+  localRevokedTokens.set(hash, exp);
+  const ttlMs = Math.max(1e3, exp - Date.now());
+  void redisClient.setFlagWithTtl(`revoked:token:${hash}`, "1", ttlMs);
+}
+async function revokeTokenDistributed(token, expiresAtMs) {
+  if (!token || typeof token !== "string") return;
+  const exp = expiresAtMs || extractTokenExpiryMs(token);
+  const hash = hashTokenForRevocation(token);
+  if (localRevokedTokens.size > 1e3) pruneLocalRevokedTokens();
+  localRevokedTokens.set(hash, exp);
+  const ttlMs = Math.max(1e3, exp - Date.now());
+  await redisClient.setFlagWithTtl(`revoked:token:${hash}`, "1", ttlMs);
+}
+function isTokenRevokedSync(token) {
+  if (!token || typeof token !== "string") return false;
+  const hash = hashTokenForRevocation(token);
+  const exp = localRevokedTokens.get(hash);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    localRevokedTokens.delete(hash);
+    return false;
+  }
+  return true;
+}
+async function isTokenRevokedDistributed(token) {
+  if (isTokenRevokedSync(token)) return true;
+  const hash = hashTokenForRevocation(token);
+  return redisClient.hasKey(`revoked:token:${hash}`);
+}
+function signSessionToken(payload) {
+  const payloadEncoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signature = crypto4.createHmac("sha256", SESSION_SECRET).update(payloadEncoded).digest("base64url");
+  return `${payloadEncoded}.${signature}`;
+}
+function verifyStatelessToken(token) {
+  if (!token || typeof token !== "string" || !token.includes(".")) return null;
+  if (isTokenRevokedSync(token)) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payloadEncoded, signature] = parts;
+  try {
+    const expectedSig = crypto4.createHmac("sha256", SESSION_SECRET).update(payloadEncoded).digest("base64url");
+    if (signature.length !== expectedSig.length) return null;
+    if (!crypto4.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSig))) return null;
+    const payload = JSON.parse(Buffer.from(payloadEncoded, "base64url").toString("utf-8"));
+    if (!payload || typeof payload.exp !== "number" || payload.exp <= Date.now() || !payload.userId) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+async function authenticateStatelessTokenAsync(token) {
+  const payload = verifyStatelessToken(token);
+  if (!payload) return null;
+  if (await isTokenRevokedDistributed(token)) return null;
+  return {
+    id: payload.userId,
+    email: payload.email,
+    role: payload.role,
+    status: "active"
+  };
+}
+function parseCookies(cookieHeader) {
+  const result = {};
+  if (!cookieHeader) return result;
+  const pairs = cookieHeader.split(";");
+  for (const part of pairs) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+function extractTokenFromRequest(req) {
+  const authHeader = req.headers?.authorization;
+  if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer && bearer !== "null" && bearer !== "undefined") return bearer;
+  }
+  const cookies = parseCookies(typeof req.headers?.cookie === "string" ? req.headers.cookie : void 0);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  return cookieToken ? cookieToken.trim() : null;
+}
+function setSessionCookie(res, token) {
+  const cookieDomain = (process.env.COOKIE_DOMAIN || "").trim();
+  const isProd = process.env.NODE_ENV === "production";
+  const maxAgeSec = 14 * 24 * 3600;
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    "Path=/",
+    `Max-Age=${maxAgeSec}`,
+    "HttpOnly",
+    "SameSite=Lax"
+  ];
+  if (cookieDomain) {
+    attrs.push(`Domain=${cookieDomain}`);
+  }
+  if (isProd || cookieDomain) {
+    attrs.push("Secure");
+  }
+  res.append("Set-Cookie", attrs.join("; "));
+}
+function clearSessionCookie(res) {
+  const cookieDomain = (process.env.COOKIE_DOMAIN || "").trim();
+  const isProd = process.env.NODE_ENV === "production";
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    "Path=/",
+    "Max-Age=0",
+    "HttpOnly",
+    "SameSite=Lax"
+  ];
+  if (cookieDomain) {
+    attrs.push(`Domain=${cookieDomain}`);
+  }
+  if (isProd || cookieDomain) {
+    attrs.push("Secure");
+  }
+  res.append("Set-Cookie", attrs.join("; "));
+}
+
+// server/auth/AuthService.ts
+var BASE32_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+var BLOCKED_REGISTRATION_DOMAINS = [
+  "forexzig.com",
+  ...process.env.BLOCKED_EMAIL_DOMAINS ? process.env.BLOCKED_EMAIL_DOMAINS.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean) : []
+];
+var BlockedEmailDomainError = class extends Error {
+  constructor(domain, message) {
+    super(message);
+    this.name = "BlockedEmailDomainError";
+    this.domain = domain;
+  }
+};
+var AuthService = class {
+  static revokeToken(token, expiresAtMs) {
+    revokeTokenSync(token, expiresAtMs);
+  }
+  static async revokeTokenAsync(token, expiresAtMs) {
+    await revokeTokenDistributed(token, expiresAtMs);
+  }
+  static isTokenRevoked(token) {
+    return isTokenRevokedSync(token);
+  }
+  /**
+   * Check whether an email belongs to a blocked domain or its subdomains.
+   */
+  static getBlockedDomain(email) {
+    const cleanEmail = email.trim().toLowerCase();
+    const atIdx = cleanEmail.lastIndexOf("@");
+    if (atIdx === -1) return null;
+    const domain = cleanEmail.slice(atIdx + 1).replace(/\.+$/, "");
+    if (!domain) return null;
+    for (const blocked of BLOCKED_REGISTRATION_DOMAINS) {
+      if (domain === blocked || domain.endsWith(`.${blocked}`)) {
+        return blocked;
+      }
+    }
+    return null;
+  }
+  /**
+   * Issues a cryptographically signed HMAC-SHA256 token.
+   */
+  static issueToken(user, device = "Web Client", ip = "127.0.0.1") {
+    const now = Date.now();
+    const expiresAt = now + 14 * 24 * 3600 * 1e3;
+    const payload = {
+      userId: user.id,
+      email: user.email,
+      role: user.role,
+      iat: now,
+      exp: expiresAt
+    };
+    const token = signSessionToken(payload);
+    db.sessions.set(token, {
+      userId: user.id,
+      token,
+      device,
+      ip,
+      expiresAt
+    });
+    if (process.env.VERCEL === "1") {
+      db.saveToDisk();
+    } else {
+      db.scheduleSave();
+    }
+    return token;
+  }
+  /**
+   * RFC 6238 TOTP Secret Generator (Base32 encoded)
+   */
+  static generateTotpSecret() {
+    const randomBytes = crypto5.randomBytes(20);
+    let secret = "";
+    for (let i = 0; i < randomBytes.length; i++) {
+      secret += BASE32_CHARS[randomBytes[i] % 32];
+    }
+    const otpauthUrl = `otpauth://totp/DIMONEX:trader?secret=${secret}&issuer=DIMONEX`;
+    return { secret, otpauthUrl };
+  }
+  /**
+   * Verify standard RFC 6238 6-digit TOTP code
+   */
+  static verifyTotpCode(secret, code, window = 1) {
+    const cleanCode = code.trim();
+    if (!/^\d{6}$/.test(cleanCode)) return false;
+    let bits = "";
+    for (let i = 0; i < secret.length; i++) {
+      const val = BASE32_CHARS.indexOf(secret.charAt(i).toUpperCase());
+      if (val === -1) continue;
+      bits += val.toString(2).padStart(5, "0");
+    }
+    const bytes = [];
+    for (let i = 0; i + 8 <= bits.length; i += 8) {
+      bytes.push(parseInt(bits.slice(i, i + 8), 2));
+    }
+    const key = Buffer.from(bytes);
+    const currentTimeStep = Math.floor(Date.now() / 1e3 / 30);
+    for (let step = currentTimeStep - window; step <= currentTimeStep + window; step++) {
+      const stepBuffer = Buffer.alloc(8);
+      stepBuffer.writeBigInt64BE(BigInt(step));
+      const hmac = crypto5.createHmac("sha1", key).update(stepBuffer).digest();
+      const offset = hmac[hmac.length - 1] & 15;
+      const binary = (hmac[offset] & 127) << 24 | (hmac[offset + 1] & 255) << 16 | (hmac[offset + 2] & 255) << 8 | hmac[offset + 3] & 255;
+      const otp = (binary % 1e6).toString().padStart(6, "0");
+      if (otp === cleanCode) {
+        return true;
+      }
+    }
+    return false;
+  }
+  /**
+   * Register a new user with default role 'user' and pending KYC.
+   */
+  static register(email, password, ip = "127.0.0.1", referralCode) {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error("Format alamat email tidak valid.");
+    }
+    const blockedDomain = this.getBlockedDomain(cleanEmail);
+    if (blockedDomain) {
+      db.auditLogs.push({
+        id: crypto5.randomUUID(),
+        actorId: cleanEmail,
+        action: "REGISTRATION_BLOCKED_DOMAIN",
+        resource: blockedDomain,
+        details: `Pendaftaran ditolak untuk domain terblokir ${blockedDomain} (IP: ${ip}) guna mencegah spam/bot.`,
+        createdAt: Date.now()
+      });
+      db.scheduleSave();
+      throw new BlockedEmailDomainError(
+        blockedDomain,
+        `Pendaftaran dari domain ${blockedDomain} diblokir untuk mencegah spam dan akun bot.`
+      );
+    }
+    for (const [_, u] of db.users.entries()) {
+      if (u.email === cleanEmail) {
+        throw new Error("Email sudah terdaftar. Silakan gunakan email lain atau masuk.");
+      }
+    }
+    if (password.length < 8) {
+      throw new Error("Kata sandi harus minimal 8 karakter");
+    }
+    const cleanReferralCode = referralCode ? referralCode.trim().toUpperCase() : "";
+    if (cleanReferralCode) {
+      if (!/^DMX-[A-Z0-9]{4,12}$/.test(cleanReferralCode)) {
+        throw new Error("Format kode referral tidak valid. Contoh: DMX-XXXXXX.");
+      }
+      const referrer = vipRewardsService.findUserByReferralCode(cleanReferralCode);
+      if (!referrer || referrer.status !== "active") {
+        throw new Error(`Kode referral "${cleanReferralCode}" tidak ditemukan atau tidak aktif.`);
+      }
+    }
+    const salt = db.generateSalt();
+    const hash = db.hashPassword(password, salt);
+    const userId = crypto5.randomUUID();
+    const now = Date.now();
+    const user = {
+      id: userId,
+      email: cleanEmail,
+      passwordHash: hash,
+      passwordSalt: salt,
+      role: "user",
+      status: "active",
+      isTotpEnabled: false,
+      failedLoginAttempts: 0,
+      createdAt: now,
+      updatedAt: now
+    };
+    db.users.set(user.id, user);
+    db.createOrGetAccount(user.id, "IDR", "0");
+    db.createOrGetAccount(user.id, "BTC", "0");
+    db.createOrGetAccount(user.id, "ETH", "0");
+    db.createOrGetAccount(user.id, "USDT", "0");
+    vipRewardsService.ensureUserReferralCode(user.id);
+    if (cleanReferralCode) {
+      vipRewardsService.bindReferralCode(user.id, cleanReferralCode);
+    }
+    const token = this.issueToken(user, "Web Browser / Chrome", ip);
+    const { passwordHash, passwordSalt, ...safeUser } = user;
+    return { user: safeUser, token };
+  }
+  /**
+   * Login with anti-brute force and 2FA TOTP enforcement.
+   */
+  static login(email, password, totpCode, ip = "127.0.0.1") {
+    const cleanEmail = email.trim().toLowerCase();
+    let targetUser;
+    for (const [_, u] of db.users.entries()) {
+      if (u.email === cleanEmail) {
+        targetUser = u;
+        break;
+      }
+    }
+    if (!targetUser) {
+      throw new Error("Email atau kata sandi tidak valid");
+    }
+    const now = Date.now();
+    if (targetUser.lockedUntil && targetUser.lockedUntil > now) {
+      const waitMinutes = Math.ceil((targetUser.lockedUntil - now) / 6e4);
+      throw new Error(`Akun terkunci sementara karena percobaan gagal berulang. Coba lagi dalam ${waitMinutes} menit.`);
+    }
+    const computedHash = db.hashPassword(password, targetUser.passwordSalt);
+    const computedBuf = Buffer.from(computedHash, "hex");
+    const storedBuf = Buffer.from(targetUser.passwordHash || "", "hex");
+    const passwordMatches = computedBuf.length > 0 && computedBuf.length === storedBuf.length && crypto5.timingSafeEqual(computedBuf, storedBuf);
+    if (!passwordMatches) {
+      targetUser.failedLoginAttempts += 1;
+      targetUser.updatedAt = now;
+      if (targetUser.failedLoginAttempts >= 5) {
+        targetUser.lockedUntil = now + 15 * 60 * 1e3;
+        targetUser.failedLoginAttempts = 0;
+        db.users.set(targetUser.id, targetUser);
+        db.scheduleSave();
+        throw new Error("Terlalu banyak percobaan gagal. Akun dibekukan selama 15 menit untuk keamanan.");
+      }
+      db.users.set(targetUser.id, targetUser);
+      db.scheduleSave();
+      throw new Error("Email atau kata sandi tidak valid");
+    }
+    if (targetUser.failedLoginAttempts !== 0 || targetUser.lockedUntil !== void 0) {
+      targetUser.failedLoginAttempts = 0;
+      targetUser.lockedUntil = void 0;
+      targetUser.updatedAt = now;
+      db.users.set(targetUser.id, targetUser);
+      db.scheduleSave();
+    }
+    if (targetUser.isTotpEnabled && targetUser.totpSecret) {
+      if (!totpCode) {
+        return { requiresTotp: true };
+      }
+      const isTotpValid = this.verifyTotpCode(targetUser.totpSecret, totpCode);
+      if (!isTotpValid) {
+        throw new Error("Kode 2FA TOTP tidak valid atau kedaluwarsa.");
+      }
+    }
+    const token = this.issueToken(targetUser, "Web Client / Dimonex Desktop", ip);
+    const { passwordHash, passwordSalt, ...safeUser } = targetUser;
+    return { user: safeUser, token };
+  }
+  /**
+   * Validate bearer token and return user.
+   * Supports both Stateless Cryptographic HMAC tokens (survives all serverless container recycles)
+   * and backward-compatible stateful in-memory tokens.
+   */
+  static authenticateToken(token) {
+    if (!token || typeof token !== "string") return null;
+    if (this.isTokenRevoked(token)) return null;
+    const payload = verifyStatelessToken(token);
+    if (payload) {
+      let user2 = db.users.get(payload.userId);
+      if (!user2) {
+        db.loadFromDisk();
+        user2 = db.users.get(payload.userId);
+      }
+      if (user2 && user2.status === "active") {
+        const { passwordHash: passwordHash2, passwordSalt: passwordSalt2, ...safeUser2 } = user2;
+        return safeUser2;
+      }
+      return null;
+    }
+    const session = db.sessions.get(token);
+    if (!session || session.expiresAt < Date.now()) {
+      return null;
+    }
+    const user = db.users.get(session.userId);
+    if (!user || user.status !== "active") {
+      return null;
+    }
+    const { passwordHash, passwordSalt, ...safeUser } = user;
+    return safeUser;
+  }
+};
+
+// server/routes/auth.ts
+init_database();
 
 // server/middleware/rateLimit.ts
 function createRateLimiter(options) {
@@ -8671,12 +8902,18 @@ var authRateLimiter = createRateLimiter({
   limit: 30,
   windowMs: 6e4
 });
-var requireAuth = (req, res, next) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+var requireAuth = async (req, res, next) => {
+  if (req.internalActor) {
+    req.user = req.internalActor;
+    return next();
+  }
+  const token = extractTokenFromRequest(req);
+  if (!token) {
     return res.status(401).json({ error: "Otorisasi diperlukan: Token tidak ditemukan" });
   }
-  const token = authHeader.slice(7);
+  if (await isTokenRevokedDistributed(token)) {
+    return res.status(401).json({ error: "Sesi telah dicabut atau kedaluwarsa" });
+  }
   const user = AuthService.authenticateToken(token);
   if (!user) {
     return res.status(401).json({ error: "Sesi telah kedaluwarsa atau tidak valid" });
@@ -8708,6 +8945,9 @@ authRouter.post("/register", authRateLimiter, (req, res) => {
       ip,
       typeof referralCode === "string" ? referralCode : void 0
     );
+    if (result?.token) {
+      setSessionCookie(res, result.token);
+    }
     res.json(result);
   } catch (err) {
     if (err instanceof BlockedEmailDomainError) {
@@ -8728,6 +8968,9 @@ authRouter.post("/login", authRateLimiter, (req, res) => {
     }
     const ip = req.ip || "127.0.0.1";
     const result = AuthService.login(email, password, totpCode, ip);
+    if (result?.token) {
+      setSessionCookie(res, result.token);
+    }
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -8855,17 +9098,18 @@ authRouter.get("/sessions", requireAuth, (req, res) => {
   }));
   res.json(userSessions);
 });
-authRouter.post("/logout", requireAuth, (req, res) => {
+authRouter.post("/logout", requireAuth, async (req, res) => {
   const token = req.token;
-  AuthService.revokeToken(token);
+  await AuthService.revokeTokenAsync(token);
   db.sessions.delete(token);
   db.scheduleSave();
+  clearSessionCookie(res);
   res.json({ success: true, message: "Berhasil keluar" });
 });
 
 // server/routes/kyc.ts
 import { Router as Router2 } from "express";
-import crypto5 from "crypto";
+import crypto6 from "crypto";
 init_database();
 var kycRouter = Router2();
 kycRouter.get("/status", requireAuth, (req, res) => {
@@ -8902,7 +9146,7 @@ kycRouter.post("/submit", requireAuth, (req, res) => {
     }
     let existingKyc = db.kyc.get(user.id);
     const newKyc = {
-      id: existingKyc ? existingKyc.id : crypto5.randomUUID(),
+      id: existingKyc ? existingKyc.id : crypto6.randomUUID(),
       userId: user.id,
       fullName: fullName.trim(),
       nik: nik.trim(),
@@ -8918,7 +9162,7 @@ kycRouter.post("/submit", requireAuth, (req, res) => {
     };
     db.kyc.set(user.id, newKyc);
     db.auditLogs.push({
-      id: crypto5.randomUUID(),
+      id: crypto6.randomUUID(),
       actorId: user.id,
       action: "KYC_SUBMITTED",
       resource: `user_kyc:${newKyc.id}`,
@@ -8940,11 +9184,11 @@ kycRouter.post("/submit", requireAuth, (req, res) => {
 import { Router as Router3 } from "express";
 
 // server/engine/MatchingEngine.ts
-import crypto8 from "crypto";
+import crypto9 from "crypto";
 
 // server/engine/OrderBook.ts
 init_PrecisionMath();
-import crypto6 from "crypto";
+import crypto7 from "crypto";
 init_database();
 init_postgresStore();
 
@@ -9700,7 +9944,7 @@ var OrderBook = class {
   recordEvent(type, data) {
     this.eventSequence += 1;
     const evt = {
-      id: crypto6.randomUUID(),
+      id: crypto7.randomUUID(),
       sequence: this.eventSequence,
       pairId: this.pairId,
       type,
@@ -9855,7 +10099,7 @@ var OrderBook = class {
       const takerPrevLock = takerOrder.lockedAmount;
       const makerLockedSliceUnits = this.consumeOrderLockSlice(makerOrder, matchQty, makerRemainingQty, makerRemAfter);
       const takerLockedSliceUnits = this.consumeOrderLockSlice(takerOrder, matchQty, takerRemainingQty, takerRemAfter);
-      const tradeId = crypto6.randomUUID();
+      const tradeId = crypto7.randomUUID();
       const trade = {
         id: tradeId,
         pairId: this.pairId,
@@ -10027,7 +10271,7 @@ var OrderBook = class {
       const takerRemAfter = takerRem - matchQty;
       const makerLockedSliceUnits = this.consumeOrderLockSlice(makerOrder, matchQty, makerRem, makerRemAfter);
       const takerLockedSliceUnits = this.consumeOrderLockSlice(takerOrder, matchQty, takerRem, takerRemAfter);
-      const tradeId = crypto6.randomUUID();
+      const tradeId = crypto7.randomUUID();
       const trade = {
         id: tradeId,
         pairId: this.pairId,
@@ -10727,7 +10971,7 @@ var MatchingEngineManager = class {
       lockedCurrency = pair.baseCurrency;
       LedgerService.lockBalance(input.userId, lockedCurrency, lockedAmount);
     }
-    const orderId = crypto8.randomUUID();
+    const orderId = crypto9.randomUUID();
     const order = {
       id: orderId,
       userId: input.userId,
@@ -11212,15 +11456,15 @@ var marketWsService = new MarketDataWebSocketService();
 
 // server/services/MarketLifecycleScheduler.ts
 init_database();
-import crypto12 from "crypto";
+import crypto13 from "crypto";
 
 // server/services/listing/ListingActivationService.ts
 init_database();
-import crypto10 from "crypto";
+import crypto11 from "crypto";
 
 // server/services/listing/ListingAuditService.ts
 init_database();
-import crypto9 from "crypto";
+import crypto10 from "crypto";
 var ListingAuditService = class {
   static {
     this.GENESIS_HASH = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -11262,8 +11506,8 @@ var ListingAuditService = class {
   static recordEvent(input) {
     const events = db.listingAuditEvents;
     const previousHash = events.length > 0 ? events[events.length - 1].currentHash : this.GENESIS_HASH;
-    const eventId = crypto9.randomUUID();
-    const correlationId = input.correlationId || crypto9.randomUUID();
+    const eventId = crypto10.randomUUID();
+    const correlationId = input.correlationId || crypto10.randomUUID();
     const sanitizedPayload = this.redactSensitiveData(input.payload);
     const createdAt = Date.now();
     const dataToHash = {
@@ -11281,7 +11525,7 @@ var ListingAuditService = class {
       createdAt
     };
     const canonicalSerialized = this.canonicalStringify(dataToHash);
-    const currentHash = crypto9.createHash("sha256").update(canonicalSerialized).digest("hex");
+    const currentHash = crypto10.createHash("sha256").update(canonicalSerialized).digest("hex");
     const auditEvent = {
       id: eventId,
       aggregateId: input.aggregateId,
@@ -11339,7 +11583,7 @@ var ListingAuditService = class {
         createdAt: evt.createdAt
       };
       const canonicalSerialized = this.canonicalStringify(dataToHash);
-      const computedHash = crypto9.createHash("sha256").update(canonicalSerialized).digest("hex");
+      const computedHash = crypto10.createHash("sha256").update(canonicalSerialized).digest("hex");
       if (computedHash !== evt.currentHash) {
         return {
           isValid: false,
@@ -11422,7 +11666,7 @@ var ListingActivationService = class {
     if (duplicateMarket) {
       throw new Error(`Market pair untuk ${baseAsset.symbol}/${quoteAsset.symbol} sudah ada dengan ID ${duplicateMarket.id}`);
     }
-    const outboxId = crypto10.randomUUID();
+    const outboxId = crypto11.randomUUID();
     const outboxEvent = {
       id: outboxId,
       aggregateId: listing.id,
@@ -11646,7 +11890,7 @@ var ListingActivationService = class {
 
 // server/services/earn/EarnService.ts
 init_database();
-import crypto11 from "crypto";
+import crypto12 from "crypto";
 init_PrecisionMath();
 init_FxConversionService();
 var MS_PER_DAY = 864e5;
@@ -12195,7 +12439,7 @@ var EarnService = class {
       );
     }
     const custodyAcc = db.createOrGetAccount(SYSTEM_EARN_CUSTODY_ID, vault.asset);
-    const positionId = `earn-pos-${crypto11.randomUUID().slice(0, 12)}`;
+    const positionId = `earn-pos-${crypto12.randomUUID().slice(0, 12)}`;
     const now = Date.now();
     const journalKey = idempotencyKey ? `earn-stake:${userId}:${idempotencyKey}` : `earn-stake:${positionId}`;
     const { journal } = LedgerService.executeJournal({
@@ -12233,7 +12477,7 @@ var EarnService = class {
     };
     db.earnPositions.set(position.id, position);
     db.auditLogs.push({
-      id: crypto11.randomUUID(),
+      id: crypto12.randomUUID(),
       actorId: userId,
       action: "EARN_POSITION_CREATED",
       resource: `earn_pos:${position.id}`,
@@ -12293,7 +12537,7 @@ var EarnService = class {
               pos.principalUnits = principalUnits.toString();
               pos.totalYieldEarnedUnits = (BigInt(pos.totalYieldEarnedUnits || "0") + dailyYield).toString();
               db.earnPayouts.push({
-                id: `earn-pay-${crypto11.randomUUID().slice(0, 12)}`,
+                id: `earn-pay-${crypto12.randomUUID().slice(0, 12)}`,
                 userId: pos.userId,
                 positionId: pos.id,
                 vaultId: pos.vaultId,
@@ -12321,7 +12565,7 @@ var EarnService = class {
               pos.accruedYieldUnits = (BigInt(pos.accruedYieldUnits || "0") + dailyYield).toString();
               pos.totalYieldEarnedUnits = (BigInt(pos.totalYieldEarnedUnits || "0") + dailyYield).toString();
               db.earnPayouts.push({
-                id: `earn-pay-${crypto11.randomUUID().slice(0, 12)}`,
+                id: `earn-pay-${crypto12.randomUUID().slice(0, 12)}`,
                 userId: pos.userId,
                 positionId: pos.id,
                 vaultId: pos.vaultId,
@@ -12357,7 +12601,7 @@ var EarnService = class {
     }
     if (options?.actorId) {
       db.auditLogs.push({
-        id: crypto11.randomUUID(),
+        id: crypto12.randomUUID(),
         actorId: options.actorId,
         action: "EARN_YIELD_SETTLEMENT_RUN",
         resource: "earn:yield-settlement",
@@ -12406,7 +12650,7 @@ var EarnService = class {
     pos.updatedAt = now;
     db.earnPositions.set(pos.id, pos);
     const payout = {
-      id: `earn-pay-${crypto11.randomUUID().slice(0, 12)}`,
+      id: `earn-pay-${crypto12.randomUUID().slice(0, 12)}`,
       userId,
       positionId: pos.id,
       vaultId: pos.vaultId,
@@ -12423,7 +12667,7 @@ var EarnService = class {
     };
     db.earnPayouts.push(payout);
     db.auditLogs.push({
-      id: crypto11.randomUUID(),
+      id: crypto12.randomUUID(),
       actorId: userId,
       action: "EARN_YIELD_CLAIMED",
       resource: `earn_pos:${pos.id}`,
@@ -12522,7 +12766,7 @@ var EarnService = class {
       pos.accruedYieldUnits = "0";
       pos.claimedYieldUnits = (BigInt(pos.claimedYieldUnits || "0") + settledYieldUnits).toString();
       db.earnPayouts.push({
-        id: `earn-pay-${crypto11.randomUUID().slice(0, 12)}`,
+        id: `earn-pay-${crypto12.randomUUID().slice(0, 12)}`,
         userId,
         positionId: pos.id,
         vaultId: pos.vaultId,
@@ -12548,7 +12792,7 @@ var EarnService = class {
     }
     db.earnPositions.set(pos.id, pos);
     db.auditLogs.push({
-      id: crypto11.randomUUID(),
+      id: crypto12.randomUUID(),
       actorId: userId,
       action: isEarly ? "EARN_POSITION_EARLY_REDEEMED" : "EARN_POSITION_REDEEMED",
       resource: `earn_pos:${pos.id}`,
@@ -12616,7 +12860,7 @@ var EarnService = class {
       throw new Error("Total kapasitas vault harus >= minimum stake");
     }
     const penaltyBps = Math.max(0, Math.min(2500, Math.round(Number(input.earlyRedeemPenaltyPct || 0) * 100)));
-    const slug = `${assetInfo.symbol.toLowerCase()}-${durationDays}d-${crypto11.randomBytes(2).toString("hex")}`;
+    const slug = `${assetInfo.symbol.toLowerCase()}-${durationDays}d-${crypto12.randomBytes(2).toString("hex")}`;
     const vaultId = input.id && /^[a-zA-Z0-9_-]{3,48}$/.test(input.id.trim()) ? input.id.trim().toLowerCase() : `vault-${slug}`;
     if (db.earnVaults.has(vaultId)) {
       throw new Error(`Vault ID ${vaultId} sudah terdaftar`);
@@ -12643,7 +12887,7 @@ var EarnService = class {
     };
     db.earnVaults.set(vault.id, vault);
     db.auditLogs.push({
-      id: crypto11.randomUUID(),
+      id: crypto12.randomUUID(),
       actorId: adminId,
       action: "EARN_VAULT_CREATED",
       resource: `earn_vault:${vault.id}`,
@@ -12704,7 +12948,7 @@ var EarnService = class {
     vault.updatedAt = Date.now();
     db.earnVaults.set(vault.id, vault);
     db.auditLogs.push({
-      id: crypto11.randomUUID(),
+      id: crypto12.randomUUID(),
       actorId: adminId,
       action: "EARN_POOL_UPDATED",
       resource: `earn_vault:${vault.id}`,
@@ -12753,7 +12997,7 @@ var EarnService = class {
       });
       pos.claimedYieldUnits = (BigInt(pos.claimedYieldUnits || "0") + settledYieldUnits).toString();
       db.earnPayouts.push({
-        id: `earn-pay-${crypto11.randomUUID().slice(0, 12)}`,
+        id: `earn-pay-${crypto12.randomUUID().slice(0, 12)}`,
         userId: pos.userId,
         positionId: pos.id,
         vaultId: pos.vaultId,
@@ -12841,7 +13085,7 @@ var EarnService = class {
     db.earnVaults.delete(vault.id);
     const refundedDisplay = PrecisionMath.formatFromUnits(totalRefundedPrincipal, dependencies.decimals, true);
     db.auditLogs.push({
-      id: crypto11.randomUUID(),
+      id: crypto12.randomUUID(),
       actorId: adminId,
       action: "EARN_VAULT_DELETED",
       resource: `earn_vault:${vault.id}`,
@@ -12906,7 +13150,7 @@ var EarnService = class {
     }
     const refundedDisplay = PrecisionMath.formatFromUnits(totalRefundedPrincipal, dependencies.decimals, true);
     db.auditLogs.push({
-      id: crypto11.randomUUID(),
+      id: crypto12.randomUUID(),
       actorId: adminId,
       action: "EARN_TOKEN_VAULTS_DELETED",
       resource: `earn_token:${clean}`,
@@ -12939,7 +13183,7 @@ var EarnService = class {
     }
     if (pausedCount > 0) {
       db.auditLogs.push({
-        id: crypto11.randomUUID(),
+        id: crypto12.randomUUID(),
         actorId: adminId,
         action: "EARN_VAULTS_AUTO_PAUSED",
         resource: `earn_token:${clean}`,
@@ -13000,7 +13244,7 @@ var EarnService = class {
       affectedAssets.add(v.asset);
     }
     db.auditLogs.push({
-      id: crypto11.randomUUID(),
+      id: crypto12.randomUUID(),
       actorId: adminId,
       action: "EARN_ORPHANED_VAULTS_CLEANED",
       resource: "earn:cleanup-orphaned",
@@ -13058,7 +13302,7 @@ var EarnService = class {
     pos.updatedAt = now;
     db.earnPositions.set(pos.id, pos);
     db.auditLogs.push({
-      id: crypto11.randomUUID(),
+      id: crypto12.randomUUID(),
       actorId: adminId,
       action: "EARN_POSITION_UNLOCKED",
       resource: `earn_pos:${pos.id}`,
@@ -13527,7 +13771,7 @@ var EarnService = class {
     }
     const summaryText = sweptCurrencies.map((s) => `${s.amountDisplay} ${s.currency}`).join(", ");
     db.auditLogs.push({
-      id: crypto11.randomUUID(),
+      id: crypto12.randomUUID(),
       actorId: adminId,
       action: "EXCHANGE_FEE_TREASURY_SWEEP",
       resource: "ledger:fee-treasury-sweep",
@@ -13623,7 +13867,7 @@ function scheduleDelistMarket(pairId, delistScheduledAt, actorId, actorEmail, re
   pair.delistReason = cleanReason;
   db.tradingPairs.set(pair.id, pair);
   db.auditLogs.push({
-    id: crypto12.randomUUID(),
+    id: crypto13.randomUUID(),
     actorId,
     action: "MARKET_DELIST_SCHEDULED",
     resource: `pair:${pair.id}`,
@@ -13649,7 +13893,7 @@ function cancelScheduledDelistMarket(pairId, actorId, actorEmail) {
   pair.delistReason = void 0;
   db.tradingPairs.set(pair.id, pair);
   db.auditLogs.push({
-    id: crypto12.randomUUID(),
+    id: crypto13.randomUUID(),
     actorId,
     action: "MARKET_DELIST_CANCELLED",
     resource: `pair:${pair.id}`,
@@ -13729,7 +13973,7 @@ function executeDelistMarket(pairId, actorId, actorEmail, reason) {
     );
   }
   db.auditLogs.push({
-    id: crypto12.randomUUID(),
+    id: crypto13.randomUUID(),
     actorId,
     action: "MARKET_DELISTED",
     resource: `pair:${pair.id}`,
@@ -13774,7 +14018,7 @@ function relistMarket(pairId, actorId, actorEmail) {
     db.markets.set(market.id, market);
   }
   db.auditLogs.push({
-    id: crypto12.randomUUID(),
+    id: crypto13.randomUUID(),
     actorId,
     action: "MARKET_RELISTED",
     resource: `pair:${pair.id}`,
@@ -13868,11 +14112,204 @@ var marketLifecycleScheduler = new MarketLifecycleScheduler();
 // server/services/PriceThresholdService.ts
 init_database();
 init_PrecisionMath();
-import crypto15 from "crypto";
+import crypto16 from "crypto";
+
+// server/services/MmReadModelPublisher.ts
+init_database();
+init_PriceAggregatorService();
+init_FxConversionService();
+
+// server/services/mmReadModelKeys.ts
+var MM_REDIS_KEYS = {
+  telemetry: (windowSec, pairId) => `mm:rm:telemetry:${windowSec}:${pairId}`,
+  bots: "mm:rm:bots:all",
+  risk: "mm:rm:risk",
+  thresholds: "mm:rm:thresholds",
+  externalFeeds: "mm:rm:external_feeds",
+  fx: "mm:rm:fx",
+  pairs: "mm:rm:pairs"
+};
+var MM_PUBSUB_CHANNELS = {
+  telemetry: "dimonex:mm:telemetry",
+  botUpdate: "dimonex:mm:bot_update",
+  botLog: "dimonex:mm:bot_log",
+  risk: "dimonex:mm:risk",
+  threshold: "dimonex:mm:threshold",
+  fx: "dimonex:mm:fx"
+};
+
+// server/services/MmReadModelPublisher.ts
+var MmReadModelPublisher = class {
+  constructor() {
+    this.timer = null;
+    this.isPublishing = false;
+    this.lastBotsVersion = -1;
+    this.lastBotsCount = -1;
+    this.lastRiskHash = "";
+    this.lastFxTimestamp = 0;
+  }
+  start() {
+    if (this.timer) return;
+    void this.publishTick();
+    this.timer = setInterval(() => {
+      void this.publishTick();
+    }, 1e3);
+    this.timer.unref?.();
+    console.log("[DIMONEX Core] MmReadModelPublisher aktif (interval 1000ms -> Redis Read Models & Pub/Sub).");
+  }
+  stop() {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+  async publishBotUpdate(bot) {
+    try {
+      await redisClient.publish(MM_PUBSUB_CHANNELS.botUpdate, {
+        type: "bot_update",
+        ts: Date.now(),
+        bot
+      });
+      await this.publishBotsSnapshot();
+    } catch {
+    }
+  }
+  async publishBotLog(botId, log) {
+    try {
+      await redisClient.publish(MM_PUBSUB_CHANNELS.botLog, {
+        type: "bot_log",
+        ts: Date.now(),
+        botId,
+        log
+      });
+    } catch {
+    }
+  }
+  async publishThresholdEvent(event) {
+    try {
+      await redisClient.publish(MM_PUBSUB_CHANNELS.threshold, {
+        type: "threshold_triggered",
+        ts: Date.now(),
+        event
+      });
+      const triggers = priceThresholdService.listTriggers();
+      const events = priceThresholdService.listEvents(void 0, 80);
+      await redisClient.cacheSetJson(MM_REDIS_KEYS.thresholds, { triggers, events, updatedAt: Date.now() }, 15e3);
+    } catch {
+    }
+  }
+  async publishBotsSnapshot() {
+    const bots = Array.from(db.botInstances.values()).sort((a, b) => b.createdAt - a.createdAt);
+    await redisClient.cacheSetJson(MM_REDIS_KEYS.bots, { bots, updatedAt: Date.now() }, 15e3);
+    this.lastBotsVersion = db.botsVersion;
+    this.lastBotsCount = db.botInstances.size;
+  }
+  async publishTick() {
+    if (this.isPublishing) return;
+    this.isPublishing = true;
+    try {
+      const telemetry60 = engineTelemetry.getTelemetry(60, "ALL");
+      await Promise.all([
+        redisClient.cacheSetJson(MM_REDIS_KEYS.telemetry(60, "ALL"), telemetry60, 1e4),
+        redisClient.publish(MM_PUBSUB_CHANNELS.telemetry, {
+          type: "telemetry",
+          ts: Date.now(),
+          windowSec: 60,
+          pairId: "ALL",
+          data: telemetry60
+        })
+      ]);
+      if (this.lastBotsVersion !== db.botsVersion || this.lastBotsCount !== db.botInstances.size) {
+        await this.publishBotsSnapshot();
+      }
+      const riskStr = JSON.stringify(db.riskControls);
+      if (riskStr !== this.lastRiskHash) {
+        this.lastRiskHash = riskStr;
+        await redisClient.cacheSetJson(MM_REDIS_KEYS.risk, db.riskControls, 15e3);
+        await redisClient.publish(MM_PUBSUB_CHANNELS.risk, {
+          type: "risk_controls",
+          ts: Date.now(),
+          data: db.riskControls
+        });
+      }
+      const fxRate = fxConversionService.getCurrentRate();
+      const fxStatusPayload = {
+        effectiveRateIdr: fxRate.rate,
+        source: fxRate.source,
+        status: fxRate.isStale ? "STALE" : "ACTIVE",
+        isStale: fxRate.isStale,
+        updatedAt: fxRate.updatedAt,
+        validUntil: fxRate.validUntil,
+        updatedBy: fxRate.updatedBy,
+        notes: fxRate.notes,
+        currentRate: fxRate,
+        config: fxConversionService.getConfig(),
+        providerDiagnostics: fxConversionService.getProviderDiagnostics(),
+        history: fxConversionService.getAuditHistory()
+      };
+      if (fxRate && fxRate.updatedAt !== this.lastFxTimestamp) {
+        this.lastFxTimestamp = fxRate.updatedAt;
+        await redisClient.publish(MM_PUBSUB_CHANNELS.fx, {
+          type: "fx_rate",
+          ts: Date.now(),
+          rateRecord: fxRate,
+          status: fxStatusPayload
+        });
+      }
+      await redisClient.cacheSetJson(
+        MM_REDIS_KEYS.fx,
+        { rateRecord: fxRate, status: fxStatusPayload, updatedAt: Date.now() },
+        15e3
+      );
+      const providersStatus = priceAggregatorService.getProvidersStatus();
+      const whitelistItems = Array.from(db.externalWsWhitelist.values()).filter((entry) => entry.enabled).map((entry) => {
+        const snap = priceAggregatorService.getSymbolSnapshot(entry.symbol, "AGGREGATED");
+        return {
+          ...entry,
+          binancePrice: snap.binancePrice,
+          bybitPrice: snap.bybitPrice,
+          binanceFresh: snap.binanceFresh,
+          bybitFresh: snap.bybitFresh
+        };
+      });
+      await redisClient.cacheSetJson(
+        MM_REDIS_KEYS.externalFeeds,
+        {
+          ...providersStatus,
+          items: whitelistItems,
+          binanceStatus: priceAggregatorService.binance.getConnectionStatus(),
+          bybitStatus: priceAggregatorService.bybit.getConnectionStatus(),
+          whitelist: Array.from(db.externalWsWhitelist.values()),
+          updatedAt: Date.now()
+        },
+        1e4
+      );
+      await redisClient.cacheSetJson(
+        MM_REDIS_KEYS.thresholds,
+        {
+          triggers: priceThresholdService.listTriggers(),
+          events: priceThresholdService.listEvents(void 0, 80),
+          updatedAt: Date.now()
+        },
+        1e4
+      );
+      await redisClient.cacheSetJson(
+        MM_REDIS_KEYS.pairs,
+        Array.from(db.tradingPairs.values()),
+        1e4
+      );
+    } catch (err) {
+      console.warn("[DIMONEX Core] MmReadModelPublisher tick warning:", err?.message || err);
+    } finally {
+      this.isPublishing = false;
+    }
+  }
+};
+var mmReadModelPublisher = new MmReadModelPublisher();
 
 // server/services/BotWorkerManager.ts
 init_database();
-import crypto14 from "crypto";
+import crypto15 from "crypto";
 init_PrecisionMath();
 
 // server/services/bots/PriceFollowerBot.ts
@@ -16679,7 +17116,7 @@ var AdvancedMarketMakerBotExecutor = class {
 
 // server/services/bots/VolumeSpreadBot.ts
 init_database();
-import crypto13 from "crypto";
+import crypto14 from "crypto";
 init_PrecisionMath();
 function randomBigIntInclusive(min, max) {
   if (max <= min) return min;
@@ -16689,7 +17126,7 @@ function randomBigIntInclusive(min, max) {
   const bytesNeeded = Math.ceil(bitsNeeded / 8);
   const mask = (1n << BigInt(bitsNeeded)) - 1n;
   for (let attempt = 0; attempt < 64; attempt++) {
-    const buf2 = crypto13.randomBytes(bytesNeeded);
+    const buf2 = crypto14.randomBytes(bytesNeeded);
     let val2 = 0n;
     for (let i = 0; i < buf2.length; i++) {
       val2 = val2 << 8n | BigInt(buf2[i]);
@@ -16699,7 +17136,7 @@ function randomBigIntInclusive(min, max) {
       return min + val2;
     }
   }
-  const buf = crypto13.randomBytes(bytesNeeded + 4);
+  const buf = crypto14.randomBytes(bytesNeeded + 4);
   let val = 0n;
   for (let i = 0; i < buf.length; i++) {
     val = val << 8n | BigInt(buf[i]);
@@ -16760,7 +17197,7 @@ var VolumeSpreadBotExecutor = class {
       case "SELL_EATS_BUY":
         return "SELL";
       case "RANDOM":
-        return crypto13.randomInt(0, 2) === 0 ? "BUY" : "SELL";
+        return crypto14.randomInt(0, 2) === 0 ? "BUY" : "SELL";
       case "ALTERNATE":
       default:
         return cfg.lastSideExecuted === "BUY" ? "SELL" : "BUY";
@@ -16956,7 +17393,7 @@ var VolumeSpreadBotExecutor = class {
         };
       }
     }
-    const seq = crypto13.randomUUID().slice(0, 8);
+    const seq = crypto14.randomUUID().slice(0, 8);
     const makerRes = matchingEngine.placeOrder({
       userId: makerUserId,
       pairId: bot.pairId,
@@ -17067,7 +17504,7 @@ var VolumeSpreadBotExecutor = class {
       };
     }
     const takerQty = leg.qtyUnits && leg.qtyUnits < makerRemaining ? leg.qtyUnits : makerRemaining;
-    const seq = crypto13.randomUUID().slice(0, 8);
+    const seq = crypto14.randomUUID().slice(0, 8);
     const takerRes = matchingEngine.placeOrder({
       userId: leg.takerUserId,
       pairId: bot.pairId,
@@ -17224,14 +17661,16 @@ var BotWorkerManager = class {
     return db.botInstances.get(botId);
   }
   addLog(bot, message, type = "INFO") {
-    bot.logs.unshift({
+    const entry = {
       timestamp: Date.now(),
       message,
       type
-    });
+    };
+    bot.logs.unshift(entry);
     if (bot.logs.length > 100) bot.logs.pop();
     bot.updatedAt = Date.now();
     db.scheduleSave();
+    void mmReadModelPublisher.publishBotLog(bot.id, entry);
   }
   /**
    * Validate Bot Configuration before running
@@ -17545,7 +17984,7 @@ var BotWorkerManager = class {
       this.addLog(bot, "Peringatan: Worker sudah berjalan untuk bot ini. Menggunakan lease aktif.", "INFO");
       return true;
     }
-    const leaseId = crypto14.randomUUID();
+    const leaseId = crypto15.randomUUID();
     const runtime = {
       botId,
       leaseId,
@@ -17673,7 +18112,7 @@ var BotWorkerManager = class {
       }
     }
     db.auditLogs.push({
-      id: crypto14.randomUUID(),
+      id: crypto15.randomUUID(),
       actorId: "RISK_CONTROLLER",
       action: "EMERGENCY_KILL_SWITCH_TRIGGERED",
       resource: "ALL_BOTS",
@@ -17688,7 +18127,7 @@ var BotWorkerManager = class {
     db.riskControls.isKillSwitchActive = false;
     db.botsVersion++;
     db.auditLogs.push({
-      id: crypto14.randomUUID(),
+      id: crypto15.randomUUID(),
       actorId: "ADMIN",
       action: "EMERGENCY_KILL_SWITCH_RESET",
       resource: "ALL_BOTS",
@@ -17707,7 +18146,7 @@ var BotWorkerManager = class {
     const botName = bot.name;
     const stopResult = this.stopWorker(botId, true);
     db.auditLogs.push({
-      id: crypto14.randomUUID(),
+      id: crypto15.randomUUID(),
       actorId: actorEmail || "MM_OPERATOR",
       action: "BOT_INSTANCE_DELETED",
       resource: botId,
@@ -18075,7 +18514,7 @@ var BotWorkerManager = class {
     if (!cfg) return;
     const minDelayMs = Math.max(1, cfg.min_delay || 2) * 1e3;
     const maxDelayMs = Math.max(minDelayMs, (cfg.max_delay || 5) * 1e3);
-    const delayMs = minDelayMs + crypto14.randomInt(0, Math.max(1, maxDelayMs - minDelayMs + 1));
+    const delayMs = minDelayMs + crypto15.randomInt(0, Math.max(1, maxDelayMs - minDelayMs + 1));
     runtime.timer = setTimeout(() => {
       this.executeVolumeSpreadTick(runtime);
     }, delayMs);
@@ -18422,7 +18861,7 @@ var PriceThresholdService = class {
     }
     const now = Date.now();
     const trigger = {
-      id: `pt-${crypto15.randomUUID().slice(0, 8)}`,
+      id: `pt-${crypto16.randomUUID().slice(0, 8)}`,
       name: (input.name || `${input.pairId} ${input.condition}`).trim(),
       pairId: pair.id,
       environment: input.environment || "DEMO",
@@ -18448,7 +18887,7 @@ var PriceThresholdService = class {
     };
     db.priceThresholdTriggers.set(trigger.id, trigger);
     db.auditLogs.push({
-      id: crypto15.randomUUID(),
+      id: crypto16.randomUUID(),
       actorId: trigger.createdBy,
       action: "PRICE_THRESHOLD_CREATED",
       resource: trigger.id,
@@ -18533,7 +18972,7 @@ var PriceThresholdService = class {
       adjustmentSummary = this.executeLadderAction(trigger, BigInt(liveUnits), true);
     }
     const event = {
-      id: `pte-${crypto15.randomUUID().slice(0, 8)}`,
+      id: `pte-${crypto16.randomUUID().slice(0, 8)}`,
       triggerId: trigger.id,
       triggerName: trigger.name,
       pairId: trigger.pairId,
@@ -18616,7 +19055,7 @@ var PriceThresholdService = class {
     }
     db.priceThresholdTriggers.set(trigger.id, trigger);
     const event = {
-      id: `pte-${crypto15.randomUUID().slice(0, 8)}`,
+      id: `pte-${crypto16.randomUUID().slice(0, 8)}`,
       triggerId: trigger.id,
       triggerName: trigger.name,
       pairId: trigger.pairId,
@@ -18635,7 +19074,7 @@ var PriceThresholdService = class {
     };
     this.recordEvent(event);
     db.auditLogs.push({
-      id: crypto15.randomUUID(),
+      id: crypto16.randomUUID(),
       actorId: "PRICE_THRESHOLD_ENGINE",
       action: "PRICE_THRESHOLD_TRIGGERED",
       resource: trigger.id,
@@ -18653,6 +19092,7 @@ var PriceThresholdService = class {
       type: "price_threshold_triggered",
       event
     });
+    void mmReadModelPublisher.publishThresholdEvent(event);
   }
   resolveTargetBots(trigger) {
     if (trigger.targetBotId) {
@@ -18819,6 +19259,7 @@ var PriceThresholdService = class {
       bot.updatedAt = Date.now();
       db.botInstances.set(bot.id, bot);
       marketWsService.broadcastBotUpdate(bot);
+      void mmReadModelPublisher.publishBotUpdate(bot);
     }
     if (adjustedCount === 0) {
       return `Bot ditemukan (${bots.length}) tetapi tidak memerlukan perubahan status saat ini.`;
@@ -19413,7 +19854,7 @@ tradingRouter.delete("/price-alerts/:id", requireAuth, (req, res) => {
 
 // server/routes/wallet.ts
 import { Router as Router4 } from "express";
-import crypto16 from "crypto";
+import crypto17 from "crypto";
 init_database();
 init_PrecisionMath();
 
@@ -20423,7 +20864,7 @@ walletRouter.post("/idr/simulate-deposit-payment", requireAuth, (req, res) => {
     if (amountUnits <= 0n) {
       return res.status(400).json({ error: "Nominal deposit harus lebih dari 0" });
     }
-    const txId = crypto16.randomUUID();
+    const txId = crypto17.randomUUID();
     const idempotencyKey = `dep-idr-${txId}`;
     LedgerService.deposit(user.id, "IDR", amountUnits, txId, idempotencyKey);
     const fiatTx = {
@@ -20489,7 +20930,7 @@ walletRouter.post("/idr/withdraw", requireAuth, withdrawRateLimiter, async (req,
       return res.status(400).json({ error: "Saldo IDR yang tersedia tidak mencukupi" });
     }
     LedgerService.lockBalance(user.id, "IDR", amountUnits);
-    const txId = crypto16.randomUUID();
+    const txId = crypto17.randomUUID();
     const idempotencyKey = idempHeader || `wd-idr-${txId}`;
     const isLarge = amountUnits > 1000000000n;
     let fiatTx = {
@@ -20692,7 +21133,7 @@ function getCurrencyNetworks(currency) {
 }
 function generateDeterministicCryptoAddress(userId, currency, network) {
   const clean = currency.toUpperCase();
-  const userHash = crypto16.createHash("sha256").update(userId + clean + (network || "")).digest("hex");
+  const userHash = crypto17.createHash("sha256").update(userId + clean + (network || "")).digest("hex");
   if (clean === "BTC") {
     return { address: `bc1q${userHash.slice(0, 38)}`, chain: "Bitcoin Native SegWit" };
   }
@@ -20760,8 +21201,8 @@ walletRouter.post("/crypto/simulate-deposit-block", requireAuth, (req, res) => {
     if (amountUnits <= 0n) {
       return res.status(400).json({ error: "Nominal deposit harus lebih dari 0" });
     }
-    const txHash = "0x" + crypto16.randomBytes(32).toString("hex");
-    const txId = crypto16.randomUUID();
+    const txHash = "0x" + crypto17.randomBytes(32).toString("hex");
+    const txId = crypto17.randomUUID();
     LedgerService.deposit(user.id, cleanCurr, amountUnits, txId, `dep-crypto-${txId}`);
     const { address, chain } = generateDeterministicCryptoAddress(user.id, cleanCurr, network);
     const cryptoTx = {
@@ -20822,7 +21263,7 @@ walletRouter.post("/crypto/withdraw", requireAuth, withdrawRateLimiter, async (r
     LedgerService.lockBalance(user.id, cleanCurr, amountUnits);
     let cryptoTx;
     try {
-      const txId = crypto16.randomUUID();
+      const txId = crypto17.randomUUID();
       const { chain } = generateDeterministicCryptoAddress(user.id, cleanCurr, network);
       cryptoTx = {
         id: txId,
@@ -20832,7 +21273,7 @@ walletRouter.post("/crypto/withdraw", requireAuth, withdrawRateLimiter, async (r
         chain,
         address,
         amount: amountUnits.toString(),
-        txHash: "0x" + crypto16.randomBytes(32).toString("hex"),
+        txHash: "0x" + crypto17.randomBytes(32).toString("hex"),
         status: "PENDING",
         // Cold wallet approval queue
         confirmations: 0,
@@ -20986,7 +21427,7 @@ walletRouter.post("/diagnostics/reconcile", requireAuth, (req, res) => {
         acc.updatedAt = Date.now();
         db.ledgerAccounts.set(acc.id, acc);
         db.auditLogs.push({
-          id: crypto16.randomUUID(),
+          id: crypto17.randomUUID(),
           actorId: user.id,
           action: "LEDGER_RECONCILED",
           resource: `account:${acc.id}`,
@@ -21020,16 +21461,16 @@ walletRouter.get("/pnl-analytics", requireAuth, (req, res) => {
 
 // server/routes/apiKeys.ts
 import { Router as Router5 } from "express";
-import crypto17 from "crypto";
+import crypto18 from "crypto";
 init_database();
 var apiKeyRouter = Router5();
 function getApiKeyCipherKey() {
   const master = (process.env.API_KEY_ENCRYPTION_KEY || "").trim() || getSessionSigningKey();
-  return crypto17.createHash("sha256").update(`dimonex-apikey-v1:${master}`).digest();
+  return crypto18.createHash("sha256").update(`dimonex-apikey-v1:${master}`).digest();
 }
 function encryptApiSecret(plaintext) {
-  const iv = crypto17.randomBytes(12);
-  const cipher = crypto17.createCipheriv("aes-256-gcm", getApiKeyCipherKey(), iv);
+  const iv = crypto18.randomBytes(12);
+  const cipher = crypto18.createCipheriv("aes-256-gcm", getApiKeyCipherKey(), iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `enc:v1:${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
@@ -21039,7 +21480,7 @@ function decryptApiSecret(stored) {
   const parts = stored.split(":");
   if (parts.length !== 5) throw new Error("Corrupt encrypted API key");
   const [, , ivHex, tagHex, ctHex] = parts;
-  const decipher = crypto17.createDecipheriv("aes-256-gcm", getApiKeyCipherKey(), Buffer.from(ivHex, "hex"));
+  const decipher = crypto18.createDecipheriv("aes-256-gcm", getApiKeyCipherKey(), Buffer.from(ivHex, "hex"));
   decipher.setAuthTag(Buffer.from(tagHex, "hex"));
   return Buffer.concat([decipher.update(Buffer.from(ctHex, "hex")), decipher.final()]).toString("utf8");
 }
@@ -21081,10 +21522,10 @@ var requireHmacAuth = async (req, res, next) => {
   }
   const rawBody = typeof req.rawBody === "string" ? req.rawBody : req.body && Object.keys(req.body).length > 0 ? JSON.stringify(req.body) : "";
   const message = nonce ? `${req.method}${req.originalUrl}${timestamp}${nonce}${rawBody}` : `${req.method}${req.originalUrl}${timestamp}${rawBody}`;
-  const computedSig = crypto17.createHmac("sha256", secretPlain).update(message).digest("hex");
+  const computedSig = crypto18.createHmac("sha256", secretPlain).update(message).digest("hex");
   const sigBuf = Buffer.from(signature.trim().toLowerCase(), "utf8");
   const expBuf = Buffer.from(computedSig, "utf8");
-  if (sigBuf.length !== expBuf.length || !crypto17.timingSafeEqual(sigBuf, expBuf)) {
+  if (sigBuf.length !== expBuf.length || !crypto18.timingSafeEqual(sigBuf, expBuf)) {
     return res.status(401).json({ error: "Tanda tangan digital HMAC-SHA256 tidak cocok" });
   }
   const replayToken = nonce ? `nonce:${apiKey}:${nonce}` : `sig:${apiKey}:${timestamp}:${computedSig.slice(0, 24)}`;
@@ -21104,10 +21545,10 @@ apiKeyRouter.post("/create", requireAuth, (req, res) => {
   try {
     const user = req.user;
     const { label, permissions, ipWhitelist } = req.body;
-    const keyId = "dmx_live_" + crypto17.randomBytes(16).toString("hex");
-    const secretKey = crypto17.randomBytes(32).toString("hex");
+    const keyId = "dmx_live_" + crypto18.randomBytes(16).toString("hex");
+    const secretKey = crypto18.randomBytes(32).toString("hex");
     const newKey = {
-      id: crypto17.randomUUID(),
+      id: crypto18.randomUUID(),
       userId: user.id,
       keyId,
       secretHash: encryptApiSecret(secretKey),
@@ -21159,14 +21600,14 @@ apiKeyRouter.post("/revoke", requireAuth, (req, res) => {
 
 // server/routes/admin.ts
 import { Router as Router6 } from "express";
-import crypto19 from "crypto";
+import crypto20 from "crypto";
 init_database();
 init_PrecisionMath();
 init_PriceAggregatorService();
 
 // server/services/copy/CopyTradingService.ts
 init_database();
-import crypto18 from "crypto";
+import crypto19 from "crypto";
 init_PrecisionMath();
 var CopyTradingService = class {
   constructor() {
@@ -21571,7 +22012,7 @@ var CopyTradingService = class {
     }
     const followerAcc = db.createOrGetAccount(followerUserId, currency);
     const custodyAcc = db.createOrGetAccount(SYSTEM_COPY_CUSTODY_ID, currency);
-    const relId = `copy-${crypto18.randomUUID().slice(0, 12)}`;
+    const relId = `copy-${crypto19.randomUUID().slice(0, 12)}`;
     LedgerService.executeJournal({
       idempotencyKey: `copy-alloc-${relId}`,
       txType: "COPY_TRADE_ALLOC",
@@ -21605,7 +22046,7 @@ var CopyTradingService = class {
     };
     db.copyRelationships.set(relId, relationship);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: followerUserId,
       action: "COPY_TRADING_FOLLOWED",
       resource: `copy:${relId}`,
@@ -21694,7 +22135,7 @@ var CopyTradingService = class {
       availableUnits += netProceeds;
       realizedPnlUnits += netProceeds - costUnits;
       db.copyMirroredOrders.push({
-        id: `cmo-${crypto18.randomUUID().slice(0, 12)}`,
+        id: `cmo-${crypto19.randomUUID().slice(0, 12)}`,
         relationshipId: rel.id,
         masterId: rel.masterId,
         followerUserId: rel.followerUserId,
@@ -21791,7 +22232,7 @@ var CopyTradingService = class {
     rel.updatedAt = now;
     db.copyRelationships.set(rel.id, rel);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: rel.followerUserId,
       action: "COPY_TRADING_STOPPED",
       resource: `copy:${rel.id}`,
@@ -21854,7 +22295,7 @@ var CopyTradingService = class {
               const minSpend = allocCurr === "IDR" ? 1e3 : 1;
               if (availSleeveNum < minSpend) {
                 db.copyMirroredOrders.push({
-                  id: `cmo-${crypto18.randomUUID().slice(0, 12)}`,
+                  id: `cmo-${crypto19.randomUUID().slice(0, 12)}`,
                   relationshipId: rel.id,
                   masterId: master.id,
                   followerUserId: rel.followerUserId,
@@ -21910,7 +22351,7 @@ var CopyTradingService = class {
               rel.updatedAt = Date.now();
               db.copyRelationships.set(rel.id, rel);
               db.copyMirroredOrders.push({
-                id: `cmo-${crypto18.randomUUID().slice(0, 12)}`,
+                id: `cmo-${crypto19.randomUUID().slice(0, 12)}`,
                 relationshipId: rel.id,
                 masterId: master.id,
                 followerUserId: rel.followerUserId,
@@ -21970,7 +22411,7 @@ var CopyTradingService = class {
               rel.updatedAt = Date.now();
               db.copyRelationships.set(rel.id, rel);
               db.copyMirroredOrders.push({
-                id: `cmo-${crypto18.randomUUID().slice(0, 12)}`,
+                id: `cmo-${crypto19.randomUUID().slice(0, 12)}`,
                 relationshipId: rel.id,
                 masterId: master.id,
                 followerUserId: rel.followerUserId,
@@ -22111,7 +22552,7 @@ var CopyTradingService = class {
     const avatarInitial = words.length >= 2 ? `${words[0][0]}${words[1][0]}`.toUpperCase() : name.slice(0, 2).toUpperCase();
     const now = Date.now();
     const newMaster = {
-      id: `master-${crypto18.randomUUID().slice(0, 10)}`,
+      id: `master-${crypto19.randomUUID().slice(0, 10)}`,
       userId,
       name,
       handle,
@@ -22132,7 +22573,7 @@ var CopyTradingService = class {
     };
     db.copyMasters.set(newMaster.id, newMaster);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: userId,
       action: "COPY_MASTER_APPLIED",
       resource: `master:${newMaster.id}`,
@@ -22174,7 +22615,7 @@ var CopyTradingService = class {
     master.updatedAt = Date.now();
     db.copyMasters.set(master.id, master);
     db.auditLogs.push({
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       actorId: adminId,
       action: "COPY_MASTER_UPDATED",
       resource: `master:${master.id}`,
@@ -22225,7 +22666,7 @@ adminRouter.post("/kyc/review", requireAdmin, (req, res) => {
       kyc.reviewedAt = Date.now();
     }
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: `KYC_${action}`,
       resource: `user:${userId}`,
@@ -22248,7 +22689,7 @@ adminRouter.post("/pairs/toggle-halt", requireAdmin, (req, res) => {
     pair.isHalted = Boolean(isHalted);
     db.tradingPairs.set(pairId, pair);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: isHalted ? "TRADING_HALTED" : "TRADING_RESUMED",
       resource: `pair:${pairId}`,
@@ -22275,7 +22716,7 @@ adminRouter.post("/pairs/update-fees", requireAdmin, (req, res) => {
     if (takerFeeBps !== void 0) pair.takerFeeBps = Number(takerFeeBps);
     db.tradingPairs.set(pairId, pair);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: "FEES_UPDATED",
       resource: `pair:${pairId}`,
@@ -22350,7 +22791,7 @@ adminRouter.post("/pairs/update-config", requireAdmin, (req, res) => {
     const humanMin = PrecisionMath.formatFromUnits(BigInt(updatedMin), baseDecimals);
     const humanMax = PrecisionMath.formatFromUnits(BigInt(updatedMax), baseDecimals);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: "PAIR_CONFIG_UPDATED",
       resource: `pair:${pairId}`,
@@ -22465,7 +22906,7 @@ adminRouter.post("/withdrawals/approve", requireAdmin, async (req, res) => {
       db.cryptoTransactions.set(txId, tx);
     }
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: "WITHDRAWAL_APPROVED",
       resource: `tx:${txId}`,
@@ -22515,7 +22956,7 @@ adminRouter.post("/withdrawals/reject", requireAdmin, async (req, res) => {
       db.cryptoTransactions.set(txId, tx);
     }
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: "WITHDRAWAL_REJECTED",
       resource: `tx:${txId}`,
@@ -22599,7 +23040,7 @@ adminRouter.post("/users/role", requireAdmin, (req, res) => {
     targetUser.updatedAt = Date.now();
     db.users.set(userId, targetUser);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: "USER_ROLE_CHANGED",
       resource: `user:${userId}`,
@@ -22623,7 +23064,7 @@ adminRouter.post("/users/reset-2fa", requireAdmin, (req, res) => {
     targetUser.updatedAt = Date.now();
     db.users.set(userId, targetUser);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: "USER_2FA_RESET",
       resource: `user:${userId}`,
@@ -22695,7 +23136,7 @@ adminRouter.post("/pairs/create", requireAdmin, (req, res) => {
     };
     db.tradingPairs.set(pairId, newPair);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: "PAIR_CREATED",
       resource: `pair:${pairId}`,
@@ -22754,7 +23195,7 @@ adminRouter.post("/bots/emergency-stop", requireAdmin, (req, res) => {
       }
     }
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: "BOTS_EMERGENCY_STOP",
       resource: botId ? `bot:${botId}` : "bots:all",
@@ -22779,7 +23220,7 @@ adminRouter.post("/ledger/adjust-balance", requireAdmin, (req, res) => {
     const cleanCurr = String(currency).toUpperCase();
     const userAcc = db.createOrGetAccount(userId, cleanCurr);
     const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, cleanCurr);
-    const adjRef = String(idempotencyKey || crypto19.randomUUID());
+    const adjRef = String(idempotencyKey || crypto20.randomUUID());
     const entries = direction === "CREDIT" ? [
       { accountId: treasuryAcc.id, entryType: "DEBIT", amount: units },
       { accountId: userAcc.id, entryType: "CREDIT", amount: units }
@@ -22797,7 +23238,7 @@ adminRouter.post("/ledger/adjust-balance", requireAdmin, (req, res) => {
     });
     const updatedUserAcc = db.createOrGetAccount(userId, cleanCurr);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: "LEDGER_ADJUSTMENT",
       resource: `account:${updatedUserAcc.id}`,
@@ -23080,7 +23521,7 @@ adminRouter.post("/vip-tiers/update", requireAdmin, (req, res) => {
     if (makerFeeBps !== void 0) t.makerFeeBps = Number(makerFeeBps);
     if (takerFeeBps !== void 0) t.takerFeeBps = Number(takerFeeBps);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser.id,
       action: "VIP_TIER_UPDATED",
       resource: `vip:tier_${tier}`,
@@ -23190,7 +23631,7 @@ adminRouter.post("/external-ws/whitelist/add", requireAdmin, async (req, res) =>
       db.getEnabledExternalWsSymbols("bybit")
     );
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "EXTERNAL_WS_WHITELIST_ADDED",
       resource: `ws_pair:${rawSymbol}`,
@@ -23227,7 +23668,7 @@ adminRouter.post("/external-ws/whitelist/toggle", requireAdmin, (req, res) => {
       db.getEnabledExternalWsSymbols("bybit")
     );
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "EXTERNAL_WS_WHITELIST_TOGGLED",
       resource: `ws_pair:${rawSymbol}`,
@@ -23258,7 +23699,7 @@ adminRouter.post("/external-ws/whitelist/remove", requireAdmin, (req, res) => {
       db.getEnabledExternalWsSymbols("bybit")
     );
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "EXTERNAL_WS_WHITELIST_REMOVED",
       resource: `ws_pair:${rawSymbol}`,
@@ -23372,7 +23813,7 @@ adminRouter.post("/assets", requireAdmin, (req, res) => {
     const contractAddress = String(req.body?.contractAddress || "").trim().slice(0, 160);
     const now = Date.now();
     const newAsset = {
-      id: `ast-${rawSymbol.toLowerCase()}-${crypto19.randomUUID().slice(0, 8)}`,
+      id: `ast-${rawSymbol.toLowerCase()}-${crypto20.randomUUID().slice(0, 8)}`,
       symbol: rawSymbol,
       name: rawName,
       logoUrl,
@@ -23393,7 +23834,7 @@ adminRouter.post("/assets", requireAdmin, (req, res) => {
     db.deletedAssetSymbols.delete(rawSymbol);
     db.assets.set(newAsset.id, newAsset);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "ASSET_CREATED",
       resource: `asset:${newAsset.symbol}`,
@@ -23542,7 +23983,7 @@ adminRouter.put("/assets/:id", requireAdmin, (req, res) => {
     asset.updatedAt = Date.now();
     db.assets.set(asset.id, asset);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "ASSET_UPDATED",
       resource: `asset:${asset.symbol}`,
@@ -23653,7 +24094,7 @@ adminRouter.delete("/assets/:id", requireAdmin, (req, res) => {
     db.deletedAssetSymbols.add(sym);
     db.assets.delete(asset.id);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "ASSET_DELETED",
       resource: `asset:${sym}`,
@@ -23758,7 +24199,7 @@ init_database();
 
 // server/services/listing/ListingService.ts
 init_database();
-import crypto20 from "crypto";
+import crypto21 from "crypto";
 var ListingService = class {
   /**
    * Validate network-specific contract address format
@@ -23807,7 +24248,7 @@ var ListingService = class {
       throw new Error(`Aset bertipe TOKEN pada jaringan ${input.network} wajib menyertakan contractAddress.`);
     }
     this.validateContractAddress(input.network, input.contractAddress);
-    const assetId = crypto20.randomUUID();
+    const assetId = crypto21.randomUUID();
     const now = Date.now();
     const asset = {
       id: assetId,
@@ -23935,7 +24376,7 @@ var ListingService = class {
       throw new Error(`Listing untuk pasangan ${baseAsset.symbol}/${quoteAsset.symbol} sudah ada (Status: ${existingListing.status})`);
     }
     this.validateFinancialParameters({ ...input, quoteSymbol: quoteAsset.symbol });
-    const listingId = crypto20.randomUUID();
+    const listingId = crypto21.randomUUID();
     const now = Date.now();
     const listing = {
       id: listingId,
@@ -24094,7 +24535,7 @@ var ListingService = class {
     if (existingApproval && existingApproval.configVersion === listing.version && existingApproval.decision === "APPROVED") {
       throw new Error(`Listing versi ${listing.version} sudah memiliki persetujuan aktif.`);
     }
-    const approvalId = crypto20.randomUUID();
+    const approvalId = crypto21.randomUUID();
     const approval = {
       id: approvalId,
       listingRequestId: listing.id,
@@ -24148,7 +24589,7 @@ var ListingService = class {
     if (!reason || reason.trim().length < 5) {
       throw new Error("Alasan penolakan (rejection reason) wajib diisi minimal 5 karakter.");
     }
-    const approvalId = crypto20.randomUUID();
+    const approvalId = crypto21.randomUUID();
     const approval = {
       id: approvalId,
       listingRequestId: listing.id,
@@ -24362,7 +24803,7 @@ var ListingService = class {
 
 // server/services/listingService.ts
 init_database();
-import crypto21 from "crypto";
+import crypto22 from "crypto";
 init_PrecisionMath();
 var ListingService2 = class {
   /**
@@ -24555,11 +24996,11 @@ var ListingService2 = class {
       throw new Error("Format simbol token harus 2-12 karakter alfanumerik huruf besar.");
     }
     ListingService.validateContractAddress(input.network, input.contractAddress);
-    const applicationId = `REQ-${Date.now().toString(36).toUpperCase()}-${crypto21.randomBytes(3).toString("hex").toUpperCase()}`;
+    const applicationId = `REQ-${Date.now().toString(36).toUpperCase()}-${crypto22.randomBytes(3).toString("hex").toUpperCase()}`;
     const now = Date.now();
     let asset = Array.from(db.assets.values()).find((a) => a.symbol === symbol);
     if (!asset) {
-      const assetId = crypto21.randomUUID();
+      const assetId = crypto22.randomUUID();
       asset = {
         id: assetId,
         symbol,
@@ -24578,7 +25019,7 @@ var ListingService2 = class {
     }
     const isUsdtQuote = (input.quoteCurrency || "").toUpperCase() === "USDT";
     const quoteAsset = ListingService.getQuoteAsset(isUsdtQuote ? "USDT" : "IDR");
-    const listingId = crypto21.randomUUID();
+    const listingId = crypto22.randomUUID();
     const tickSize = isUsdtQuote ? "10000" : "100";
     const baseLotDefault = asset.decimals >= 2 ? (10n ** BigInt(asset.decimals - 2)).toString() : "1";
     const lotSize = baseLotDefault;
@@ -25521,7 +25962,7 @@ marketsRouter.get("/:symbol", (req, res) => {
 
 // server/routes/risk.ts
 import { Router as Router9 } from "express";
-import crypto22 from "crypto";
+import crypto23 from "crypto";
 init_database();
 var riskRouter = Router9();
 riskRouter.get("/suspicious-activity", requireAdmin, (req, res) => {
@@ -25562,7 +26003,7 @@ riskRouter.post("/account-freeze", requireAdmin, (req, res) => {
     targetUser.updatedAt = Date.now();
     db.users.set(userId, targetUser);
     db.auditLogs.push({
-      id: crypto22.randomUUID(),
+      id: crypto23.randomUUID(),
       actorId: adminUser.id,
       action: freeze ? "ACCOUNT_FROZEN" : "ACCOUNT_UNFROZEN",
       resource: `user:${userId}`,
@@ -25598,7 +26039,7 @@ riskRouter.get("/export-report", requireAdmin, (req, res) => {
 
 // server/routes/bot.ts
 import { Router as Router10 } from "express";
-import crypto23 from "crypto";
+import crypto24 from "crypto";
 import fs3 from "fs";
 import path3 from "path";
 init_database();
@@ -25858,7 +26299,7 @@ botRouter.post("/grid/deploy", requireAuthOrHmac, (req, res) => {
     }
     const priceStep = (upperUnits - lowerUnits) / BigInt(count);
     const budgetPerGridIdr = PrecisionMath.parseToUnits(totalInvestmentIdr, 2) / BigInt(count);
-    const botId = `bot-grid-${crypto23.randomUUID().slice(0, 8)}`;
+    const botId = `bot-grid-${crypto24.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -26005,7 +26446,7 @@ botRouter.post("/layers/deploy", requireAuthOrHmac, (req, res) => {
         });
       }
     }
-    const botId = `bot-layer-${crypto23.randomUUID().slice(0, 8)}`;
+    const botId = `bot-layer-${crypto24.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -26113,7 +26554,7 @@ botRouter.post("/smart-trade/deploy", requireAuthOrHmac, (req, res) => {
         });
       }
     }
-    const botId = `bot-smart-${crypto23.randomUUID().slice(0, 8)}`;
+    const botId = `bot-smart-${crypto24.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -26446,7 +26887,7 @@ botRouter.post("/volume/deploy", requireAuthOrHmac, (req, res) => {
     }
     const rawDelay = parseInt(String(delaySecondAmount || 3), 10);
     const delaySec = Number.isFinite(rawDelay) ? Math.max(1, Math.min(3600, rawDelay)) : 3;
-    const botId = `bot-vol-${crypto23.randomUUID().slice(0, 8)}`;
+    const botId = `bot-vol-${crypto24.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -26588,7 +27029,7 @@ import { Router as Router11 } from "express";
 
 // server/services/bots/VolumeExecutionV2Service.ts
 init_database();
-import crypto24 from "crypto";
+import crypto25 from "crypto";
 init_PrecisionMath();
 var MAX_LOGS_PER_BOT = 120;
 var MAX_TRACKED_TRADE_IDS = 5e3;
@@ -26600,7 +27041,7 @@ function randomBigIntInRange(minUnits, maxUnits) {
   const byteLength = Math.max(1, Math.ceil(bitLength / 8));
   const mask = (1n << BigInt(bitLength)) - 1n;
   for (let attempt = 0; attempt < 64; attempt++) {
-    const bytes2 = crypto24.randomBytes(byteLength);
+    const bytes2 = crypto25.randomBytes(byteLength);
     let candidate = 0n;
     for (let i = 0; i < bytes2.length; i++) {
       candidate = candidate << 8n | BigInt(bytes2[i]);
@@ -26610,7 +27051,7 @@ function randomBigIntInRange(minUnits, maxUnits) {
       return minUnits + candidate;
     }
   }
-  const bytes = crypto24.randomBytes(byteLength);
+  const bytes = crypto25.randomBytes(byteLength);
   let fallback = 0n;
   for (let i = 0; i < bytes.length; i++) {
     fallback = fallback << 8n | BigInt(bytes[i]);
@@ -27199,7 +27640,7 @@ var VolumeExecutionV2Service = class {
       }
     }
     const now = Date.now();
-    const botId = `vx2-${crypto24.randomUUID().slice(0, 12)}`;
+    const botId = `vx2-${crypto25.randomUUID().slice(0, 12)}`;
     const defaultName = `${config.strategy} ${config.side} ${pair.baseCurrency} V2 (${config.mode})`;
     const bot = {
       id: botId,
@@ -28114,14 +28555,14 @@ volumeExecutionV2Router.post("/:botId/reconcile", requireAuthOrHmac, (req, res) 
 import fs4 from "fs";
 import path4 from "path";
 import { Router as Router12 } from "express";
-import crypto26 from "crypto";
+import crypto27 from "crypto";
 init_database();
 init_PriceAggregatorService();
 init_FxConversionService();
 
 // server/services/backtest/HftBacktestEngine.ts
 init_database();
-import crypto25 from "crypto";
+import crypto26 from "crypto";
 init_PrecisionMath();
 var HftBacktestEngine = class {
   static {
@@ -28355,7 +28796,7 @@ var HftBacktestEngine = class {
     if (replayTicks.length === 0) {
       throw new Error(`Tidak ada event harga valid untuk disimulasikan pada ${req.pairId}.`);
     }
-    const hash = crypto25.createHash("sha256");
+    const hash = crypto26.createHash("sha256");
     hash.update(`${req.pairId}:${dataSourceMode}:${replayTicks.length}`);
     for (const tk of replayTicks) {
       hash.update(`|${tk.id}:${tk.journalId || "none"}:${tk.timestamp}:${tk.priceUnits.toString()}:${tk.qtyUnits.toString()}`);
@@ -28680,7 +29121,7 @@ var HftBacktestEngine = class {
       return a.level - b.level;
     });
     const result = {
-      runId: `bt-${Date.now()}-${crypto25.randomBytes(2).toString("hex")}`,
+      runId: `bt-${Date.now()}-${crypto26.randomBytes(2).toString("hex")}`,
       label: req.label?.trim() || `${pattern.replace(/_/g, " ")} (${timeframe}, \xB1${boundPct ?? "custom"}%)`,
       createdAt: Date.now(),
       pairId: pair.id,
@@ -29251,12 +29692,36 @@ var portfolioRebalanceService = PortfolioRebalanceService.getInstance();
 // server/routes/mmConsole.ts
 init_PrecisionMath();
 var mmConsoleRouter = Router12();
-var requireMMOrAdmin = (req, res, next) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+function isSuperRole(user) {
+  const role = String(user?.role || "").toUpperCase();
+  return role === "ADMIN" || role === "SUPERADMIN";
+}
+function canAccessBot(user, bot) {
+  return isSuperRole(user) || bot.ownerUserId === user?.id;
+}
+function resolveAuthorizedAccountId(user, requestedAccountId) {
+  if (!requestedAccountId || requestedAccountId === user.id) {
+    return user.id;
+  }
+  return isSuperRole(user) ? requestedAccountId : null;
+}
+var requireMMOrAdmin = async (req, res, next) => {
+  const internalActor = req.internalActor;
+  if (internalActor) {
+    const role2 = (internalActor.role || "").toUpperCase();
+    if (role2 !== "MM" && role2 !== "ADMIN" && role2 !== "SUPERADMIN") {
+      return res.status(403).json({ error: "Akses ditolak: Memerlukan hak akses Market Maker (MM) atau Administrator (ADMIN)" });
+    }
+    req.user = internalActor;
+    return next();
+  }
+  const token = extractTokenFromRequest(req);
+  if (!token) {
     return res.status(401).json({ error: "Otorisasi diperlukan: Token tidak ditemukan" });
   }
-  const token = authHeader.slice(7);
+  if (await isTokenRevokedDistributed(token)) {
+    return res.status(401).json({ error: "Sesi telah dicabut atau kedaluwarsa" });
+  }
   const user = AuthService.authenticateToken(token);
   if (!user) {
     return res.status(401).json({ error: "Sesi tidak valid atau kedaluwarsa" });
@@ -29464,7 +29929,7 @@ mmConsoleRouter.get("/snapshot", requireMMOrAdmin, (req, res) => {
   if (includeLogs) {
     const targetId = selectedBotId || instances[0]?.id;
     const targetBot = targetId ? db.botInstances.get(targetId) : void 0;
-    selectedBotLogs = targetBot?.logs || [];
+    selectedBotLogs = targetBot && canAccessBot(user, targetBot) ? targetBot.logs || [] : [];
   }
   const payload = {
     overview,
@@ -29564,7 +30029,7 @@ mmConsoleRouter.post("/order-bot/create", requireMMOrAdmin, (req, res) => {
       jitter_timing_pct: Number(jitter_timing_pct || 10),
       jitter_price_pct: Number(jitter_price_pct || 2)
     };
-    const botId = `bot-ord-${crypto26.randomUUID().slice(0, 8)}`;
+    const botId = `bot-ord-${crypto27.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -29641,7 +30106,7 @@ mmConsoleRouter.post("/volume-bot/create", requireMMOrAdmin, (req, res) => {
       vol_idr_start_threshold: String(vol_idr_start_threshold || "0"),
       volume_sell_account_id: volume_sell_account_id || void 0
     };
-    const botId = `bot-vol-${crypto26.randomUUID().slice(0, 8)}`;
+    const botId = `bot-vol-${crypto27.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -29733,7 +30198,7 @@ mmConsoleRouter.post("/volume-spread-bot/create", requireMMOrAdmin, (req, res) =
       executedQuoteVolumeUnits: "0",
       spreadSelfTradesCount: 0
     };
-    const botId = `bot-vsp-${crypto26.randomUUID().slice(0, 8)}`;
+    const botId = `bot-vsp-${crypto27.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name: String(name).trim(),
@@ -29782,7 +30247,7 @@ mmConsoleRouter.post("/instance/clone", requireMMOrAdmin, (req, res) => {
     if (!sourceBot) {
       return res.status(404).json({ error: "Source bot tidak ditemukan." });
     }
-    const clonedId = `bot-${sourceBot.botType.toLowerCase().slice(0, 3)}-${crypto26.randomUUID().slice(0, 8)}`;
+    const clonedId = `bot-${sourceBot.botType.toLowerCase().slice(0, 3)}-${crypto27.randomUUID().slice(0, 8)}`;
     const clonedOrderConfig = sourceBot.orderBotConfig ? {
       ...JSON.parse(JSON.stringify(sourceBot.orderBotConfig)),
       ...overrides?.orderBotConfig || {}
@@ -29886,6 +30351,9 @@ mmConsoleRouter.post("/instance/:id/update", requireMMOrAdmin, (req, res) => {
     const user = req.user;
     const bot = db.botInstances.get(req.params.id);
     if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: "Akses ditolak: Anda tidak memiliki izin mengubah bot ini." });
+    }
     if (bot.status === "RUNNING") {
       return res.status(400).json({ error: "Hentikan (Stop/Pause) bot terlebih dahulu sebelum mengubah konfigurasi." });
     }
@@ -30029,8 +30497,12 @@ mmConsoleRouter.post("/instance/:id/update", requireMMOrAdmin, (req, res) => {
   }
 });
 mmConsoleRouter.post("/instance/:id/validate", requireMMOrAdmin, (req, res) => {
+  const user = req.user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: "Akses ditolak: Bot ini bukan milik Anda." });
+  }
   const result = botWorkerManager.validateConfig(bot);
   if (result.isValid) {
     bot.status = "READY";
@@ -30044,8 +30516,12 @@ mmConsoleRouter.post("/instance/:id/validate", requireMMOrAdmin, (req, res) => {
   res.json({ success: result.isValid, errors: result.errors, bot });
 });
 mmConsoleRouter.post("/instance/:id/start", requireMMOrAdmin, (req, res) => {
+  const user = req.user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: "Akses ditolak: Bot ini bukan milik Anda." });
+  }
   const validation = botWorkerManager.validateConfig(bot);
   if (!validation.isValid) {
     const errorDetails = validation.errors.join("; ");
@@ -30061,28 +30537,44 @@ mmConsoleRouter.post("/instance/:id/start", requireMMOrAdmin, (req, res) => {
   res.json({ success: true, message: `Bot ${bot.name} berhasil dijalankan.`, bot });
 });
 mmConsoleRouter.post("/instance/:id/pause", requireMMOrAdmin, (req, res) => {
+  const user = req.user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: "Akses ditolak: Bot ini bukan milik Anda." });
+  }
   const paused = botWorkerManager.pauseWorker(bot.id);
   res.json({ success: paused, bot });
 });
 mmConsoleRouter.post("/instance/:id/resume", requireMMOrAdmin, (req, res) => {
+  const user = req.user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: "Akses ditolak: Bot ini bukan milik Anda." });
+  }
   const started = botWorkerManager.startWorker(bot.id);
   res.json({ success: started, bot });
 });
 mmConsoleRouter.post("/instance/:id/stop", requireMMOrAdmin, (req, res) => {
+  const user = req.user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: "Akses ditolak: Bot ini bukan milik Anda." });
+  }
   const cancelOpen = req.body.cancelOpenOrders !== false;
   const result = botWorkerManager.stopWorker(bot.id, cancelOpen);
   res.json({ success: result.success, cancelledOrders: result.cancelledOrdersCount, bot });
 });
 mmConsoleRouter.get("/instance/:id/logs", requireMMOrAdmin, (req, res) => {
+  const user = req.user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) {
     return res.json([]);
+  }
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: "Akses ditolak: Log bot ini bukan milik Anda." });
   }
   res.json(bot.logs || []);
 });
@@ -30137,6 +30629,9 @@ mmConsoleRouter.post("/instance/:id/refresh-liquidity", requireMMOrAdmin, (req, 
     const user = req.user;
     const bot = db.botInstances.get(req.params.id);
     if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: "Akses ditolak: Bot ini bukan milik Anda." });
+    }
     if (bot.botType === "DEPTH_LIQUIDITY" && bot.depthLiquidityConfig) {
       bot.depthLiquidityConfig.last_refresh_timestamp = 0;
       bot.depthLiquidityConfig.lastRepriceTimestamp = 0;
@@ -30189,6 +30684,9 @@ mmConsoleRouter.post("/instance/:id/reset-anchor", requireMMOrAdmin, (req, res) 
     const user = req.user;
     const bot = db.botInstances.get(req.params.id);
     if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: "Akses ditolak: Bot ini bukan milik Anda." });
+    }
     if (bot.botType !== "MOVEMENT_DEPTH_LIQUIDITY" || !bot.movementDepthConfig) {
       return res.status(400).json({ error: "Fitur Reset Anchor hanya berlaku untuk bot Depth Movement (WS)." });
     }
@@ -30206,7 +30704,7 @@ mmConsoleRouter.post("/instance/:id/reset-anchor", requireMMOrAdmin, (req, res) 
       });
     }
     db.auditLogs.push({
-      id: crypto26.randomUUID(),
+      id: crypto27.randomUUID(),
       actorId: user.id,
       action: "MOVEMENT_BOT_ANCHOR_RESET",
       resource: `bot:${bot.id}`,
@@ -30365,7 +30863,7 @@ mmConsoleRouter.post("/csv/import-confirm", requireMMOrAdmin, (req, res) => {
     for (const r of rows) {
       const data = r.data || r;
       const bType = data.botType || defaultBotType || "ORDER_BOT";
-      const botId = `bot-${bType.toLowerCase().slice(0, 3)}-${crypto26.randomUUID().slice(0, 8)}`;
+      const botId = `bot-${bType.toLowerCase().slice(0, 3)}-${crypto27.randomUUID().slice(0, 8)}`;
       let orderCfg;
       let volCfg;
       if (bType === "ORDER_BOT") {
@@ -30868,7 +31366,7 @@ mmConsoleRouter.post("/price-follower/create", requireMMOrAdmin, (req, res) => {
       enabled: true,
       dry_run: Boolean(dry_run)
     };
-    const botId = `bot-fol-${crypto26.randomUUID().slice(0, 8)}`;
+    const botId = `bot-fol-${crypto27.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -30993,7 +31491,7 @@ mmConsoleRouter.post("/depth-liquidity/create", requireMMOrAdmin, (req, res) => 
       enabled: true,
       activeOrderIds: []
     };
-    const botId = `bot-dep-${crypto26.randomUUID().slice(0, 8)}`;
+    const botId = `bot-dep-${crypto27.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -31154,7 +31652,7 @@ mmConsoleRouter.post("/movement-depth/create", requireMMOrAdmin, (req, res) => {
       enabled: true,
       activeOrderIds: []
     };
-    const botId = `bot-mov-${crypto26.randomUUID().slice(0, 8)}`;
+    const botId = `bot-mov-${crypto27.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -31188,7 +31686,7 @@ mmConsoleRouter.post("/movement-depth/create", requireMMOrAdmin, (req, res) => {
     };
     db.botInstances.set(botId, bot);
     db.auditLogs.push({
-      id: crypto26.randomUUID(),
+      id: crypto27.randomUUID(),
       actorId: user.id,
       action: "MOVEMENT_DEPTH_BOT_CREATED",
       resource: `bot:${botId}`,
@@ -31261,7 +31759,7 @@ mmConsoleRouter.post("/quant-hft/create", requireMMOrAdmin, (req, res) => {
       reprice_interval_ms: Number(reprice_interval_ms || 1500),
       activeOrderIds: []
     };
-    const botId = `bot-qhft-${Date.now()}-${crypto26.randomBytes(2).toString("hex")}`;
+    const botId = `bot-qhft-${Date.now()}-${crypto27.randomBytes(2).toString("hex")}`;
     const bot = {
       id: botId,
       name,
@@ -31490,7 +31988,7 @@ mmConsoleRouter.post("/smart-hft/create", requireMMOrAdmin, (req, res) => {
       totalBars,
       lastRepriceTimestamp: 0
     };
-    const botId = `bot-shft-${Date.now()}-${crypto26.randomBytes(2).toString("hex")}`;
+    const botId = `bot-shft-${Date.now()}-${crypto27.randomBytes(2).toString("hex")}`;
     const bot = {
       id: botId,
       name,
@@ -31700,7 +32198,7 @@ mmConsoleRouter.post("/advanced-bot/create", requireMMOrAdmin, (req, res) => {
       activeOrderIds: [],
       riskWarnings: []
     };
-    const botId = `bot-amm-${Date.now()}-${crypto26.randomBytes(2).toString("hex")}`;
+    const botId = `bot-amm-${Date.now()}-${crypto27.randomBytes(2).toString("hex")}`;
     const bot = {
       id: botId,
       name,
@@ -31792,10 +32290,14 @@ mmConsoleRouter.post("/advanced-bot/:id/update", requireMMOrAdmin, (req, res) =>
 });
 mmConsoleRouter.post("/advanced-bot/:id/start", requireMMOrAdmin, (req, res) => {
   try {
+    const user = req.user;
     const { id } = req.params;
     const bot = db.botInstances.get(id);
     if (!bot || bot.botType !== "ADVANCED_MM") {
       return res.status(404).json({ error: "Bot Advanced MM tidak ditemukan." });
+    }
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: "Akses ditolak." });
     }
     if (bot.advancedMMConfig) {
       bot.advancedMMConfig.emergency_stop = false;
@@ -31812,10 +32314,14 @@ mmConsoleRouter.post("/advanced-bot/:id/start", requireMMOrAdmin, (req, res) => 
 });
 mmConsoleRouter.post("/advanced-bot/:id/pause", requireMMOrAdmin, (req, res) => {
   try {
+    const user = req.user;
     const { id } = req.params;
     const bot = db.botInstances.get(id);
     if (!bot || bot.botType !== "ADVANCED_MM") {
       return res.status(404).json({ error: "Bot Advanced MM tidak ditemukan." });
+    }
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: "Akses ditolak." });
     }
     const ok = botWorkerManager.pauseWorker(id);
     res.json({ success: ok, message: `Bot "${bot.name}" dijeda.`, status: bot.status });
@@ -31825,10 +32331,14 @@ mmConsoleRouter.post("/advanced-bot/:id/pause", requireMMOrAdmin, (req, res) => 
 });
 mmConsoleRouter.post("/advanced-bot/:id/reprice-now", requireMMOrAdmin, (req, res) => {
   try {
+    const user = req.user;
     const { id } = req.params;
     const bot = db.botInstances.get(id);
     if (!bot || bot.botType !== "ADVANCED_MM") {
       return res.status(404).json({ error: "Bot Advanced MM tidak ditemukan." });
+    }
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: "Akses ditolak." });
     }
     AdvancedMarketMakerBotExecutor.executeTick(bot, botWorkerManager.addLog.bind(botWorkerManager));
     res.json({ success: true, message: "Reprice dieksekusi seketika.", bot });
@@ -31838,10 +32348,14 @@ mmConsoleRouter.post("/advanced-bot/:id/reprice-now", requireMMOrAdmin, (req, re
 });
 mmConsoleRouter.post("/advanced-bot/:id/emergency-halt", requireMMOrAdmin, (req, res) => {
   try {
+    const user = req.user;
     const { id } = req.params;
     const bot = db.botInstances.get(id);
     if (!bot || bot.botType !== "ADVANCED_MM") {
       return res.status(404).json({ error: "Bot Advanced MM tidak ditemukan." });
+    }
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: "Akses ditolak." });
     }
     if (bot.advancedMMConfig) {
       bot.advancedMMConfig.emergency_stop = true;
@@ -31857,10 +32371,14 @@ mmConsoleRouter.post("/advanced-bot/:id/emergency-halt", requireMMOrAdmin, (req,
 });
 mmConsoleRouter.get("/advanced-bot/:id/monitoring", requireMMOrAdmin, (req, res) => {
   try {
+    const user = req.user;
     const { id } = req.params;
     const bot = db.botInstances.get(id);
     if (!bot || bot.botType !== "ADVANCED_MM") {
       return res.status(404).json({ error: "Bot Advanced MM tidak ditemukan." });
+    }
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: "Akses ditolak." });
     }
     const state = AdvancedMarketMakerBotExecutor.getMonitoringState(bot);
     res.json({ success: true, monitoring: state });
@@ -31872,7 +32390,10 @@ mmConsoleRouter.get("/rebalance/status", requireMMOrAdmin, (req, res) => {
   try {
     const user = req.user;
     const pairId = req.query.pairId || "BTC-IDR";
-    const accountId = req.query.accountId || user.id;
+    const accountId = resolveAuthorizedAccountId(user, req.query.accountId);
+    if (!accountId) {
+      return res.status(403).json({ error: "Akses ditolak: Tidak dapat mengakses akun lain." });
+    }
     const config = portfolioRebalanceService.getConfig(accountId, pairId);
     const status = portfolioRebalanceService.getPortfolioStatus(accountId, pairId);
     res.json({
@@ -31898,7 +32419,10 @@ mmConsoleRouter.post("/rebalance/config", requireMMOrAdmin, (req, res) => {
       checkIntervalSec,
       enabled
     } = req.body;
-    const targetAcct = accountId || user.id;
+    const targetAcct = resolveAuthorizedAccountId(user, accountId);
+    if (!targetAcct) {
+      return res.status(403).json({ error: "Akses ditolak: Tidak dapat mengubah akun lain." });
+    }
     const targetPair = pairId || "BTC-IDR";
     const existingConfig = portfolioRebalanceService.getConfig(targetAcct, targetPair);
     const updatedConfig = portfolioRebalanceService.saveConfig({
@@ -31926,7 +32450,10 @@ mmConsoleRouter.post("/rebalance/execute-now", requireMMOrAdmin, (req, res) => {
   try {
     const user = req.user;
     const { pairId, accountId } = req.body;
-    const targetAcct = accountId || user.id;
+    const targetAcct = resolveAuthorizedAccountId(user, accountId);
+    if (!targetAcct) {
+      return res.status(403).json({ error: "Akses ditolak: Tidak dapat mengeksekusi rebalance untuk akun lain." });
+    }
     const targetPair = pairId || "BTC-IDR";
     const result = portfolioRebalanceService.executeRebalance(targetAcct, targetPair, true);
     const updatedStatus = portfolioRebalanceService.getPortfolioStatus(targetAcct, targetPair);
@@ -31943,7 +32470,10 @@ mmConsoleRouter.get("/rebalance/history", requireMMOrAdmin, (req, res) => {
   try {
     const user = req.user;
     const pairId = req.query.pairId || "BTC-IDR";
-    const accountId = req.query.accountId || user.id;
+    const accountId = resolveAuthorizedAccountId(user, req.query.accountId);
+    if (!accountId) {
+      return res.status(403).json({ error: "Akses ditolak." });
+    }
     const config = portfolioRebalanceService.getConfig(accountId, pairId);
     res.json({
       success: true,
@@ -31957,7 +32487,10 @@ mmConsoleRouter.get("/performance/metrics", requireMMOrAdmin, (req, res) => {
   try {
     const user = req.user;
     const pairId = req.query.pairId || "BTC-IDR";
-    const accountId = req.query.accountId || user.id;
+    const accountId = resolveAuthorizedAccountId(user, req.query.accountId);
+    if (!accountId) {
+      return res.status(403).json({ error: "Akses ditolak." });
+    }
     const timeframe = req.query.timeframe || "24H";
     const metrics = portfolioRebalanceService.getPerformanceMetrics(accountId, pairId, timeframe);
     res.json({
@@ -32074,13 +32607,51 @@ mmConsoleRouter.post("/thresholds/:id/test", requireMMOrAdmin, (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
+mmConsoleRouter.post("/bots/:id/start", requireMMOrAdmin, (req, res) => {
+  const user = req.user;
+  const bot = db.botInstances.get(req.params.id);
+  if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: "Akses ditolak: Bot ini bukan milik Anda." });
+  }
+  const validation = botWorkerManager.validateConfig(bot);
+  if (!validation.isValid) {
+    return res.status(400).json({ error: `Konfigurasi tidak valid: ${validation.errors.join("; ")}`, details: validation.errors });
+  }
+  const started = botWorkerManager.startWorker(bot.id);
+  if (!started) {
+    return res.status(400).json({ error: bot.errorInfo || "Gagal memulai worker bot." });
+  }
+  res.json({ success: true, message: `Bot ${bot.name} berhasil dijalankan.`, bot });
+});
+mmConsoleRouter.post("/bots/:id/pause", requireMMOrAdmin, (req, res) => {
+  const user = req.user;
+  const bot = db.botInstances.get(req.params.id);
+  if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: "Akses ditolak: Bot ini bukan milik Anda." });
+  }
+  const paused = botWorkerManager.pauseWorker(bot.id);
+  res.json({ success: paused, bot });
+});
+mmConsoleRouter.post("/bots/:id/stop", requireMMOrAdmin, (req, res) => {
+  const user = req.user;
+  const bot = db.botInstances.get(req.params.id);
+  if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: "Akses ditolak: Bot ini bukan milik Anda." });
+  }
+  const cancelOpen = req.body?.cancelOpenOrders !== false;
+  const result = botWorkerManager.stopWorker(bot.id, cancelOpen);
+  res.json({ success: result.success, cancelledOrders: result.cancelledOrdersCount, bot });
+});
 
 // server/routes/futures.ts
 import { Router as Router13 } from "express";
 
 // server/services/FuturesEngine.ts
 init_database();
-import crypto27 from "crypto";
+import crypto28 from "crypto";
 init_PrecisionMath();
 var FuturesEngineService = class {
   constructor() {
@@ -32299,7 +32870,7 @@ var FuturesEngineService = class {
     LedgerService.lockBalance(user.id, pair.quoteCurrency, totalLockNeeded);
     const now = Date.now();
     const order = {
-      id: `ford-${crypto27.randomUUID().slice(0, 8)}`,
+      id: `ford-${crypto28.randomUUID().slice(0, 8)}`,
       userId: user.id,
       pairId: pair.id,
       baseCurrency: pair.baseCurrency,
@@ -32391,7 +32962,7 @@ var FuturesEngineService = class {
         order.leverage
       );
       position = {
-        id: `fpos-${crypto27.randomUUID().slice(0, 8)}`,
+        id: `fpos-${crypto28.randomUUID().slice(0, 8)}`,
         userId: order.userId,
         pairId: order.pairId,
         baseCurrency: order.baseCurrency,
@@ -32949,7 +33520,7 @@ init_database();
 
 // server/services/cms/NewsCmsService.ts
 init_database();
-import crypto30 from "crypto";
+import crypto31 from "crypto";
 
 // server/services/cms/HtmlSanitizer.ts
 var ALLOWED_TAGS = /* @__PURE__ */ new Set([
@@ -33125,11 +33696,11 @@ function generateSlug(title) {
 
 // server/services/cms/CmsAuditService.ts
 init_database();
-import crypto28 from "crypto";
+import crypto29 from "crypto";
 function recordCmsAudit(input) {
   const prev = db.cmsAuditLogs.length > 0 ? db.cmsAuditLogs[db.cmsAuditLogs.length - 1].currentHash : "0".repeat(64);
   const createdAt = Date.now();
-  const id = crypto28.randomUUID();
+  const id = crypto29.randomUUID();
   const canonical = JSON.stringify({
     id,
     entityType: input.entityType,
@@ -33141,7 +33712,7 @@ function recordCmsAudit(input) {
     previousHash: prev,
     createdAt
   });
-  const currentHash = crypto28.createHash("sha256").update(canonical).digest("hex");
+  const currentHash = crypto29.createHash("sha256").update(canonical).digest("hex");
   const log = {
     id,
     entityType: input.entityType,
@@ -33158,7 +33729,7 @@ function recordCmsAudit(input) {
   };
   db.cmsAuditLogs.push(log);
   db.auditLogs.push({
-    id: crypto28.randomUUID(),
+    id: crypto29.randomUUID(),
     actorId: input.actorId,
     action: `CMS_${input.action}`,
     resource: `${input.entityType}:${input.entityId}`,
@@ -33175,7 +33746,7 @@ function getAuditLogsForEntity(entityType, entityId) {
 
 // server/services/cms/NotificationBroadcastService.ts
 init_database();
-import crypto29 from "crypto";
+import crypto30 from "crypto";
 var NotificationBroadcastService = class {
   constructor() {
     this.workerInterval = null;
@@ -33236,7 +33807,7 @@ var NotificationBroadcastService = class {
         );
         if (!hasActiveJob && campaign.queuedCount > 0) {
           const recoveryJob = {
-            id: crypto29.randomUUID(),
+            id: crypto30.randomUUID(),
             campaignId: campaign.id,
             idempotencyKey: `recover:${campaign.id}:${now}`,
             eventType: "CAMPAIGN_DISPATCH",
@@ -33350,7 +33921,7 @@ var NotificationBroadcastService = class {
     const targetSegment = options.targetSegment || announcement.targetSegment || "ALL_USERS";
     const targetConfig = options.targetConfig || announcement.targetConfig;
     const eligibleUsers = this.resolveEligibleUsers(targetSegment, targetConfig);
-    const campaignId = crypto29.randomUUID();
+    const campaignId = crypto30.randomUUID();
     let queuedDeliveries = 0;
     for (const user of eligibleUsers) {
       for (const channel of requestedChannels) {
@@ -33359,7 +33930,7 @@ var NotificationBroadcastService = class {
         }
         const deliveryKey = `${campaignId}:${user.id}:${channel}`;
         const record = {
-          id: crypto29.randomUUID(),
+          id: crypto30.randomUUID(),
           campaignId,
           userId: user.id,
           channel,
@@ -33401,7 +33972,7 @@ var NotificationBroadcastService = class {
     db.notificationCampaigns.set(campaign.id, campaign);
     if (queuedDeliveries > 0) {
       const outboxJob = {
-        id: crypto29.randomUUID(),
+        id: crypto30.randomUUID(),
         campaignId: campaign.id,
         idempotencyKey: `outbox:${campaignIdempotencyKey}`,
         eventType: "CAMPAIGN_DISPATCH",
@@ -33582,7 +34153,7 @@ var NotificationBroadcastService = class {
         const existing = this.findUserNotificationByIdempotencyKey(delivery.idempotencyKey);
         if (!existing) {
           const notif = {
-            id: crypto29.randomUUID(),
+            id: crypto30.randomUUID(),
             userId: user.id,
             campaignId: campaign.id,
             announcementId: campaign.announcementId,
@@ -33746,7 +34317,7 @@ var NotificationBroadcastService = class {
     campaign.updatedAt = now;
     this.recomputeCampaignMetrics(campaignId);
     const retryJob = {
-      id: crypto29.randomUUID(),
+      id: crypto30.randomUUID(),
       campaignId: campaign.id,
       idempotencyKey: `retry:${campaign.id}:${now}`,
       eventType: "CAMPAIGN_RETRY",
@@ -33952,7 +34523,7 @@ var NewsCmsService = class {
   }
   recordVersionSnapshot(announcement, editedBy, changeSummary) {
     const snapshot = {
-      id: crypto30.randomUUID(),
+      id: crypto31.randomUUID(),
       announcementId: announcement.id,
       version: announcement.version,
       title: announcement.title,
@@ -33994,7 +34565,7 @@ var NewsCmsService = class {
     const authorUser = db.users.get(actor.id);
     const authorKyc = db.kyc.get(actor.id);
     const announcement = {
-      id: crypto30.randomUUID(),
+      id: crypto31.randomUUID(),
       title,
       slug,
       category,
@@ -34507,7 +35078,7 @@ var newsCmsService = new NewsCmsService();
 
 // server/services/cms/MediaValidationService.ts
 init_database();
-import crypto31 from "crypto";
+import crypto32 from "crypto";
 import fs5 from "fs";
 import path5 from "path";
 var MAX_MEDIA_UPLOAD_BYTES = 5 * 1024 * 1024;
@@ -34604,7 +35175,7 @@ function validateImagePayload(base64Data, declaredMimeType) {
   if (containsEmbeddedScriptPayload(buffer)) {
     throw new Error("Security check failed: suspicious script or markup payload detected in image.");
   }
-  const sha256Hash = crypto31.createHash("sha256").update(buffer).digest("hex");
+  const sha256Hash = crypto32.createHash("sha256").update(buffer).digest("hex");
   return {
     buffer,
     mimeType: detectedMime,
@@ -34629,7 +35200,7 @@ function resolveSafeMediaPath(filename) {
 }
 function saveUploadedMedia(input) {
   const validated = validateImagePayload(input.base64Data, input.declaredMimeType);
-  const id = crypto31.randomUUID();
+  const id = crypto32.randomUUID();
   const safeFilename = `${id.replace(/-/g, "")}.${validated.ext}`;
   const resolved = resolveSafeMediaPath(safeFilename);
   if (!resolved) {
@@ -35546,7 +36117,7 @@ var StrategyRegistry = class {
 var strategyRegistry = new StrategyRegistry();
 
 // server/services/modularBot/strategies/BollingerRsiStrategy.ts
-import crypto32 from "crypto";
+import crypto33 from "crypto";
 
 // server/services/modularBot/IndicatorEngine.ts
 var IndicatorEngine = class {
@@ -36105,7 +36676,7 @@ var BollingerRsiStrategy = class {
     const minBars = Math.max(bbPeriod, rsiPeriod) + 2;
     const refPrice = context.marketData.referencePrice;
     const makeHold = (reason, indicatorValues2 = {}) => ({
-      signalId: crypto32.randomUUID(),
+      signalId: crypto33.randomUUID(),
       strategyId: "bollinger_rsi",
       botInstanceId: context.botId,
       tradingPair: context.marketData.pairId,
@@ -36159,7 +36730,7 @@ var BollingerRsiStrategy = class {
       if (bandReached || rsiExit) {
         this.lastSignalAt = now;
         return {
-          signalId: crypto32.randomUUID(),
+          signalId: crypto33.randomUUID(),
           strategyId: "bollinger_rsi",
           botInstanceId: context.botId,
           tradingPair: context.marketData.pairId,
@@ -36192,7 +36763,7 @@ var BollingerRsiStrategy = class {
       const oversoldDepth = Math.max(0, rsiOversold - currRsi);
       const confidence = Math.min(95, Math.round(68 + oversoldDepth * 1.4));
       return {
-        signalId: crypto32.randomUUID(),
+        signalId: crypto33.randomUUID(),
         strategyId: "bollinger_rsi",
         botInstanceId: context.botId,
         tradingPair: context.marketData.pairId,
@@ -36221,7 +36792,7 @@ var BollingerRsiStrategy = class {
 };
 
 // server/services/modularBot/strategies/EmaMacdStrategy.ts
-import crypto33 from "crypto";
+import crypto34 from "crypto";
 var EmaMacdStrategy = class {
   constructor() {
     this.config = null;
@@ -36299,7 +36870,7 @@ var EmaMacdStrategy = class {
     const minBars = Math.max(slowPeriod, macdSlow + macdSignal) + confBars;
     const refPrice = context.marketData.referencePrice;
     const makeHold = (reason, vals = {}) => ({
-      signalId: crypto33.randomUUID(),
+      signalId: crypto34.randomUUID(),
       strategyId: "ema_macd",
       botInstanceId: context.botId,
       tradingPair: context.marketData.pairId,
@@ -36354,7 +36925,7 @@ var EmaMacdStrategy = class {
       if (recentBearCross || fNow < sNow && macdReversed) {
         this.lastSignalAt = now;
         return {
-          signalId: crypto33.randomUUID(),
+          signalId: crypto34.randomUUID(),
           strategyId: "ema_macd",
           botInstanceId: context.botId,
           tradingPair: context.marketData.pairId,
@@ -36382,7 +36953,7 @@ var EmaMacdStrategy = class {
     if (recentBullCross && bullishMomentum || trendAligned && macdFreshCross) {
       this.lastSignalAt = now;
       return {
-        signalId: crypto33.randomUUID(),
+        signalId: crypto34.randomUUID(),
         strategyId: "ema_macd",
         botInstanceId: context.botId,
         tradingPair: context.marketData.pairId,
@@ -36408,7 +36979,7 @@ var EmaMacdStrategy = class {
 };
 
 // server/services/modularBot/strategies/SupertrendStrategy.ts
-import crypto34 from "crypto";
+import crypto35 from "crypto";
 var SupertrendStrategy = class {
   constructor() {
     this.config = null;
@@ -36482,7 +37053,7 @@ var SupertrendStrategy = class {
     const minBars = atrPeriod + Math.max(trendConf, revConf) + 2;
     const refPrice = context.marketData.referencePrice;
     const makeHold = (reason, vals2 = {}) => ({
-      signalId: crypto34.randomUUID(),
+      signalId: crypto35.randomUUID(),
       strategyId: "supertrend",
       botInstanceId: context.botId,
       tradingPair: context.marketData.pairId,
@@ -36526,7 +37097,7 @@ var SupertrendStrategy = class {
       if (consecutiveDown) {
         this.lastSignalAt = now;
         return {
-          signalId: crypto34.randomUUID(),
+          signalId: crypto35.randomUUID(),
           strategyId: "supertrend",
           botInstanceId: context.botId,
           tradingPair: context.marketData.pairId,
@@ -36554,7 +37125,7 @@ var SupertrendStrategy = class {
     if (consecutiveUp && (flippedRecently || close > curr.lowerBand)) {
       this.lastSignalAt = now;
       return {
-        signalId: crypto34.randomUUID(),
+        signalId: crypto35.randomUUID(),
         strategyId: "supertrend",
         botInstanceId: context.botId,
         tradingPair: context.marketData.pairId,
@@ -36580,7 +37151,7 @@ var SupertrendStrategy = class {
 };
 
 // server/services/modularBot/strategies/CustomRuleBuilderStrategy.ts
-import crypto35 from "crypto";
+import crypto36 from "crypto";
 
 // server/services/modularBot/ConfigValidator.ts
 init_PrecisionMath();
@@ -36974,7 +37545,7 @@ var CustomRuleBuilderStrategy = class {
     const minWarmup = Math.max(5, Number(ind.minCandlesRequired ?? 30));
     const refPrice = context.marketData.referencePrice;
     const makeHold = (reason, vals = {}) => ({
-      signalId: crypto35.randomUUID(),
+      signalId: crypto36.randomUUID(),
       strategyId: "custom_rule_builder",
       botInstanceId: context.botId,
       tradingPair: context.marketData.pairId,
@@ -37005,7 +37576,7 @@ var CustomRuleBuilderStrategy = class {
       if (exitEval.matched) {
         this.lastSignalAt = now;
         return {
-          signalId: crypto35.randomUUID(),
+          signalId: crypto36.randomUUID(),
           strategyId: "custom_rule_builder",
           botInstanceId: context.botId,
           tradingPair: context.marketData.pairId,
@@ -37031,7 +37602,7 @@ var CustomRuleBuilderStrategy = class {
     if (entryEval.matched) {
       this.lastSignalAt = now;
       return {
-        signalId: crypto35.randomUUID(),
+        signalId: crypto36.randomUUID(),
         strategyId: "custom_rule_builder",
         botInstanceId: context.botId,
         tradingPair: context.marketData.pairId,
@@ -37058,7 +37629,7 @@ var CustomRuleBuilderStrategy = class {
 
 // server/services/modularBot/strategies/DirectionalMarketMakerStrategy.ts
 init_PrecisionMath();
-import crypto36 from "crypto";
+import crypto37 from "crypto";
 function alignToTick(priceUnits, tickUnits, roundUp) {
   if (tickUnits <= 1n) return priceUnits > 0n ? priceUnits : 1n;
   const rem = priceUnits % tickUnits;
@@ -37190,7 +37761,7 @@ var DirectionalMarketMakerStrategy = class {
     };
     if (refUnits <= 0n) {
       return {
-        signalId: crypto36.randomUUID(),
+        signalId: crypto37.randomUUID(),
         strategyId: "directional_market_making",
         botInstanceId: context.botId,
         tradingPair: mkt.pairId,
@@ -37212,7 +37783,7 @@ var DirectionalMarketMakerStrategy = class {
     }
     if (now - this.lastQuoteTimestamp < minRepriceMs && context.openOrders.length > 0) {
       return {
-        signalId: crypto36.randomUUID(),
+        signalId: crypto37.randomUUID(),
         strategyId: "directional_market_making",
         botInstanceId: context.botId,
         tradingPair: mkt.pairId,
@@ -37316,7 +37887,7 @@ var DirectionalMarketMakerStrategy = class {
     }
     this.lastQuoteTimestamp = now;
     return {
-      signalId: crypto36.randomUUID(),
+      signalId: crypto37.randomUUID(),
       strategyId: "directional_market_making",
       botInstanceId: context.botId,
       tradingPair: mkt.pairId,
@@ -37351,7 +37922,7 @@ var DirectionalMarketMakerStrategy = class {
 
 // server/services/modularBot/strategies/DynamicGridDcaStrategy.ts
 init_PrecisionMath();
-import crypto37 from "crypto";
+import crypto38 from "crypto";
 function alignToTick2(priceUnits, tickUnits) {
   if (tickUnits <= 1n) return priceUnits > 0n ? priceUnits : 1n;
   const rem = priceUnits % tickUnits;
@@ -37457,7 +38028,7 @@ var DynamicGridDcaStrategy = class {
     };
     if (refUnits <= 0n || refPrice <= 0) {
       return {
-        signalId: crypto37.randomUUID(),
+        signalId: crypto38.randomUUID(),
         strategyId: "dynamic_grid_dca",
         botInstanceId: context.botId,
         tradingPair: mkt.pairId,
@@ -37478,7 +38049,7 @@ var DynamicGridDcaStrategy = class {
       const dropPct = (this.anchorPrice - refPrice) / this.anchorPrice * 100;
       if (dropPct >= emergencyDropPct) {
         return {
-          signalId: crypto37.randomUUID(),
+          signalId: crypto38.randomUUID(),
           strategyId: "dynamic_grid_dca",
           botInstanceId: context.botId,
           tradingPair: mkt.pairId,
@@ -37579,7 +38150,7 @@ var DynamicGridDcaStrategy = class {
     const bid0 = quotes.find((q) => q.side === "BUY")?.priceUnits || refUnits.toString();
     const ask0 = quotes.find((q) => q.side === "SELL")?.priceUnits || refUnits.toString();
     return {
-      signalId: crypto37.randomUUID(),
+      signalId: crypto38.randomUUID(),
       strategyId: "dynamic_grid_dca",
       botInstanceId: context.botId,
       tradingPair: mkt.pairId,
@@ -37866,7 +38437,7 @@ var dimonexConnector = new DimonexInternalConnector();
 // server/services/modularBot/ModularBotOrchestrator.ts
 init_database();
 init_PrecisionMath();
-import crypto39 from "crypto";
+import crypto40 from "crypto";
 
 // server/services/modularBot/RiskManager.ts
 init_database();
@@ -38417,7 +38988,7 @@ var RiskManager = class {
 
 // server/services/modularBot/OrderExecutionEngine.ts
 init_database();
-import crypto38 from "crypto";
+import crypto39 from "crypto";
 init_PrecisionMath();
 var OrderExecutionEngine = class {
   /**
@@ -38512,7 +39083,7 @@ var OrderExecutionEngine = class {
           const qVol = BigInt(tr.quoteVolume || "0");
           const feeUnits = PrecisionMath.calculateFee(qVol, feeBps);
           const execRec = this.applyExecutionToPosition(bot, marketData, {
-            executionId: crypto38.randomUUID(),
+            executionId: crypto39.randomUUID(),
             orderId: oo.orderId,
             clientOrderId: oo.clientOrderId,
             botId: bot.id,
@@ -38733,7 +39304,7 @@ var OrderExecutionEngine = class {
       const feeBps = c.takerFeeBps;
       const feeUnits = PrecisionMath.calculateFee(BigInt(tr.quoteVolume || "0"), feeBps);
       const rec = this.applyExecutionToPosition(bot, marketData, {
-        executionId: crypto38.randomUUID(),
+        executionId: crypto39.randomUUID(),
         orderId: takerOrder.id,
         clientOrderId,
         botId: bot.id,
@@ -38830,7 +39401,7 @@ var OrderExecutionEngine = class {
       pw.baseLockedUnits = (BigInt(pw.baseLockedUnits || "0") + lockedAmount).toString();
     }
     const openState = {
-      orderId: `paper-${crypto38.randomUUID()}`,
+      orderId: `paper-${crypto39.randomUUID()}`,
       clientOrderId,
       botId: bot.id,
       pairId: bot.pairId,
@@ -38942,7 +39513,7 @@ var OrderExecutionEngine = class {
       pw.quoteAvailableUnits = (BigInt(pw.quoteAvailableUnits || "0") + netProceeds).toString();
     }
     return this.applyExecutionToPosition(bot, marketData, {
-      executionId: crypto38.randomUUID(),
+      executionId: crypto39.randomUUID(),
       orderId: order.orderId,
       clientOrderId: order.clientOrderId,
       botId: bot.id,
@@ -39111,7 +39682,7 @@ var ModularBotOrchestrator = class {
     if (options?.startImmediately && activeUserBots >= (db.riskControls.maxActiveBots || 50)) {
       throw new Error(`Batas maksimum bot aktif (${db.riskControls.maxActiveBots}) tercapai.`);
     }
-    const botId = `mbot-${crypto39.randomUUID()}`;
+    const botId = `mbot-${crypto40.randomUUID()}`;
     const now = Date.now();
     const clonedConfig = JSON.parse(JSON.stringify(rawConfig));
     clonedConfig.bot.tradingPair = pairId;
@@ -39458,7 +40029,7 @@ var ModularBotOrchestrator = class {
       let activeSignal;
       if (barrier.triggerExit) {
         activeSignal = {
-          signalId: crypto39.randomUUID(),
+          signalId: crypto40.randomUUID(),
           strategyId: bot.config.bot.strategyId,
           botInstanceId: bot.id,
           tradingPair: bot.pairId,
@@ -39599,7 +40170,7 @@ var modularBotOrchestrator = new ModularBotOrchestrator();
 
 // server/services/modularBot/BacktestEngine.ts
 init_database();
-import crypto40 from "crypto";
+import crypto41 from "crypto";
 init_PrecisionMath();
 function getTimeframeDurationMs(tf) {
   switch (tf) {
@@ -39661,7 +40232,7 @@ var BacktestEngine = class {
       optimizationResults = this.runParameterSweep(userId, req, candles, constraints);
     }
     const report = {
-      runId: crypto40.randomUUID(),
+      runId: crypto41.randomUUID(),
       ownerUserId: userId,
       pairId,
       strategyId: req.config.bot.strategyId,
@@ -39731,7 +40302,7 @@ var BacktestEngine = class {
     const slippageBps = Math.max(0, req.slippageBps ?? config.execution.maxSlippageBps ?? 5);
     const partialFillPct = Math.max(0, Math.min(80, req.partialFillPct ?? 0));
     const simBot = {
-      id: `bt-${crypto40.randomUUID()}`,
+      id: `bt-${crypto41.randomUUID()}`,
       botType: "MODULAR_STRATEGY_BOT",
       ownerUserId: userId,
       accountId: `bt-acc-${userId}`,
@@ -39881,7 +40452,7 @@ var BacktestEngine = class {
       const barrier = RiskManager.evaluatePositionBarriers(simBot, marketData, barTimeMs);
       if (barrier.triggerExit) {
         const exitSig = {
-          signalId: crypto40.randomUUID(),
+          signalId: crypto41.randomUUID(),
           strategyId: config.bot.strategyId,
           botInstanceId: simBot.id,
           tradingPair: pairId,
@@ -40173,6 +40744,1200 @@ modularBotRouter.delete("/:botId", requireAuthOrHmac, (req, res) => {
   }
 });
 
+// server/middleware/cors.ts
+var PRODUCTION_DEFAULT_ORIGINS = [
+  "https://dimonex.fun",
+  "https://www.dimonex.fun",
+  "https://app.dimonex.fun",
+  "https://console.dimonex.fun",
+  "https://api.dimonex.fun"
+];
+function parseAllowedOrigins() {
+  const configured = (process.env.ALLOWED_ORIGINS || "").split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+  const list = [...PRODUCTION_DEFAULT_ORIGINS, ...configured];
+  if (process.env.APP_URL && process.env.APP_URL !== "MY_APP_URL") {
+    try {
+      list.push(new URL(process.env.APP_URL).origin);
+    } catch {
+    }
+  }
+  return new Set(list);
+}
+var ALLOW_HEADERS = "Authorization, Content-Type, X-Requested-With, X-DIMONEX-APIKEY, X-DIMONEX-SIGNATURE, X-DIMONEX-TIMESTAMP, X-DIMONEX-NONCE, Cache-Control";
+var ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+function isOriginAllowed(origin) {
+  if (!origin) return false;
+  const normalized = origin.trim().replace(/\/+$/, "");
+  const allowed = parseAllowedOrigins();
+  if (allowed.has(normalized) || allowed.has("*")) return true;
+  try {
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol === "https:" && (host === "dimonex.fun" || host.endsWith(".dimonex.fun"))) {
+      return true;
+    }
+    if (parsed.protocol === "https:" && host.endsWith(".run.app")) {
+      return true;
+    }
+    if (host === "localhost" || host === "127.0.0.1" || host === "terminal9x.fun" || host.endsWith(".terminal9x.fun")) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+function createCorsMiddleware() {
+  return (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && isOriginAllowed(origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.setHeader("Vary", "Origin");
+    }
+    if (req.method === "OPTIONS") {
+      res.setHeader("Access-Control-Allow-Methods", ALLOW_METHODS);
+      res.setHeader("Access-Control-Allow-Headers", ALLOW_HEADERS);
+      res.setHeader("Access-Control-Max-Age", "86400");
+      return res.status(204).end();
+    }
+    next();
+  };
+}
+
+// server/routes/internalBridge.ts
+init_database();
+import crypto42 from "node:crypto";
+import { Router as Router23 } from "express";
+function getInternalBridgeSecret() {
+  const configured = (process.env.INTERNAL_CORE_SECRET || "").trim();
+  if (configured.length >= 24) return configured;
+  return crypto42.createHash("sha256").update(`dimonex-internal-bridge:${getSessionSigningKey()}`).digest("hex");
+}
+function signInternalBridgeRequest(method, pathWithQuery, rawBody, timestamp, actorUserId) {
+  const payload = `${method.toUpperCase()}:${pathWithQuery}:${timestamp}:${actorUserId}:${rawBody}`;
+  return crypto42.createHmac("sha256", getInternalBridgeSecret()).update(payload).digest("hex");
+}
+function verifyInternalBridgeAuth(req, res, next) {
+  const sig = req.headers["x-internal-signature"];
+  const tsStr = req.headers["x-internal-timestamp"];
+  const actorId = req.headers["x-internal-actor-id"] || "";
+  if (!sig || !tsStr) {
+    return res.status(401).json({ error: "Internal bridge signature required" });
+  }
+  const ts = parseInt(tsStr, 10);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > 3e4) {
+    return res.status(401).json({ error: "Internal bridge timestamp expired" });
+  }
+  const rawBody = typeof req.rawBody === "string" ? req.rawBody : req.body && Object.keys(req.body).length > 0 ? JSON.stringify(req.body) : "";
+  const pathWithQuery = req.originalUrl;
+  const expected = signInternalBridgeRequest(req.method, pathWithQuery, rawBody, tsStr, actorId);
+  const sigBuf = Buffer.from(sig.trim().toLowerCase(), "utf8");
+  const expBuf = Buffer.from(expected, "utf8");
+  if (sigBuf.length !== expBuf.length || !crypto42.timingSafeEqual(sigBuf, expBuf)) {
+    return res.status(403).json({ error: "Invalid internal bridge signature" });
+  }
+  if (actorId && actorId !== "system") {
+    const dbUser = db.users.get(actorId);
+    if (!dbUser || dbUser.status !== "active") {
+      return res.status(403).json({ error: "Internal bridge actor inactive or not found" });
+    }
+    const { passwordHash, passwordSalt, ...safeUser } = dbUser;
+    req.internalActor = safeUser;
+  }
+  next();
+}
+var internalBridgeRouter = Router23();
+internalBridgeRouter.use(verifyInternalBridgeAuth);
+internalBridgeRouter.post("/auth/verify-hmac", (req, res) => {
+  const { apiKey, signature, timestamp, nonce, method, originalUrl, rawBody, clientIp } = req.body || {};
+  if (!apiKey || !signature || !timestamp) {
+    return res.status(400).json({ error: "Missing HMAC verification fields" });
+  }
+  const now = Date.now();
+  const reqTs = parseInt(String(timestamp), 10);
+  if (!Number.isFinite(reqTs) || Math.abs(now - reqTs) > 3e4) {
+    return res.status(401).json({ error: "Timestamp drift > 30s" });
+  }
+  let foundKey;
+  for (const k of db.apiKeys.values()) {
+    if (k.keyId === apiKey && k.isActive) {
+      foundKey = k;
+      break;
+    }
+  }
+  if (!foundKey) {
+    return res.status(401).json({ error: "API key invalid or inactive" });
+  }
+  if (foundKey.ipWhitelist) {
+    const allowed = foundKey.ipWhitelist.split(",").map((s) => s.trim());
+    if (!allowed.includes(clientIp) && !allowed.includes("*")) {
+      return res.status(403).json({ error: "IP not whitelisted" });
+    }
+  }
+  const cipherKey = crypto42.createHash("sha256").update(`dimonex-apikey-v1:${(process.env.API_KEY_ENCRYPTION_KEY || "").trim() || getSessionSigningKey()}`).digest();
+  let secretPlain = foundKey.secretHash;
+  if (typeof secretPlain === "string" && secretPlain.startsWith("enc:v1:")) {
+    const parts = secretPlain.split(":");
+    const [, , ivHex, tagHex, ctHex] = parts;
+    const decipher = crypto42.createDecipheriv("aes-256-gcm", cipherKey, Buffer.from(ivHex, "hex"));
+    decipher.setAuthTag(Buffer.from(tagHex, "hex"));
+    secretPlain = Buffer.concat([decipher.update(Buffer.from(ctHex, "hex")), decipher.final()]).toString("utf8");
+  }
+  const msg = nonce ? `${method}${originalUrl}${timestamp}${nonce}${rawBody || ""}` : `${method}${originalUrl}${timestamp}${rawBody || ""}`;
+  const computed = crypto42.createHmac("sha256", secretPlain).update(msg).digest("hex");
+  const sigBuf = Buffer.from(String(signature).trim().toLowerCase(), "utf8");
+  const expBuf = Buffer.from(computed, "utf8");
+  if (sigBuf.length !== expBuf.length || !crypto42.timingSafeEqual(sigBuf, expBuf)) {
+    return res.status(401).json({ error: "Invalid HMAC signature" });
+  }
+  const dbUser = db.users.get(foundKey.userId);
+  if (!dbUser || dbUser.status !== "active") {
+    return res.status(403).json({ error: "Account inactive" });
+  }
+  const { passwordHash, passwordSalt, ...safeUser } = dbUser;
+  res.json({ valid: true, user: safeUser });
+});
+internalBridgeRouter.use("/mm", mmConsoleRouter);
+internalBridgeRouter.use("/admin", adminRouter);
+
+// server/routes/mmV1.ts
+import { Router as Router24 } from "express";
+
+// server/db/mmReadPg.ts
+import { Pool as Pool2 } from "pg";
+var MmReadPgClient = class {
+  constructor() {
+    this.pool = null;
+    this.enabled = false;
+    this.initPool();
+  }
+  initPool() {
+    const host = (process.env.POSTGRES_HOST || "").trim();
+    const databaseUrl = (process.env.DATABASE_URL || "").trim();
+    if (!host && !databaseUrl) {
+      this.enabled = false;
+      return;
+    }
+    this.enabled = true;
+    const baseOpts = {
+      max: Math.max(2, parseInt(process.env.MM_POSTGRES_POOL_MAX || "10", 10) || 10),
+      idleTimeoutMillis: 6e4,
+      connectionTimeoutMillis: 1e4,
+      statement_timeout: 15e3,
+      query_timeout: 15e3,
+      keepAlive: true,
+      allowExitOnIdle: true,
+      ssl: process.env.POSTGRES_SSL === "true" ? { rejectUnauthorized: false } : false
+    };
+    try {
+      this.pool = host ? new Pool2({
+        host,
+        port: parseInt(process.env.POSTGRES_PORT || "5432", 10) || 5432,
+        database: process.env.POSTGRES_DB || "dimonex",
+        user: process.env.POSTGRES_USER || "dimonex",
+        password: process.env.POSTGRES_PASSWORD || "",
+        ...baseOpts
+      }) : new Pool2({
+        connectionString: databaseUrl,
+        ...baseOpts
+      });
+      this.pool.on("error", (err) => {
+        console.warn("[DIMONEX MM PG] Read pool error:", err.message);
+      });
+    } catch {
+      this.pool = null;
+      this.enabled = false;
+    }
+  }
+  isConfigured() {
+    return this.enabled && Boolean(this.pool);
+  }
+  async queryOrdersByIdsOrBotPrefix(orderIds, limit = 200) {
+    if (!this.pool) return null;
+    try {
+      const safeLimit = Math.min(1e3, Math.max(1, limit));
+      const res = orderIds.length > 0 ? await this.pool.query(
+        `SELECT id, user_id AS "userId", pair_id AS "pairId", side, order_type AS "orderType",
+                    time_in_force AS "timeInForce", price, quantity, filled_quantity AS "filledQuantity",
+                    status, locked_amount AS "lockedAmount", locked_currency AS "lockedCurrency",
+                    client_order_id AS "clientOrderId", created_at AS "createdAt", updated_at AS "updatedAt"
+             FROM orders
+             WHERE id = ANY($1::text[]) OR client_order_id LIKE 'bot-%'
+             ORDER BY created_at DESC
+             LIMIT $2`,
+        [orderIds.slice(0, 5e3), safeLimit]
+      ) : await this.pool.query(
+        `SELECT id, user_id AS "userId", pair_id AS "pairId", side, order_type AS "orderType",
+                    time_in_force AS "timeInForce", price, quantity, filled_quantity AS "filledQuantity",
+                    status, locked_amount AS "lockedAmount", locked_currency AS "lockedCurrency",
+                    client_order_id AS "clientOrderId", created_at AS "createdAt", updated_at AS "updatedAt"
+             FROM orders
+             WHERE client_order_id LIKE 'bot-%'
+             ORDER BY created_at DESC
+             LIMIT $1`,
+        [safeLimit]
+      );
+      return res.rows.map((r) => ({
+        ...r,
+        createdAt: Number(r.createdAt),
+        updatedAt: Number(r.updatedAt)
+      }));
+    } catch {
+      return null;
+    }
+  }
+  async queryTradesByOrderIds(orderIds, pairId, limit = 100) {
+    if (!this.pool || orderIds.length === 0) return null;
+    try {
+      const safeLimit = Math.min(1e3, Math.max(1, limit));
+      const idsSlice = orderIds.slice(0, 5e3);
+      const res = pairId ? await this.pool.query(
+        `SELECT id, pair_id AS "pairId", maker_order_id AS "makerOrderId", taker_order_id AS "takerOrderId",
+                    maker_user_id AS "makerUserId", taker_user_id AS "takerUserId", price, quantity,
+                    quote_volume AS "quoteVolume", maker_fee AS "makerFee", taker_fee AS "takerFee",
+                    taker_side AS "takerSide", created_at AS "createdAt"
+             FROM trades
+             WHERE pair_id = $2 AND (maker_order_id = ANY($1::text[]) OR taker_order_id = ANY($1::text[]))
+             ORDER BY created_at DESC
+             LIMIT $3`,
+        [idsSlice, pairId, safeLimit]
+      ) : await this.pool.query(
+        `SELECT id, pair_id AS "pairId", maker_order_id AS "makerOrderId", taker_order_id AS "takerOrderId",
+                    maker_user_id AS "makerUserId", taker_user_id AS "takerUserId", price, quantity,
+                    quote_volume AS "quoteVolume", maker_fee AS "makerFee", taker_fee AS "takerFee",
+                    taker_side AS "takerSide", created_at AS "createdAt"
+             FROM trades
+             WHERE maker_order_id = ANY($1::text[]) OR taker_order_id = ANY($1::text[])
+             ORDER BY created_at DESC
+             LIMIT $2`,
+        [idsSlice, safeLimit]
+      );
+      return res.rows.map((r) => ({ ...r, createdAt: Number(r.createdAt) }));
+    } catch {
+      return null;
+    }
+  }
+  async queryUserLedgerAccounts(userId) {
+    if (!this.pool) return null;
+    try {
+      const res = await this.pool.query(
+        `SELECT id, user_id AS "userId", currency, balance_available AS "balanceAvailable",
+                balance_locked AS "balanceLocked", version, updated_at AS "updatedAt"
+         FROM ledger_accounts
+         WHERE user_id = $1`,
+        [userId]
+      );
+      return res.rows.map((r) => ({
+        ...r,
+        version: Number(r.version),
+        updatedAt: Number(r.updatedAt)
+      }));
+    } catch {
+      return null;
+    }
+  }
+  async shutdown() {
+    if (this.pool) {
+      try {
+        await this.pool.end();
+      } catch {
+      }
+      this.pool = null;
+    }
+  }
+};
+var mmReadPg = new MmReadPgClient();
+
+// server/services/MmCoreClient.ts
+import crypto43 from "node:crypto";
+function getInternalCoreBaseUrl() {
+  const configured = (process.env.CORE_INTERNAL_URL || "").trim();
+  if (configured) return configured.replace(/\/+$/, "");
+  const corePort = process.env.CORE_PORT || process.env.PORT || "3000";
+  return `http://127.0.0.1:${corePort}`;
+}
+function getInternalSecret() {
+  const configured = (process.env.INTERNAL_CORE_SECRET || "").trim();
+  if (configured.length >= 24) return configured;
+  return crypto43.createHash("sha256").update(`dimonex-internal-bridge:${getSessionSigningKey()}`).digest("hex");
+}
+function signRequest(method, fullPathWithQuery, rawBody, timestamp, actorUserId) {
+  const payload = `${method.toUpperCase()}:${fullPathWithQuery}:${timestamp}:${actorUserId}:${rawBody}`;
+  return crypto43.createHmac("sha256", getInternalSecret()).update(payload).digest("hex");
+}
+async function forwardToCoreBridge(method, mmSubPathWithQuery, body, actorUserId, mountPrefix = "/mm") {
+  const normalizedSub = mmSubPathWithQuery.startsWith("/") ? mmSubPathWithQuery : `/${mmSubPathWithQuery}`;
+  const fullPath = `/internal/core${mountPrefix === "/auth" ? "/mm/auth" : mountPrefix}${normalizedSub}`;
+  const url = `${getInternalCoreBaseUrl()}${fullPath}`;
+  const timestamp = String(Date.now());
+  const hasBody = method.toUpperCase() !== "GET" && method.toUpperCase() !== "HEAD" && body !== void 0;
+  const rawBody = hasBody ? JSON.stringify(body) : "";
+  const signature = signRequest(method, fullPath, rawBody, timestamp, actorUserId || "system");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15e3);
+  timer.unref?.();
+  try {
+    const res = await fetch(url, {
+      method: method.toUpperCase(),
+      headers: {
+        ...hasBody ? { "Content-Type": "application/json" } : {},
+        "X-Internal-Timestamp": timestamp,
+        "X-Internal-Actor-Id": actorUserId || "system",
+        "X-Internal-Signature": signature
+      },
+      body: hasBody ? rawBody : void 0,
+      signal: controller.signal
+    });
+    const contentType = res.headers.get("content-type") || "";
+    if (contentType.includes("application/json")) {
+      const json = await res.json();
+      return { ok: res.ok, status: res.status, data: json, contentType };
+    }
+    const text = await res.text();
+    return { ok: res.ok, status: res.status, data: text, contentType, rawText: text };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      data: { error: `DIMONEX Core bridge unavailable: ${err?.message || "connection failed"}` }
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// server/routes/mmV1.ts
+var mmV1Router = Router24();
+function isSuperRole2(user) {
+  const role = String(user?.role || "").toUpperCase();
+  return role === "ADMIN" || role === "SUPERADMIN";
+}
+function isMmOrAdminRole(user) {
+  const role = String(user?.role || "").toUpperCase();
+  return role === "MM" || role === "ADMIN" || role === "SUPERADMIN";
+}
+function canAccessBot2(user, bot) {
+  return isSuperRole2(user) || bot?.ownerUserId === user?.id;
+}
+async function authenticateMmRequest(req, res, next) {
+  const token = extractTokenFromRequest(req);
+  if (token) {
+    const principal = await authenticateStatelessTokenAsync(token);
+    if (!principal) {
+      return res.status(401).json({ error: "Sesi tidak valid atau kedaluwarsa" });
+    }
+    if (!isMmOrAdminRole(principal)) {
+      return res.status(403).json({ error: "Akses ditolak: Memerlukan hak akses Market Maker (MM) atau Administrator (ADMIN)" });
+    }
+    req.user = principal;
+    req.token = token;
+    return next();
+  }
+  const apiKey = req.headers["x-dimonex-apikey"];
+  const signature = req.headers["x-dimonex-signature"];
+  const timestamp = req.headers["x-dimonex-timestamp"];
+  if (apiKey && signature && timestamp) {
+    const rawBody = typeof req.rawBody === "string" ? req.rawBody : req.body && Object.keys(req.body).length > 0 ? JSON.stringify(req.body) : "";
+    const check = await forwardToCoreBridge(
+      "POST",
+      "/verify-hmac",
+      {
+        apiKey,
+        signature,
+        timestamp,
+        nonce: req.headers["x-dimonex-nonce"],
+        method: req.method,
+        originalUrl: req.originalUrl,
+        rawBody,
+        clientIp: req.ip || req.socket.remoteAddress || ""
+      },
+      "system",
+      "/auth"
+    );
+    if (!check.ok || !check.data?.valid || !check.data.user) {
+      return res.status(check.status || 401).json({ error: check.data?.error || "HMAC verification failed" });
+    }
+    if (!isMmOrAdminRole(check.data.user)) {
+      return res.status(403).json({ error: "Akses ditolak: Memerlukan hak akses MM atau ADMIN" });
+    }
+    req.user = check.data.user;
+    return next();
+  }
+  return res.status(401).json({ error: "Otorisasi diperlukan: Token tidak ditemukan" });
+}
+function requireAdminOnly(req, res, next) {
+  const user = req.user;
+  if (!isSuperRole2(user)) {
+    return res.status(403).json({ error: "Akses ditolak: Memerlukan hak akses administrator (ADMIN)" });
+  }
+  next();
+}
+async function getBotsFromReadModel(user) {
+  const cached = await redisClient.cacheGetJson(MM_REDIS_KEYS.bots);
+  if (cached?.bots && Array.isArray(cached.bots)) {
+    return isSuperRole2(user) ? cached.bots : cached.bots.filter((b) => b.ownerUserId === user.id);
+  }
+  return null;
+}
+function forwardSubPath(req, targetPath) {
+  const base = targetPath || req.url;
+  return base.startsWith("/") ? base : `/${base}`;
+}
+async function proxyToCore(req, res, targetSubPath) {
+  const user = req.user;
+  const subPath = forwardSubPath(req, targetSubPath);
+  const result = await forwardToCoreBridge(
+    req.method,
+    subPath,
+    req.method === "GET" || req.method === "HEAD" ? void 0 : req.body,
+    user?.id || "system",
+    "/mm"
+  );
+  if (result.contentType && !result.contentType.includes("application/json") && result.rawText !== void 0) {
+    res.status(result.status);
+    res.setHeader("Content-Type", result.contentType);
+    return res.send(result.rawText);
+  }
+  return res.status(result.status).json(result.data);
+}
+mmV1Router.get("/overview", authenticateMmRequest, async (req, res) => {
+  const user = req.user;
+  const bots = await getBotsFromReadModel(user);
+  const risk = await redisClient.cacheGetJson(MM_REDIS_KEYS.risk);
+  if (bots && risk) {
+    let activeBots2 = 0;
+    let ordersSubmitted = 0;
+    let ordersFilled = 0;
+    let executedVolumeUnits = 0n;
+    let totalTrades = 0;
+    for (const b of bots) {
+      if (b.status === "RUNNING") activeBots2++;
+      ordersSubmitted += Number(b.stats?.ordersSubmitted || 0);
+      ordersFilled += Number(b.stats?.ordersFilled || 0);
+      totalTrades += Number(b.stats?.totalTrades || 0);
+      try {
+        executedVolumeUnits += BigInt(b.stats?.executedVolume || "0");
+      } catch {
+      }
+    }
+    const balances = await mmReadPg.queryUserLedgerAccounts(user.id) || [];
+    const telemetry = await redisClient.cacheGetJson(MM_REDIS_KEYS.telemetry(60, "ALL"));
+    if (balances.length > 0 || !mmReadPg.isConfigured()) {
+      const cachedOverview = await redisClient.cacheGetJson(`mm:rm:overview:${user.id}`);
+      if (cachedOverview) {
+        return res.json(cachedOverview);
+      }
+    }
+    const fallback = await forwardToCoreBridge("GET", "/overview", void 0, user.id, "/mm");
+    if (fallback.ok) {
+      await redisClient.cacheSetJson(`mm:rm:overview:${user.id}`, fallback.data, 1500);
+      return res.json(fallback.data);
+    }
+    return res.json({
+      totalBots: bots.length,
+      activeBots: activeBots2,
+      ordersSubmitted,
+      ordersFilled,
+      executedVolumeBaseUnits: executedVolumeUnits.toString(),
+      bot24hVolumeQuoteUnits: "0",
+      bot24hVolumeFormattedIdr: "Rp 0",
+      bot24hTradesCount: totalTrades,
+      totalTrades,
+      killSwitchActive: Boolean(risk.isKillSwitchActive),
+      riskControls: risk,
+      balances,
+      telemetrySummary: telemetry?.summary || null
+    });
+  }
+  return proxyToCore(req, res, "/overview");
+});
+async function handleListBots(req, res) {
+  const user = req.user;
+  const cached = await getBotsFromReadModel(user);
+  if (cached) {
+    const { environment, botType, status, pairId } = req.query;
+    let list = cached;
+    if (environment) list = list.filter((b) => b.environment === environment);
+    if (botType) list = list.filter((b) => b.botType === botType);
+    if (status) list = list.filter((b) => b.status === status);
+    if (pairId) list = list.filter((b) => b.pairId === pairId);
+    list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return res.json(list);
+  }
+  return proxyToCore(req, res, `/instances${req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : ""}`);
+}
+mmV1Router.get("/bots", authenticateMmRequest, handleListBots);
+mmV1Router.get("/instances", authenticateMmRequest, handleListBots);
+mmV1Router.get("/bots/:id", authenticateMmRequest, async (req, res) => {
+  const user = req.user;
+  const cached = await redisClient.cacheGetJson(MM_REDIS_KEYS.bots);
+  const found = cached?.bots?.find((b) => b.id === req.params.id);
+  if (found) {
+    if (!canAccessBot2(user, found)) {
+      return res.status(403).json({ error: "Akses ditolak: Bot ini bukan milik Anda." });
+    }
+    return res.json(found);
+  }
+  const coreRes = await forwardToCoreBridge("GET", "/instances", void 0, user.id, "/mm");
+  if (!coreRes.ok) return res.status(coreRes.status).json(coreRes.data);
+  const bot = Array.isArray(coreRes.data) ? coreRes.data.find((b) => b.id === req.params.id) : null;
+  if (!bot) return res.status(404).json({ error: "Bot tidak ditemukan" });
+  return res.json(bot);
+});
+mmV1Router.get("/bots/:id/orders", authenticateMmRequest, async (req, res) => {
+  const user = req.user;
+  const limit = Math.min(500, Math.max(1, parseInt(String(req.query.limit || "200"), 10) || 200));
+  const bots = await getBotsFromReadModel(user);
+  const bot = bots?.find((b) => b.id === req.params.id);
+  if (bots && !bot) {
+    return res.status(404).json({ error: "Bot tidak ditemukan atau akses ditolak." });
+  }
+  if (bot && mmReadPg.isConfigured()) {
+    const orderIds = Array.isArray(bot.deployedOrderIds) ? bot.deployedOrderIds : [];
+    if (orderIds.length > 0) {
+      const pgOrders = await mmReadPg.queryOrdersByIdsOrBotPrefix(orderIds, limit);
+      if (pgOrders) {
+        const orderSet = new Set(orderIds);
+        const filtered = pgOrders.filter((o) => orderSet.has(o.id) || o.clientOrderId?.includes(bot.id));
+        if (filtered.length > 0) return res.json(filtered.slice(0, limit));
+      }
+    }
+  }
+  const coreRes = await forwardToCoreBridge("GET", "/orders", void 0, user.id, "/mm");
+  if (!coreRes.ok) return res.status(coreRes.status).json(coreRes.data);
+  const deployed = new Set(Array.isArray(bot?.deployedOrderIds) ? bot.deployedOrderIds : []);
+  const orders = Array.isArray(coreRes.data) ? (deployed.size > 0 ? coreRes.data.filter((o) => deployed.has(o.id) || o.clientOrderId?.includes(req.params.id)) : coreRes.data).slice(0, limit) : [];
+  return res.json(orders);
+});
+mmV1Router.get("/bots/:id/trades", authenticateMmRequest, async (req, res) => {
+  const user = req.user;
+  const limit = Math.min(500, Math.max(1, parseInt(String(req.query.limit || "100"), 10) || 100));
+  const bots = await getBotsFromReadModel(user);
+  const bot = bots?.find((b) => b.id === req.params.id);
+  if (bots && !bot) {
+    return res.status(404).json({ error: "Bot tidak ditemukan atau akses ditolak." });
+  }
+  if (bot && mmReadPg.isConfigured()) {
+    const orderIds = Array.isArray(bot.deployedOrderIds) ? bot.deployedOrderIds : [];
+    if (orderIds.length > 0) {
+      const pgTrades = await mmReadPg.queryTradesByOrderIds(orderIds, bot.pairId, limit);
+      if (pgTrades && pgTrades.length > 0) return res.json(pgTrades);
+    }
+  }
+  const coreRes = await forwardToCoreBridge("GET", "/trades", void 0, user.id, "/mm");
+  if (!coreRes.ok) return res.status(coreRes.status).json(coreRes.data);
+  const deployed = new Set(Array.isArray(bot?.deployedOrderIds) ? bot.deployedOrderIds : []);
+  const trades = Array.isArray(coreRes.data) ? (deployed.size > 0 ? coreRes.data.filter((t) => deployed.has(t.makerOrderId) || deployed.has(t.takerOrderId)) : coreRes.data).slice(0, limit) : [];
+  return res.json(trades);
+});
+mmV1Router.get("/bots/:id/monitoring", authenticateMmRequest, async (req, res) => {
+  const user = req.user;
+  const bots = await getBotsFromReadModel(user);
+  const bot = bots?.find((b) => b.id === req.params.id);
+  if (bot && bot.botType === "ADVANCED_MM") {
+    return proxyToCore(req, res, `/advanced-bot/${encodeURIComponent(req.params.id)}/monitoring`);
+  }
+  if (bot) {
+    return res.json({
+      success: true,
+      monitoring: {
+        botId: bot.id,
+        name: bot.name,
+        pairId: bot.pairId,
+        botType: bot.botType,
+        status: bot.status,
+        environment: bot.environment,
+        stats: bot.stats,
+        openDeployedOrdersCount: Array.isArray(bot.deployedOrderIds) ? bot.deployedOrderIds.length : 0,
+        recentLogs: Array.isArray(bot.logs) ? bot.logs.slice(0, 30) : [],
+        updatedAt: bot.updatedAt
+      }
+    });
+  }
+  return proxyToCore(req, res, `/advanced-bot/${encodeURIComponent(req.params.id)}/monitoring`);
+});
+mmV1Router.get(
+  "/advanced-bot/:id/monitoring",
+  authenticateMmRequest,
+  (req, res) => proxyToCore(req, res)
+);
+mmV1Router.get("/bots/:id/analytics", authenticateMmRequest, async (req, res) => {
+  const user = req.user;
+  const bots = await getBotsFromReadModel(user);
+  const bot = bots?.find((b) => b.id === req.params.id);
+  if (bots && !bot) {
+    return res.status(404).json({ error: "Bot tidak ditemukan atau akses ditolak." });
+  }
+  const pairId = bot?.pairId || String(req.query.pairId || "BTC-IDR");
+  const tf = String(req.query.timeframe || "15m");
+  const [analyticsRes, perfRes] = await Promise.all([
+    forwardToCoreBridge("GET", `/analytics/${encodeURIComponent(pairId)}?timeframe=${encodeURIComponent(tf)}`, void 0, user.id, "/mm"),
+    forwardToCoreBridge("GET", `/performance/metrics?pairId=${encodeURIComponent(pairId)}&timeframe=24H`, void 0, user.id, "/mm")
+  ]);
+  return res.json({
+    success: true,
+    botId: req.params.id,
+    pairId,
+    timeframe: tf,
+    stats: bot?.stats || null,
+    marketAnalytics: analyticsRes.ok ? analyticsRes.data : null,
+    performance: perfRes.ok ? perfRes.data : null
+  });
+});
+mmV1Router.get("/analytics", authenticateMmRequest, (req, res) => {
+  const pairId = String(req.query.pairId || "BTC-IDR");
+  const tf = String(req.query.timeframe || "15m");
+  return proxyToCore(req, res, `/analytics/${encodeURIComponent(pairId)}?timeframe=${encodeURIComponent(tf)}`);
+});
+mmV1Router.get("/analytics/:pairId", (req, res) => proxyToCore(req, res));
+async function handleGetTelemetry(req, res) {
+  const user = req.user;
+  const windowSec = Math.min(180, Math.max(15, Number(req.query.windowSec) || 60));
+  const pairId = req.query.pairId || "ALL";
+  const cacheKey = MM_REDIS_KEYS.telemetry(windowSec, pairId);
+  const cached = await redisClient.cacheGetJson(cacheKey);
+  if (cached && cached.summary) {
+    return res.json({ success: true, ...cached });
+  }
+  const coreRes = await forwardToCoreBridge(
+    "GET",
+    `/engine/telemetry?windowSec=${windowSec}&pairId=${encodeURIComponent(pairId)}`,
+    void 0,
+    user.id,
+    "/mm"
+  );
+  if (coreRes.ok && coreRes.data) {
+    await redisClient.cacheSetJson(cacheKey, coreRes.data, 1e3);
+  }
+  return res.status(coreRes.status).json(coreRes.data);
+}
+mmV1Router.get("/telemetry", authenticateMmRequest, handleGetTelemetry);
+mmV1Router.get("/engine/telemetry", authenticateMmRequest, handleGetTelemetry);
+async function handleGetPerformance(req, res) {
+  const user = req.user;
+  const qs = req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
+  const cacheKey = `mm:rm:perf:${user.id}:${qs}`;
+  const cached = await redisClient.cacheGetJson(cacheKey);
+  if (cached) return res.json(cached);
+  const coreRes = await forwardToCoreBridge("GET", `/performance/metrics${qs}`, void 0, user.id, "/mm");
+  if (coreRes.ok) {
+    await redisClient.cacheSetJson(cacheKey, coreRes.data, 2e3);
+  }
+  return res.status(coreRes.status).json(coreRes.data);
+}
+mmV1Router.get("/performance", authenticateMmRequest, handleGetPerformance);
+mmV1Router.get("/performance/metrics", authenticateMmRequest, handleGetPerformance);
+async function handleGetActivity(req, res) {
+  const user = req.user;
+  const bots = await getBotsFromReadModel(user);
+  if (bots) {
+    const combined = [];
+    for (const bot of bots) {
+      for (const log of bot.logs || []) {
+        combined.push({
+          timestamp: log.timestamp,
+          botId: bot.id,
+          botName: bot.name,
+          botType: bot.botType,
+          message: log.message,
+          type: log.type
+        });
+      }
+    }
+    combined.sort((a, b) => b.timestamp - a.timestamp);
+    return res.json(combined.slice(0, 300));
+  }
+  return proxyToCore(req, res, "/activity-all");
+}
+mmV1Router.get("/activity", authenticateMmRequest, handleGetActivity);
+mmV1Router.get("/activity-all", authenticateMmRequest, handleGetActivity);
+mmV1Router.get("/instance/:id/logs", authenticateMmRequest, async (req, res) => {
+  const user = req.user;
+  const bots = await getBotsFromReadModel(user);
+  if (bots) {
+    const bot = bots.find((b) => b.id === req.params.id);
+    if (!bot) return res.json([]);
+    return res.json(bot.logs || []);
+  }
+  return proxyToCore(req, res);
+});
+mmV1Router.get("/risk-controls", authenticateMmRequest, async (req, res) => {
+  const cached = await redisClient.cacheGetJson(MM_REDIS_KEYS.risk);
+  if (cached) return res.json(cached);
+  return proxyToCore(req, res);
+});
+mmV1Router.get("/thresholds", authenticateMmRequest, async (req, res) => {
+  const cached = await redisClient.cacheGetJson(MM_REDIS_KEYS.thresholds);
+  if (cached) {
+    const env = req.query.environment;
+    const pairId = req.query.pairId;
+    const triggers = (cached.triggers || []).filter(
+      (t) => (!env || t.environment === env) && (!pairId || t.pairId === pairId)
+    );
+    const events = (cached.events || []).filter((e) => !env || e.environment === env).slice(0, 80);
+    return res.json({ success: true, triggers, events });
+  }
+  return proxyToCore(req, res);
+});
+mmV1Router.get("/external-feeds", authenticateMmRequest, async (req, res) => {
+  const cached = await redisClient.cacheGetJson(MM_REDIS_KEYS.externalFeeds);
+  if (cached?.binance) {
+    return res.json({
+      success: true,
+      binance: cached.binance,
+      bybit: cached.bybit,
+      cmc: cached.cmc,
+      config: cached.config,
+      fxRate: cached.fxRate,
+      updatedAt: cached.updatedAt
+    });
+  }
+  return proxyToCore(req, res);
+});
+mmV1Router.get("/external-feeds/whitelist", authenticateMmRequest, async (req, res) => {
+  const cached = await redisClient.cacheGetJson(MM_REDIS_KEYS.externalFeeds);
+  if (cached?.items) {
+    return res.json({
+      success: true,
+      items: cached.items,
+      binanceStatus: cached.binanceStatus,
+      bybitStatus: cached.bybitStatus
+    });
+  }
+  return proxyToCore(req, res);
+});
+mmV1Router.get("/fx-rate", authenticateMmRequest, async (req, res) => {
+  return proxyToCore(req, res);
+});
+mmV1Router.get("/fx-status", authenticateMmRequest, async (req, res) => {
+  const cached = await redisClient.cacheGetJson(MM_REDIS_KEYS.fx);
+  if (cached?.status) {
+    return res.json({ success: true, ...cached.status });
+  }
+  return proxyToCore(req, res);
+});
+mmV1Router.get("/orders", authenticateMmRequest, async (req, res) => {
+  const user = req.user;
+  const bots = await getBotsFromReadModel(user);
+  if (bots && mmReadPg.isConfigured()) {
+    const orderIds = [];
+    for (const b of bots) {
+      if (Array.isArray(b.deployedOrderIds)) {
+        for (const id of b.deployedOrderIds) orderIds.push(id);
+      }
+    }
+    const rows = await mmReadPg.queryOrdersByIdsOrBotPrefix(orderIds, 200);
+    if (rows && rows.length > 0) return res.json(rows);
+  }
+  return proxyToCore(req, res);
+});
+mmV1Router.get("/trades", authenticateMmRequest, async (req, res) => {
+  const user = req.user;
+  const bots = await getBotsFromReadModel(user);
+  if (bots && mmReadPg.isConfigured()) {
+    const orderIds = [];
+    for (const b of bots) {
+      if (Array.isArray(b.deployedOrderIds)) {
+        for (const id of b.deployedOrderIds) orderIds.push(id);
+      }
+    }
+    if (orderIds.length > 0) {
+      const rows = await mmReadPg.queryTradesByOrderIds(orderIds, void 0, 100);
+      if (rows && rows.length > 0) return res.json(rows);
+    }
+  }
+  return proxyToCore(req, res);
+});
+mmV1Router.get("/snapshot", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.get("/rebalance/status", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.get("/rebalance/history", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.get("/advanced-bot/list", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.get("/csv/export", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.get("/smart-hft/backtest/datasets", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.get("/smart-hft/backtest/history", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.get("/reference-prices", (req, res) => proxyToCore(req, res));
+mmV1Router.get("/smart-hft/patterns", (req, res) => proxyToCore(req, res));
+mmV1Router.get("/smart-hft/python-script", (req, res) => proxyToCore(req, res));
+mmV1Router.post("/bots", authenticateMmRequest, (req, res) => {
+  const botType = String(req.body?.botType || "").toUpperCase();
+  const routeByType = {
+    ORDER_BOT: "/order-bot/create",
+    VOLUME_BOT: "/volume-bot/create",
+    VOLUME_SPREAD_BOT: "/volume-spread-bot/create",
+    PRICE_FOLLOWER: "/price-follower/create",
+    DEPTH_LIQUIDITY: "/depth-liquidity/create",
+    MOVEMENT_DEPTH_LIQUIDITY: "/movement-depth/create",
+    QUANT_HFT_MM: "/quant-hft/create",
+    SMART_HFT_LADDER: "/smart-hft/create",
+    ADVANCED_MM: "/advanced-bot/create"
+  };
+  const target = routeByType[botType];
+  if (!target) {
+    return res.status(400).json({ error: `botType tidak didukung: ${botType || "empty"}` });
+  }
+  return proxyToCore(req, res, target);
+});
+mmV1Router.post(
+  "/bots/:id/start",
+  authenticateMmRequest,
+  (req, res) => proxyToCore(req, res, `/instance/${encodeURIComponent(req.params.id)}/start`)
+);
+mmV1Router.post(
+  "/bots/:id/pause",
+  authenticateMmRequest,
+  (req, res) => proxyToCore(req, res, `/instance/${encodeURIComponent(req.params.id)}/pause`)
+);
+mmV1Router.post(
+  "/bots/:id/resume",
+  authenticateMmRequest,
+  (req, res) => proxyToCore(req, res, `/instance/${encodeURIComponent(req.params.id)}/resume`)
+);
+mmV1Router.post(
+  "/bots/:id/stop",
+  authenticateMmRequest,
+  (req, res) => proxyToCore(req, res, `/instance/${encodeURIComponent(req.params.id)}/stop`)
+);
+mmV1Router.post(
+  "/bots/:id/update",
+  authenticateMmRequest,
+  (req, res) => proxyToCore(req, res, `/instance/${encodeURIComponent(req.params.id)}/update`)
+);
+mmV1Router.post(
+  "/bots/:id/validate",
+  authenticateMmRequest,
+  (req, res) => proxyToCore(req, res, `/instance/${encodeURIComponent(req.params.id)}/validate`)
+);
+mmV1Router.post(
+  "/bots/:id/refresh-liquidity",
+  authenticateMmRequest,
+  (req, res) => proxyToCore(req, res, `/instance/${encodeURIComponent(req.params.id)}/refresh-liquidity`)
+);
+mmV1Router.post(
+  "/bots/:id/reset-anchor",
+  authenticateMmRequest,
+  (req, res) => proxyToCore(req, res, `/instance/${encodeURIComponent(req.params.id)}/reset-anchor`)
+);
+mmV1Router.post("/bots/:id/clone", authenticateMmRequest, (req, res) => {
+  req.body = { ...req.body || {}, sourceBotId: req.body?.sourceBotId || req.params.id };
+  return proxyToCore(req, res, "/instance/clone");
+});
+mmV1Router.post(
+  "/bots/:id/delete",
+  authenticateMmRequest,
+  (req, res) => proxyToCore(req, res, `/instance/${encodeURIComponent(req.params.id)}/delete`)
+);
+mmV1Router.delete(
+  "/bots/:id",
+  authenticateMmRequest,
+  (req, res) => proxyToCore(req, res, `/instance/${encodeURIComponent(req.params.id)}`)
+);
+mmV1Router.post("/order-bot/create", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/volume-bot/create", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/volume-spread-bot/create", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/price-follower/create", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/depth-liquidity/create", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/movement-depth/create", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/quant-hft/create", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/smart-hft/preview", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/smart-hft/create", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/smart-hft/backtest/run", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/instance/clone", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/instance/:id/update", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/instance/:id/validate", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/instance/:id/start", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/instance/:id/pause", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/instance/:id/resume", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/instance/:id/stop", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/instance/:id/delete", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.delete("/instance/:id", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/instance/:id/refresh-liquidity", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/instance/:id/reset-anchor", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/advanced-bot/create", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/advanced-bot/:id/update", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/advanced-bot/:id/start", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/advanced-bot/:id/pause", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/advanced-bot/:id/reprice-now", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/advanced-bot/:id/emergency-halt", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/risk-controls/update", authenticateMmRequest, requireAdminOnly, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/kill-switch", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/kill-switch/reset", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/csv/import-preview", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/csv/import-confirm", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/external-feeds/reconnect", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/external-feeds/config", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/fx-rate", authenticateMmRequest, requireAdminOnly, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/fx-rate/config", authenticateMmRequest, requireAdminOnly, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/fx-rate/update", authenticateMmRequest, requireAdminOnly, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/fx-rate/sync-cmc", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/fx-rate/sync-live", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/rebalance/config", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/rebalance/execute-now", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/thresholds", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.put("/thresholds/:id", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.delete("/thresholds/:id", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+mmV1Router.post("/thresholds/:id/test", authenticateMmRequest, (req, res) => proxyToCore(req, res));
+
+// server/websocket/MmConsoleWs.ts
+import { WebSocket as WebSocket4 } from "ws";
+var SOFT_BUFFER_LIMIT_BYTES2 = 1024 * 1024;
+var HARD_BUFFER_LIMIT_BYTES2 = 2 * 1024 * 1024;
+function isMmOrAdminRole2(role) {
+  const r = String(role || "").toUpperCase();
+  return r === "MM" || r === "ADMIN" || r === "SUPERADMIN";
+}
+function isSuperRole3(role) {
+  const r = String(role || "").toUpperCase();
+  return r === "ADMIN" || r === "SUPERADMIN";
+}
+var MmConsoleWebSocketService = class {
+  constructor() {
+    this.wss = null;
+    this.clients = /* @__PURE__ */ new Set();
+    this.heartbeatTimer = null;
+    this.unsubscribers = [];
+    this.slowClientsDropped = 0;
+  }
+  getStats() {
+    return {
+      activeConnections: this.clients.size,
+      slowClientsDropped: this.slowClientsDropped
+    };
+  }
+  safeSend(client, payload) {
+    if (client.ws.readyState !== WebSocket4.OPEN) return false;
+    const buffered = client.ws.bufferedAmount;
+    if (buffered >= HARD_BUFFER_LIMIT_BYTES2) {
+      this.slowClientsDropped += 1;
+      this.clients.delete(client);
+      try {
+        client.ws.terminate();
+      } catch {
+      }
+      return false;
+    }
+    if (buffered >= SOFT_BUFFER_LIMIT_BYTES2) return false;
+    try {
+      const msg = typeof payload === "string" ? payload : JSON.stringify(payload);
+      client.ws.send(msg);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  initialize(wss) {
+    this.wss = wss;
+    wss.on("connection", async (ws, req) => {
+      const client = {
+        ws,
+        channels: /* @__PURE__ */ new Set(),
+        isAlive: true
+      };
+      this.clients.add(client);
+      ws.on("pong", () => {
+        client.isAlive = true;
+      });
+      const urlObj = (() => {
+        try {
+          return new URL(req.url || "/", "http://localhost");
+        } catch {
+          return null;
+        }
+      })();
+      const queryToken = urlObj?.searchParams.get("token") || void 0;
+      const initialToken = queryToken || extractTokenFromRequest(req);
+      if (initialToken) {
+        const principal = await authenticateStatelessTokenAsync(initialToken);
+        if (principal && isMmOrAdminRole2(principal.role)) {
+          client.userId = principal.id;
+          client.userRole = principal.role.toUpperCase();
+          this.safeSend(client, { type: "auth_ok", userId: client.userId, role: client.userRole });
+        }
+      }
+      ws.on("message", async (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString());
+          if (!msg || typeof msg !== "object") return;
+          if (msg.action === "ping") {
+            this.safeSend(client, { type: "pong", ts: Date.now() });
+            return;
+          }
+          if (msg.action === "auth" && typeof msg.token === "string") {
+            const clean = msg.token.startsWith("Bearer ") ? msg.token.slice(7).trim() : msg.token.trim();
+            const principal = await authenticateStatelessTokenAsync(clean);
+            if (!principal || !isMmOrAdminRole2(principal.role)) {
+              this.safeSend(client, {
+                type: "error",
+                code: "UNAUTHORIZED",
+                message: "MM or Admin authentication required for /ws/mm/v1"
+              });
+              return;
+            }
+            client.userId = principal.id;
+            client.userRole = principal.role.toUpperCase();
+            this.safeSend(client, { type: "auth_ok", userId: client.userId, role: client.userRole });
+            return;
+          }
+          if (msg.action === "subscribe" && typeof msg.channel === "string") {
+            if (typeof msg.token === "string" && !client.userId) {
+              const clean = msg.token.startsWith("Bearer ") ? msg.token.slice(7).trim() : msg.token.trim();
+              const principal = await authenticateStatelessTokenAsync(clean);
+              if (principal && isMmOrAdminRole2(principal.role)) {
+                client.userId = principal.id;
+                client.userRole = principal.role.toUpperCase();
+              }
+            }
+            if (!client.userId || !isMmOrAdminRole2(client.userRole)) {
+              this.safeSend(client, {
+                type: "error",
+                code: "UNAUTHORIZED",
+                channel: msg.channel,
+                message: "Authenticate with MM/ADMIN token before subscribing"
+              });
+              return;
+            }
+            const channel = msg.channel.trim();
+            client.channels.add(channel);
+            if (channel === "telemetry" || channel.startsWith("telemetry:")) {
+              const snap = await redisClient.cacheGetJson(MM_REDIS_KEYS.telemetry(60, "ALL"));
+              if (snap) {
+                this.safeSend(client, {
+                  type: "telemetry",
+                  channel,
+                  ts: Date.now(),
+                  data: snap
+                });
+              }
+            } else if (channel === "bots") {
+              const cached = await redisClient.cacheGetJson(MM_REDIS_KEYS.bots);
+              if (cached?.bots) {
+                const visible = isSuperRole3(client.userRole) ? cached.bots : cached.bots.filter((b) => b.ownerUserId === client.userId);
+                this.safeSend(client, { type: "bots_snapshot", channel, ts: Date.now(), data: visible });
+              }
+            } else if (channel === "risk") {
+              const risk = await redisClient.cacheGetJson(MM_REDIS_KEYS.risk);
+              if (risk) {
+                this.safeSend(client, { type: "risk_controls", channel, ts: Date.now(), data: risk });
+              }
+            } else if (channel === "fx") {
+              const fx = await redisClient.cacheGetJson(MM_REDIS_KEYS.fx);
+              if (fx) {
+                this.safeSend(client, { type: "fx_rate", channel, ts: Date.now(), ...fx });
+              }
+            }
+          } else if (msg.action === "unsubscribe" && typeof msg.channel === "string") {
+            client.channels.delete(msg.channel);
+          }
+        } catch {
+        }
+      });
+      ws.on("close", () => this.clients.delete(client));
+      ws.on("error", () => this.clients.delete(client));
+    });
+    this.unsubscribers.push(
+      redisClient.subscribe(MM_PUBSUB_CHANNELS.telemetry, (raw) => {
+        if (this.clients.size === 0) return;
+        for (const c of this.clients) {
+          if (!c.userId || !isMmOrAdminRole2(c.userRole)) continue;
+          if (c.channels.has("telemetry") || c.channels.has("telemetry:ALL")) {
+            this.safeSend(c, raw);
+          }
+        }
+      }),
+      redisClient.subscribe(MM_PUBSUB_CHANNELS.botUpdate, (raw) => {
+        if (this.clients.size === 0) return;
+        try {
+          const parsed = JSON.parse(raw);
+          const ownerId = parsed?.bot?.ownerUserId;
+          for (const c of this.clients) {
+            if (!c.userId || !isMmOrAdminRole2(c.userRole)) continue;
+            if (!c.channels.has("bots") && !c.channels.has(`bot:${parsed?.bot?.id}`)) continue;
+            if (isSuperRole3(c.userRole) || ownerId === c.userId) {
+              this.safeSend(c, raw);
+            }
+          }
+        } catch {
+        }
+      }),
+      redisClient.subscribe(MM_PUBSUB_CHANNELS.botLog, (raw) => {
+        if (this.clients.size === 0) return;
+        try {
+          const parsed = JSON.parse(raw);
+          for (const c of this.clients) {
+            if (!c.userId || !isMmOrAdminRole2(c.userRole)) continue;
+            if (c.channels.has("logs") || c.channels.has(`bot:${parsed?.botId}`)) {
+              this.safeSend(c, raw);
+            }
+          }
+        } catch {
+        }
+      }),
+      redisClient.subscribe(MM_PUBSUB_CHANNELS.risk, (raw) => {
+        if (this.clients.size === 0) return;
+        for (const c of this.clients) {
+          if (!c.userId || !isMmOrAdminRole2(c.userRole)) continue;
+          if (c.channels.has("risk")) this.safeSend(c, raw);
+        }
+      }),
+      redisClient.subscribe(MM_PUBSUB_CHANNELS.threshold, (raw) => {
+        if (this.clients.size === 0) return;
+        for (const c of this.clients) {
+          if (!c.userId || !isMmOrAdminRole2(c.userRole)) continue;
+          if (c.channels.has("thresholds")) this.safeSend(c, raw);
+        }
+      }),
+      redisClient.subscribe(MM_PUBSUB_CHANNELS.fx, (raw) => {
+        if (this.clients.size === 0) return;
+        for (const c of this.clients) {
+          if (!c.userId || !isMmOrAdminRole2(c.userRole)) continue;
+          if (c.channels.has("fx")) this.safeSend(c, raw);
+        }
+      })
+    );
+    this.heartbeatTimer = setInterval(() => {
+      for (const client of this.clients) {
+        if (!client.isAlive) {
+          this.clients.delete(client);
+          try {
+            client.ws.terminate();
+          } catch {
+          }
+          continue;
+        }
+        client.isAlive = false;
+        try {
+          if (client.ws.readyState === WebSocket4.OPEN) {
+            client.ws.ping();
+          }
+        } catch {
+        }
+      }
+    }, 15e3);
+    this.heartbeatTimer.unref?.();
+  }
+  shutdown() {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    for (const unsub of this.unsubscribers) {
+      try {
+        unsub();
+      } catch {
+      }
+    }
+    this.unsubscribers = [];
+    for (const client of this.clients) {
+      try {
+        client.ws.terminate();
+      } catch {
+      }
+    }
+    this.clients.clear();
+  }
+};
+var mmConsoleWsService = new MmConsoleWebSocketService();
+
 // server/serverApp.ts
 try {
   dns2.setDefaultResultOrder("ipv4first");
@@ -40188,6 +41953,7 @@ async function startServer() {
     portVal || (process.env.PORT && process.env.PORT !== "8080" ? process.env.PORT : "3000"),
     10
   );
+  app.use(createCorsMiddleware());
   app.use((req, res, next) => {
     try {
       decodeURIComponent(req.path);
@@ -40233,11 +41999,35 @@ async function startServer() {
     });
     next();
   });
-  const wss = new WebSocketServer2({ server, path: "/ws" });
+  const wss = new WebSocketServer3({ noServer: true });
+  const mmWss = new WebSocketServer3({ noServer: true });
   wss.on("error", (err) => {
     console.error("[DIMONEX] WebSocket Server error:", err?.message || err);
   });
+  mmWss.on("error", (err) => {
+    console.error("[DIMONEX MM WS] WebSocket Server error:", err?.message || err);
+  });
   marketWsService.initialize(wss);
+  mmConsoleWsService.initialize(mmWss);
+  server.on("upgrade", (request, socket, head) => {
+    let pathname = "/";
+    try {
+      pathname = new URL(request.url || "/", "http://localhost").pathname;
+    } catch {
+    }
+    if (pathname === "/ws") {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit("connection", ws, request);
+      });
+    } else if (pathname === "/ws/mm/v1") {
+      mmWss.handleUpgrade(request, socket, head, (ws) => {
+        mmWss.emit("connection", ws, request);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+  app.use("/internal/core", internalBridgeRouter);
   app.use("/api/auth", authRouter);
   app.use("/api/kyc", kycRouter);
   app.use("/api/trading", tradingRouter);
@@ -40258,6 +42048,7 @@ async function startServer() {
   app.use("/api/bot/volume-v2", volumeExecutionV2Router);
   app.use("/api/modular-bots", modularBotRouter);
   app.use("/api/bot", botRouter);
+  app.use("/api/mm/v1", mmV1Router);
   app.use("/api/mm", mmConsoleRouter);
   app.use("/api/bot/mm", mmConsoleRouter);
   app.use("/api/futures", futuresRouter);
@@ -40364,6 +42155,7 @@ async function startServer() {
     copyTradingService.start();
     pnlService.startScheduler();
     modularBotOrchestrator.startRecovery();
+    mmReadModelPublisher.start();
   });
   let isShuttingDown = false;
   const gracefulShutdown = async (signal) => {
@@ -40386,6 +42178,8 @@ async function startServer() {
       earnService.stopScheduler();
       copyTradingService.stop();
       pnlService.stopScheduler();
+      mmReadModelPublisher.stop();
+      mmConsoleWsService.shutdown();
       fxConversionService.shutdown();
       marketWsService.shutdown();
     } catch {
@@ -40561,18 +42355,27 @@ export {
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * 
- * AuthService.ts
- * Multi-layer Authentication, RFC-6238 TOTP 2FA, Anti-Brute-Force, and Session Manager.
- */
-/**
- * @license
- * SPDX-License-Identifier: Apache-2.0
  *
  * redisClient.ts
  * High-speed Redis cache, distributed rate-limiter, and idempotency lock manager.
  * Automatically operates against Redis when REDIS_URL / REDIS_HOST is configured,
  * with a zero-dependency in-memory TTL fallback for single-node local previews.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/auth/tokenVerifier.ts
+ * Pure cryptographic HMAC-SHA256 token verification, cookie extraction, and
+ * Redis-backed distributed revocation — intentionally decoupled from ExchangeDatabase
+ * so independent services (e.g. dimonex-mm-api) never instantiate a second DB singleton.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ * 
+ * AuthService.ts
+ * Multi-layer Authentication, RFC-6238 TOTP 2FA, Anti-Brute-Force, and Session Manager.
  */
 /**
  * @license
@@ -40693,6 +42496,22 @@ export {
  * 2. Automatically activates SCHEDULED listings when `Date.now() >= listing.scheduledAt`.
  * 3. Manages Market Delisting (Scheduled Delisting with live chart countdown, Immediate Delisting
  *    with atomic order cancellation & ledger refund, Cancel Delist, and Relist).
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/mmReadModelKeys.ts
+ * Pure Redis key and Pub/Sub channel constants shared between DIMONEX Core
+ * and DIMONEX MM API without importing ExchangeDatabase or MatchingEngine.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/MmReadModelPublisher.ts
+ * Runs inside DIMONEX Core (dimonex-exchange) to project non-blocking MM read models
+ * into Redis and emit real-time Redis Pub/Sub events for dimonex-mm-api & /ws/mm/v1.
  */
 /**
  * @license
@@ -41327,6 +43146,62 @@ export {
  * - Bot CRUD, Start/Pause/Resume/Stop/Emergency-Stop
  * - Explicit PAPER -> LIVE Promotion Confirmation
  * - Historical Backtesting & Parameter Optimization
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/middleware/cors.ts
+ * Strict multi-domain CORS middleware for DIMONEX domains:
+ * - https://dimonex.fun
+ * - https://app.dimonex.fun
+ * - https://console.dimonex.fun
+ * plus configurable ALLOWED_ORIGINS and local/preview development origins.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/routes/internalBridge.ts
+ * Authenticated internal control & fallback bridge hosted by DIMONEX Core (dimonex-exchange).
+ * Only accepts cryptographically signed HMAC-SHA256 requests from dimonex-mm-api
+ * using INTERNAL_CORE_SECRET, then delegates to Core's authoritative mmConsoleRouter.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/db/mmReadPg.ts
+ * Lightweight read-only PostgreSQL pool strictly for dimonex-mm-api.
+ * Never mutates financial tables or instantiates ExchangeDatabase.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/MmCoreClient.ts
+ * Signed internal HTTP client used by dimonex-mm-api to send authoritative
+ * MM mutations and cold-cache read fallbacks to DIMONEX Core (dimonex-exchange).
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/routes/mmV1.ts
+ * Versioned Market Maker API Router (/api/mm/v1/* + legacy /api/mm/* compatibility).
+ * Runs independently in dimonex-mm-api WITHOUT instantiating ExchangeDatabase or MatchingEngine:
+ * - Reads live snapshots/telemetry from Redis Read Models (pushed by Core)
+ * - Reads historical orders/trades/balances from PostgreSQL (mmReadPg)
+ * - Forwards all authoritative mutations & cold-cache fallbacks to Core via signed internal bridge
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/websocket/MmConsoleWs.ts
+ * Dedicated Market Maker WebSocket Gateway (/ws/mm/v1) for console.dimonex.fun.
+ * Runs inside dimonex-mm-api (and single-process preview), consuming Redis Pub/Sub
+ * events from DIMONEX Core without touching Core's MatchingEngine memory.
  */
 /**
  * @license

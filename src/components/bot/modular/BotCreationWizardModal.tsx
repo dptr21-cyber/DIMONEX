@@ -43,6 +43,7 @@ import {
 import { Modal } from '../../ui/Modal.js';
 import { Button } from '../../ui/Button.js';
 import { StatusBadge } from '../../ui/StatusBadge.js';
+import { apiFetch } from '../../../lib/safeFetch.js';
 
 interface Props {
   isOpen: boolean;
@@ -338,7 +339,7 @@ export const BotCreationWizardModal: React.FC<Props> = ({
   const runBackendValidation = async () => {
     setIsValidating(true);
     try {
-      const res = await fetch('/api/modular-bots/validate', {
+      const res = await apiFetch('/api/modular-bots/validate', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -389,7 +390,7 @@ export const BotCreationWizardModal: React.FC<Props> = ({
     setIsSubmitting(true);
     setSubmitError(null);
     try {
-      const res = await fetch('/api/modular-bots', {
+      const res = await apiFetch('/api/modular-bots', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

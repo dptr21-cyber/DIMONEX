@@ -21,6 +21,9 @@ import {
   TrendingUp,
   CheckCheck,
   ArrowUpRight,
+  ExternalLink,
+  Building2,
+  Globe,
 } from 'lucide-react';
 import {
   ANNOUNCEMENT_CATEGORY_META,
@@ -31,6 +34,7 @@ import {
 } from '../../types/index.js';
 import { formatQuotePrice } from '../../lib/formatters.js';
 import { safeFetchJson } from '../../lib/safeFetch.js';
+import { getCrossAppUrls } from '../../lib/envConfig.js';
 import { AssetIcon } from '../ui/AssetIcon.js';
 import { DimonexIcon } from '../ui/DimonexBrand.js';
 import { PercentageChange } from '../ui/PriceDisplay.js';
@@ -77,7 +81,7 @@ export const Navbar: React.FC<Props> = ({
 
   const loadRecentNotifications = useCallback(async () => {
     const token = localStorage.getItem('dimonex_auth_token');
-    if (!token || !user) {
+    if (!user) {
       setUserNotifications([]);
       return;
     }
@@ -85,7 +89,7 @@ export const Navbar: React.FC<Props> = ({
     try {
       const res = await safeFetchJson<{ items: UserNotificationItem[]; unreadCount: number }>(
         '/api/notifications?limit=6',
-        { headers: { Authorization: `Bearer ${token}` } }
+        { headers: token ? { Authorization: `Bearer ${token}` } : undefined }
       );
       if (res.ok && res.data) {
         setUserNotifications(res.data.items || []);
@@ -104,10 +108,13 @@ export const Navbar: React.FC<Props> = ({
 
   const handleMarkSingleRead = async (notif: UserNotificationItem) => {
     const token = localStorage.getItem('dimonex_auth_token');
-    if (token && !notif.isRead) {
+    if (user && !notif.isRead) {
       const res = await safeFetchJson<{ unreadCount: number }>(
         `/api/notifications/${notif.id}/read`,
-        { method: 'POST', headers: { Authorization: `Bearer ${token}` } }
+        {
+          method: 'POST',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        }
       );
       if (res.ok && res.data) {
         setUserNotifications(prev =>
@@ -126,10 +133,10 @@ export const Navbar: React.FC<Props> = ({
 
   const handleMarkAllReadQuick = async () => {
     const token = localStorage.getItem('dimonex_auth_token');
-    if (!token) return;
+    if (!user) return;
     const res = await safeFetchJson<{ unreadCount: number }>('/api/notifications/read-all', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     });
     if (res.ok) {
       setUserNotifications(prev => prev.map(i => ({ ...i, isRead: true })));
@@ -212,6 +219,10 @@ export const Navbar: React.FC<Props> = ({
   const isAdmin =
     user &&
     (user.role?.toUpperCase() === 'ADMIN' || user.role?.toUpperCase() === 'SUPERADMIN');
+  const isMmOperator =
+    user &&
+    ['MM', 'ADMIN', 'SUPERADMIN'].includes(user.role?.toUpperCase() || '');
+  const crossUrls = useMemo(() => getCrossAppUrls(), []);
 
   return (
     <header className="flex items-center justify-between gap-4 lg:gap-6 px-4 lg:px-6 h-14 bg-[#090D12] border-b border-[#202B34] sticky top-0 z-40 select-none">
@@ -334,6 +345,26 @@ export const Navbar: React.FC<Props> = ({
 
       {/* Zone 3: Actions & Profile */}
       <div className="flex items-center gap-2 shrink-0">
+        <a
+          href={crossUrls.landingUrl}
+          className="hidden lg:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[7px] bg-[#141C24] border border-[#202B34] hover:border-[#2B3944] text-[11px] font-medium text-[#A1AFB8] hover:text-[#E4EBEF] transition-colors whitespace-nowrap shrink-0"
+          title="Open DIMONEX Landing Site"
+        >
+          <Globe className="w-3.5 h-3.5 text-[#8DA5B1]" />
+          <span>Public Site</span>
+        </a>
+
+        {isMmOperator && (
+          <a
+            href={crossUrls.consoleUrl}
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] border bg-[#141C24] text-[#35B887] border-[#16A879]/35 hover:bg-[#17212B] hover:border-[#16A879]/60 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+          >
+            <Building2 className="w-3.5 h-3.5" />
+            <span>MM Console</span>
+            <ExternalLink className="w-3 h-3" />
+          </a>
+        )}
+
         {isAdmin && (
           <button
             type="button"
@@ -586,6 +617,20 @@ export const Navbar: React.FC<Props> = ({
                     <User className="w-4 h-4 text-[#8DA5B1]" />
                     <span>Identity Verification (KYC)</span>
                   </button>
+
+                  {isMmOperator && (
+                    <a
+                      href={crossUrls.consoleUrl}
+                      onClick={() => setIsUserMenuOpen(false)}
+                      className="w-full flex items-center justify-between gap-2.5 p-2 rounded-[7px] bg-[#111820] hover:bg-[#17212B] text-[#35B887] font-semibold border border-[#16A879]/30 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Building2 className="w-4 h-4 text-[#35B887]" />
+                        <span>MM Operator Console</span>
+                      </span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
 
                   {isAdmin && (
                     <button

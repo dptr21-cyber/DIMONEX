@@ -51,7 +51,7 @@ import {
 } from 'lucide-react';
 import { UserProfile, TradingPairItem, BotInstance, OrderItem, TradeItem, Environment, BotStatus, BotType, ExternalWsWhitelistEntry, BacktestRequest, PriceThresholdTrigger, PriceThresholdEvent } from '../../types/index.js';
 import { formatIDR, formatCrypto, formatDateTime, safeBigInt, formatQuotePrice } from '../../lib/formatters.js';
-import { safeFetchJson, runConcurrentTasks, runSingleFlight } from '../../lib/safeFetch.js';
+import { apiFetch, safeFetchJson, runConcurrentTasks, runSingleFlight } from '../../lib/safeFetch.js';
 import { playThresholdSound } from '../../lib/thresholdAudio.js';
 import { Button } from '../ui/Button.js';
 import { Modal } from '../ui/Modal.js';
@@ -671,7 +671,7 @@ export const MMConsoleView: React.FC<Props> = ({
     setIsLoading(true);
     setFeedbackMsg(null);
     try {
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method,
         headers: getAuthHeaders(),
         body: body ? JSON.stringify(body) : undefined
@@ -1133,7 +1133,7 @@ export const MMConsoleView: React.FC<Props> = ({
       });
       setManualFxConfirm(false);
       // Refresh FX data immediately
-      const fxRes = await fetch('/api/mm/fx-rate', { headers: getAuthHeaders() });
+      const fxRes = await apiFetch('/api/mm/fx-rate', { headers: getAuthHeaders() });
       if (fxRes.ok) setFxData(await fxRes.json());
     } catch (e) {}
   };
@@ -1142,7 +1142,7 @@ export const MMConsoleView: React.FC<Props> = ({
   const handleSyncCmcFx = async (force: boolean = true, source?: 'AUTO' | 'COINGECKO' | 'BINANCE_WS' | 'COINMARKETCAP') => {
     try {
       await handleAction('/api/mm/fx-rate/sync-live', 'POST', { validityHours: 6, force, source });
-      const fxRes = await fetch('/api/mm/fx-rate', { headers: getAuthHeaders() });
+      const fxRes = await apiFetch('/api/mm/fx-rate', { headers: getAuthHeaders() });
       if (fxRes.ok) setFxData(await fxRes.json());
     } catch (e) {}
   };
@@ -1159,7 +1159,7 @@ export const MMConsoleView: React.FC<Props> = ({
         isManualLocked,
         ...(preferredSource ? { preferredSource, syncNow: !isManualLocked } : {}),
       });
-      const fxRes = await fetch('/api/mm/fx-rate', { headers: getAuthHeaders() });
+      const fxRes = await apiFetch('/api/mm/fx-rate', { headers: getAuthHeaders() });
       if (fxRes.ok) setFxData(await fxRes.json());
     } catch (e) {}
   };
@@ -1175,7 +1175,7 @@ export const MMConsoleView: React.FC<Props> = ({
   const handleReconnectProvider = async (provider?: string) => {
     await handleAction('/api/mm/external-feeds/reconnect', 'POST', { provider });
     // Refresh feeds immediately
-    const feedsRes = await fetch('/api/mm/external-feeds', { headers: getAuthHeaders() });
+    const feedsRes = await apiFetch('/api/mm/external-feeds', { headers: getAuthHeaders() });
     if (feedsRes.ok) setExternalFeeds(await feedsRes.json());
   };
 
@@ -1509,7 +1509,7 @@ export const MMConsoleView: React.FC<Props> = ({
   const handleExportCsv = async (botType: 'ORDER_BOT' | 'VOLUME_BOT') => {
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch(`/api/mm/csv/export?botType=${botType}`, {
+      const res = await apiFetch(`/api/mm/csv/export?botType=${botType}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {}
       });
       if (!res.ok) {

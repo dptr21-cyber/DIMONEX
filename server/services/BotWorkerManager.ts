@@ -18,6 +18,7 @@ import { db, SYSTEM_TREASURY_ID } from '../db/database.js';
 import { matchingEngine } from '../engine/MatchingEngine.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { marketWsService } from '../websocket/MarketDataWs.js';
+import { mmReadModelPublisher } from './MmReadModelPublisher.js';
 import { BotInstance, OrderBotConfig, VolumeBotConfig, PriceFollowerConfig, DepthLiquidityConfig, MovementDepthLiquidityConfig, Order, Trade } from '../db/types.js';
 import { PriceFollowerBotExecutor } from './bots/PriceFollowerBot.js';
 import { DepthLiquidityBotExecutor } from './bots/DepthLiquidityBot.js';
@@ -77,14 +78,16 @@ export class BotWorkerManager {
   }
 
   public addLog(bot: BotInstance, message: string, type: 'INFO' | 'ORDER' | 'FILL' | 'ERROR' | 'RISK' = 'INFO') {
-    bot.logs.unshift({
+    const entry = {
       timestamp: Date.now(),
       message,
       type
-    });
+    };
+    bot.logs.unshift(entry);
     if (bot.logs.length > 100) bot.logs.pop();
     bot.updatedAt = Date.now();
     db.scheduleSave();
+    void mmReadModelPublisher.publishBotLog(bot.id, entry);
   }
 
   /**

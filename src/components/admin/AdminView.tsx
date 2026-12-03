@@ -75,7 +75,7 @@ import {
   AdminTreasuryFeeOverview,
 } from '../../types/index.js';
 import { formatIDR, formatCrypto, formatDateTime, safeBigInt, formatQuotePrice } from '../../lib/formatters.js';
-import { safeFetchJson, runConcurrentTasks } from '../../lib/safeFetch.js';
+import { safeFetchJson, runConcurrentTasks, apiFetch } from '../../lib/safeFetch.js';
 import { formatCountdownCompact } from '../trading/MarketCountdownOverlay.js';
 import { Button } from '../ui/Button.js';
 import { Modal } from '../ui/Modal.js';
@@ -334,7 +334,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
       }
       setIsDelistSubmitting(true);
       try {
-        const res = await fetch('/api/admin/pairs/delist-schedule', {
+        const res = await apiFetch('/api/admin/pairs/delist-schedule', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({
@@ -357,7 +357,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     } else {
       setIsDelistSubmitting(true);
       try {
-        const res = await fetch('/api/admin/pairs/delist-now', {
+        const res = await apiFetch('/api/admin/pairs/delist-now', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({
@@ -386,7 +386,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     const token = localStorage.getItem('dimonex_auth_token');
     setIsDelistSubmitting(true);
     try {
-      const res = await fetch('/api/admin/pairs/delist-cancel', {
+      const res = await apiFetch('/api/admin/pairs/delist-cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ pairId }),
@@ -407,7 +407,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
   const handleRelistPair = async (pairId: string) => {
     const token = localStorage.getItem('dimonex_auth_token');
     try {
-      const res = await fetch('/api/admin/pairs/relist', {
+      const res = await apiFetch('/api/admin/pairs/relist', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ pairId }),
@@ -455,7 +455,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
       ],
       onSubmit: async (values) => {
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/pairs/delist-now', {
+        const res = await apiFetch('/api/admin/pairs/delist-now', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({
@@ -477,14 +477,13 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
   const loadAllData = useCallback(async () => {
     if (!isAdmin) return;
     const token = localStorage.getItem('dimonex_auth_token');
-    if (!token) return;
 
     activeLoadAbortRef.current?.abort();
     const controller = new AbortController();
     activeLoadAbortRef.current = controller;
 
     setIsLoading(true);
-    const headers = { Authorization: `Bearer ${token}` };
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
     const fetchOpts: RequestInit = { headers, cache: 'no-store', signal: controller.signal };
     const retryOpts = { retries: 1, retryDelayMs: 250 };
 
@@ -578,7 +577,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
         setIsSweepingFees(true);
         try {
           const token = localStorage.getItem('dimonex_auth_token');
-          const res = await fetch('/api/admin/treasury-fees/sweep', {
+          const res = await apiFetch('/api/admin/treasury-fees/sweep', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           });
@@ -599,13 +598,12 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
   const loadWsCatalog = useCallback(async (q = wsCatalogSearch, prov = wsCatalogProvider, force = false) => {
     if (!isAdmin) return;
     const token = localStorage.getItem('dimonex_auth_token');
-    if (!token) return;
     setWsCatalogLoading(true);
     try {
       const params = new URLSearchParams({ q, provider: prov, refresh: force ? '1' : '0' });
       const res = await safeFetchJson<{ items?: any[]; source?: string }>(
         `/api/admin/external-ws/catalog?${params.toString()}`,
-        { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' },
+        { headers: token ? { Authorization: `Bearer ${token}` } : undefined, cache: 'no-store' },
         { retries: 1, retryDelayMs: 250 }
       );
       if (res.ok && res.data) {
@@ -660,7 +658,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
   const handleToggleHalt = async (pairId: string, currentHalt: boolean) => {
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/pairs/toggle-halt', {
+      const res = await apiFetch('/api/admin/pairs/toggle-halt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ pairId, isHalted: !currentHalt })
@@ -691,7 +689,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
       ],
       onSubmit: async (values) => {
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/pairs/update-fees', {
+        const res = await apiFetch('/api/admin/pairs/update-fees', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({
@@ -716,7 +714,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     e.preventDefault();
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/pairs/create', {
+      const res = await apiFetch('/api/admin/pairs/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify(newPairData)
@@ -806,7 +804,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
         payload.maxOrderSize = pairConfigForm.maxOrderSize;
       }
 
-      const res = await fetch('/api/admin/pairs/update-config', {
+      const res = await apiFetch('/api/admin/pairs/update-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify(payload)
@@ -834,7 +832,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
       tone: 'warning',
       onSubmit: async () => {
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/users/role', {
+        const res = await apiFetch('/api/admin/users/role', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ userId, role: newRole })
@@ -859,7 +857,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
       tone: 'danger',
       onSubmit: async () => {
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/users/reset-2fa', {
+        const res = await apiFetch('/api/admin/users/reset-2fa', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ userId, reason: 'Emergency 2FA reset by Administrator' })
@@ -897,7 +895,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
         const reason = (values.reason || '').trim();
         if (!reason) return;
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/risk/account-freeze', {
+        const res = await apiFetch('/api/risk/account-freeze', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ userId, freeze: !isFrozen, reason })
@@ -917,7 +915,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     const submitKyc = async (rejectionReason?: string) => {
       try {
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/kyc/review', {
+        const res = await apiFetch('/api/admin/kyc/review', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ userId, action, rejectionReason, tierLevel: action === 'APPROVE' ? 2 : 0 })
@@ -970,7 +968,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
       tone: 'warning',
       onSubmit: async () => {
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/withdrawals/approve', {
+        const res = await apiFetch('/api/admin/withdrawals/approve', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ txId, txType })
@@ -1005,7 +1003,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
         const reason = (values.reason || '').trim();
         if (!reason) return;
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/withdrawals/reject', {
+        const res = await apiFetch('/api/admin/withdrawals/reject', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ txId, txType, reason })
@@ -1030,7 +1028,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
 
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/ledger/adjust-balance', {
+      const res = await apiFetch('/api/admin/ledger/adjust-balance', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify(ledgerAdjData)
@@ -1060,7 +1058,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
       tone: 'danger',
       onSubmit: async () => {
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/bots/emergency-stop', {
+        const res = await apiFetch('/api/admin/bots/emergency-stop', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ botId })
@@ -1080,7 +1078,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     e.preventDefault();
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/mm/fx-rate', {
+      const res = await apiFetch('/api/mm/fx-rate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({
@@ -1110,7 +1108,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     setIsUpdatingFx(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/mm/fx-rate/config', {
+      const res = await apiFetch('/api/mm/fx-rate/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify(payload),
@@ -1133,7 +1131,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     setIsUpdatingFx(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/mm/fx-rate/sync-live', {
+      const res = await apiFetch('/api/mm/fx-rate/sync-live', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ validityHours: 6, force: true, source: overrideSource }),
@@ -1156,7 +1154,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     setIsUpdatingFx(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/mm/external-feeds/reconnect', {
+      const res = await apiFetch('/api/mm/external-feeds/reconnect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ provider: 'binance' }),
@@ -1188,7 +1186,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
       ],
       onSubmit: async (values) => {
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/earn/pools/update', {
+        const res = await apiFetch('/api/admin/earn/pools/update', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({
@@ -1251,7 +1249,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
         return;
       }
 
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ force: deleteEarnForce }),
@@ -1285,7 +1283,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     e.preventDefault();
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/earn/pools', {
+      const res = await apiFetch('/api/admin/earn/pools', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({
@@ -1331,7 +1329,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     setIsSettlingYield(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/earn/settle-yield', {
+      const res = await apiFetch('/api/admin/earn/settle-yield', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ forceCycle }),
@@ -1353,7 +1351,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
   ) => {
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/copy-trading/masters/update', {
+      const res = await apiFetch('/api/admin/copy-trading/masters/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ masterId, status: newStatus })
@@ -1393,7 +1391,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
           return;
         }
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/copy-trading/masters/update', {
+        const res = await apiFetch('/api/admin/copy-trading/masters/update', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ masterId, profitShareBps: Math.round(pct * 100) }),
@@ -1446,7 +1444,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
           return;
         }
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/copy-trading/masters/execute-signal', {
+        const res = await apiFetch('/api/admin/copy-trading/masters/execute-signal', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({
@@ -1481,7 +1479,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
       ],
       onSubmit: async (values) => {
         const token = localStorage.getItem('dimonex_auth_token');
-        const res = await fetch('/api/admin/vip-tiers/update', {
+        const res = await apiFetch('/api/admin/vip-tiers/update', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({
@@ -1520,7 +1518,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     setWsActionBusy(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/external-ws/whitelist/add', {
+      const res = await apiFetch('/api/admin/external-ws/whitelist/add', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ symbol: clean, providers: provs, label })
@@ -1545,7 +1543,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     setWsActionBusy(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/external-ws/whitelist/toggle', {
+      const res = await apiFetch('/api/admin/external-ws/whitelist/toggle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ symbol, enabled: nextEnabled })
@@ -1568,7 +1566,7 @@ export const AdminView: React.FC<Props> = ({ user, tradingPairs, onRefreshPairs,
     setWsActionBusy(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/external-ws/whitelist/remove', {
+      const res = await apiFetch('/api/admin/external-ws/whitelist/remove', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ symbol })

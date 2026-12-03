@@ -30,15 +30,44 @@ import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { engineTelemetry } from '../engine/EngineTelemetry.js';
 import { priceThresholdService } from '../services/PriceThresholdService.js';
 
+import { extractTokenFromRequest, isTokenRevokedDistributed } from '../auth/tokenVerifier.js';
+
 export const mmConsoleRouter = Router();
 
+export function isSuperRole(user: any): boolean {
+  const role = String(user?.role || '').toUpperCase();
+  return role === 'ADMIN' || role === 'SUPERADMIN';
+}
+
+export function canAccessBot(user: any, bot: BotInstance): boolean {
+  return isSuperRole(user) || bot.ownerUserId === user?.id;
+}
+
+export function resolveAuthorizedAccountId(user: any, requestedAccountId?: string): string | null {
+  if (!requestedAccountId || requestedAccountId === user.id) {
+    return user.id;
+  }
+  return isSuperRole(user) ? requestedAccountId : null;
+}
+
 // Middleware: User must be authenticated with MM or ADMIN role (fail closed)
-const requireMMOrAdmin = (req: Request, res: Response, next: Function) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+const requireMMOrAdmin = async (req: Request, res: Response, next: Function) => {
+  const internalActor = (req as any).internalActor;
+  if (internalActor) {
+    const role = (internalActor.role || '').toUpperCase();
+    if (role !== 'MM' && role !== 'ADMIN' && role !== 'SUPERADMIN') {
+      return res.status(403).json({ error: 'Akses ditolak: Memerlukan hak akses Market Maker (MM) atau Administrator (ADMIN)' });
+    }
+    (req as any).user = internalActor;
+    return next();
+  }
+  const token = extractTokenFromRequest(req);
+  if (!token) {
     return res.status(401).json({ error: 'Otorisasi diperlukan: Token tidak ditemukan' });
   }
-  const token = authHeader.slice(7);
+  if (await isTokenRevokedDistributed(token)) {
+    return res.status(401).json({ error: 'Sesi telah dicabut atau kedaluwarsa' });
+  }
   const user = AuthService.authenticateToken(token);
   if (!user) {
     return res.status(401).json({ error: 'Sesi tidak valid atau kedaluwarsa' });
@@ -335,7 +364,7 @@ mmConsoleRouter.get('/snapshot', requireMMOrAdmin, (req, res) => {
   if (includeLogs) {
     const targetId = selectedBotId || instances[0]?.id;
     const targetBot = targetId ? db.botInstances.get(targetId) : undefined;
-    selectedBotLogs = targetBot?.logs || [];
+    selectedBotLogs = targetBot && canAccessBot(user, targetBot) ? (targetBot.logs || []) : [];
   }
 
   const payload = {
@@ -830,6 +859,9 @@ mmConsoleRouter.post('/instance/:id/update', requireMMOrAdmin, (req, res) => {
     const user = (req as any).user;
     const bot = db.botInstances.get(req.params.id);
     if (!bot) return res.status(404).json({ error: 'Bot tidak ditemukan' });
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: 'Akses ditolak: Anda tidak memiliki izin mengubah bot ini.' });
+    }
 
     if (bot.status === 'RUNNING') {
       return res.status(400).json({ error: 'Hentikan (Stop/Pause) bot terlebih dahulu sebelum mengubah konfigurasi.' });
@@ -993,8 +1025,12 @@ mmConsoleRouter.post('/instance/:id/update', requireMMOrAdmin, (req, res) => {
 
 // 6. Validate Bot Configuration
 mmConsoleRouter.post('/instance/:id/validate', requireMMOrAdmin, (req, res) => {
+  const user = (req as any).user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) return res.status(404).json({ error: 'Bot tidak ditemukan' });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: 'Akses ditolak: Bot ini bukan milik Anda.' });
+  }
 
   const result = botWorkerManager.validateConfig(bot);
   if (result.isValid) {
@@ -1012,8 +1048,12 @@ mmConsoleRouter.post('/instance/:id/validate', requireMMOrAdmin, (req, res) => {
 
 // 7. Start Bot
 mmConsoleRouter.post('/instance/:id/start', requireMMOrAdmin, (req, res) => {
+  const user = (req as any).user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) return res.status(404).json({ error: 'Bot tidak ditemukan' });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: 'Akses ditolak: Bot ini bukan milik Anda.' });
+  }
 
   const validation = botWorkerManager.validateConfig(bot);
   if (!validation.isValid) {
@@ -1034,8 +1074,12 @@ mmConsoleRouter.post('/instance/:id/start', requireMMOrAdmin, (req, res) => {
 
 // 8. Pause Bot
 mmConsoleRouter.post('/instance/:id/pause', requireMMOrAdmin, (req, res) => {
+  const user = (req as any).user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) return res.status(404).json({ error: 'Bot tidak ditemukan' });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: 'Akses ditolak: Bot ini bukan milik Anda.' });
+  }
 
   const paused = botWorkerManager.pauseWorker(bot.id);
   res.json({ success: paused, bot });
@@ -1043,8 +1087,12 @@ mmConsoleRouter.post('/instance/:id/pause', requireMMOrAdmin, (req, res) => {
 
 // 9. Resume Bot
 mmConsoleRouter.post('/instance/:id/resume', requireMMOrAdmin, (req, res) => {
+  const user = (req as any).user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) return res.status(404).json({ error: 'Bot tidak ditemukan' });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: 'Akses ditolak: Bot ini bukan milik Anda.' });
+  }
 
   const started = botWorkerManager.startWorker(bot.id);
   res.json({ success: started, bot });
@@ -1052,8 +1100,12 @@ mmConsoleRouter.post('/instance/:id/resume', requireMMOrAdmin, (req, res) => {
 
 // 10. Stop Bot
 mmConsoleRouter.post('/instance/:id/stop', requireMMOrAdmin, (req, res) => {
+  const user = (req as any).user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) return res.status(404).json({ error: 'Bot tidak ditemukan' });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: 'Akses ditolak: Bot ini bukan milik Anda.' });
+  }
 
   const cancelOpen = req.body.cancelOpenOrders !== false;
   const result = botWorkerManager.stopWorker(bot.id, cancelOpen);
@@ -1062,9 +1114,13 @@ mmConsoleRouter.post('/instance/:id/stop', requireMMOrAdmin, (req, res) => {
 
 // 11. Get Bot Logs
 mmConsoleRouter.get('/instance/:id/logs', requireMMOrAdmin, (req, res) => {
+  const user = (req as any).user;
   const bot = db.botInstances.get(req.params.id);
   if (!bot) {
     return res.json([]);
+  }
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: 'Akses ditolak: Log bot ini bukan milik Anda.' });
   }
 
   res.json(bot.logs || []);
@@ -1130,6 +1186,9 @@ mmConsoleRouter.post('/instance/:id/refresh-liquidity', requireMMOrAdmin, (req, 
     const user = (req as any).user;
     const bot = db.botInstances.get(req.params.id);
     if (!bot) return res.status(404).json({ error: 'Bot tidak ditemukan' });
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: 'Akses ditolak: Bot ini bukan milik Anda.' });
+    }
 
     if (bot.botType === 'DEPTH_LIQUIDITY' && bot.depthLiquidityConfig) {
       bot.depthLiquidityConfig.last_refresh_timestamp = 0;
@@ -1186,6 +1245,9 @@ mmConsoleRouter.post('/instance/:id/reset-anchor', requireMMOrAdmin, (req, res) 
     const user = (req as any).user;
     const bot = db.botInstances.get(req.params.id);
     if (!bot) return res.status(404).json({ error: 'Bot tidak ditemukan' });
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: 'Akses ditolak: Bot ini bukan milik Anda.' });
+    }
     if (bot.botType !== 'MOVEMENT_DEPTH_LIQUIDITY' || !bot.movementDepthConfig) {
       return res.status(400).json({ error: 'Fitur Reset Anchor hanya berlaku untuk bot Depth Movement (WS).' });
     }
@@ -3002,10 +3064,14 @@ mmConsoleRouter.post('/advanced-bot/:id/update', requireMMOrAdmin, (req, res) =>
 // 5. Start / Resume Advanced MM Bot
 mmConsoleRouter.post('/advanced-bot/:id/start', requireMMOrAdmin, (req, res) => {
   try {
+    const user = (req as any).user;
     const { id } = req.params;
     const bot = db.botInstances.get(id);
     if (!bot || bot.botType !== 'ADVANCED_MM') {
       return res.status(404).json({ error: 'Bot Advanced MM tidak ditemukan.' });
+    }
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
     }
 
     if (bot.advancedMMConfig) {
@@ -3026,10 +3092,14 @@ mmConsoleRouter.post('/advanced-bot/:id/start', requireMMOrAdmin, (req, res) => 
 // 6. Pause Advanced MM Bot
 mmConsoleRouter.post('/advanced-bot/:id/pause', requireMMOrAdmin, (req, res) => {
   try {
+    const user = (req as any).user;
     const { id } = req.params;
     const bot = db.botInstances.get(id);
     if (!bot || bot.botType !== 'ADVANCED_MM') {
       return res.status(404).json({ error: 'Bot Advanced MM tidak ditemukan.' });
+    }
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
     }
 
     const ok = botWorkerManager.pauseWorker(id);
@@ -3042,10 +3112,14 @@ mmConsoleRouter.post('/advanced-bot/:id/pause', requireMMOrAdmin, (req, res) => 
 // 7. Manual Reprice Now Trigger
 mmConsoleRouter.post('/advanced-bot/:id/reprice-now', requireMMOrAdmin, (req, res) => {
   try {
+    const user = (req as any).user;
     const { id } = req.params;
     const bot = db.botInstances.get(id);
     if (!bot || bot.botType !== 'ADVANCED_MM') {
       return res.status(404).json({ error: 'Bot Advanced MM tidak ditemukan.' });
+    }
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
     }
 
     AdvancedMarketMakerBotExecutor.executeTick(bot, botWorkerManager.addLog.bind(botWorkerManager));
@@ -3058,10 +3132,14 @@ mmConsoleRouter.post('/advanced-bot/:id/reprice-now', requireMMOrAdmin, (req, re
 // 8. Emergency Stop Kill Switch
 mmConsoleRouter.post('/advanced-bot/:id/emergency-halt', requireMMOrAdmin, (req, res) => {
   try {
+    const user = (req as any).user;
     const { id } = req.params;
     const bot = db.botInstances.get(id);
     if (!bot || bot.botType !== 'ADVANCED_MM') {
       return res.status(404).json({ error: 'Bot Advanced MM tidak ditemukan.' });
+    }
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
     }
 
     if (bot.advancedMMConfig) {
@@ -3082,10 +3160,14 @@ mmConsoleRouter.post('/advanced-bot/:id/emergency-halt', requireMMOrAdmin, (req,
 // 9. Monitoring Dashboard Payload
 mmConsoleRouter.get('/advanced-bot/:id/monitoring', requireMMOrAdmin, (req, res) => {
   try {
+    const user = (req as any).user;
     const { id } = req.params;
     const bot = db.botInstances.get(id);
     if (!bot || bot.botType !== 'ADVANCED_MM') {
       return res.status(404).json({ error: 'Bot Advanced MM tidak ditemukan.' });
+    }
+    if (!canAccessBot(user, bot)) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
     }
 
     const state = AdvancedMarketMakerBotExecutor.getMonitoringState(bot);
@@ -3104,7 +3186,10 @@ mmConsoleRouter.get('/rebalance/status', requireMMOrAdmin, (req, res) => {
   try {
     const user = (req as any).user;
     const pairId = (req.query.pairId as string) || 'BTC-IDR';
-    const accountId = (req.query.accountId as string) || user.id;
+    const accountId = resolveAuthorizedAccountId(user, req.query.accountId as string | undefined);
+    if (!accountId) {
+      return res.status(403).json({ error: 'Akses ditolak: Tidak dapat mengakses akun lain.' });
+    }
 
     const config = portfolioRebalanceService.getConfig(accountId, pairId);
     const status = portfolioRebalanceService.getPortfolioStatus(accountId, pairId);
@@ -3135,7 +3220,10 @@ mmConsoleRouter.post('/rebalance/config', requireMMOrAdmin, (req, res) => {
       enabled
     } = req.body;
 
-    const targetAcct = accountId || user.id;
+    const targetAcct = resolveAuthorizedAccountId(user, accountId);
+    if (!targetAcct) {
+      return res.status(403).json({ error: 'Akses ditolak: Tidak dapat mengubah akun lain.' });
+    }
     const targetPair = pairId || 'BTC-IDR';
 
     const existingConfig = portfolioRebalanceService.getConfig(targetAcct, targetPair);
@@ -3170,7 +3258,10 @@ mmConsoleRouter.post('/rebalance/execute-now', requireMMOrAdmin, (req, res) => {
     const user = (req as any).user;
     const { pairId, accountId } = req.body;
 
-    const targetAcct = accountId || user.id;
+    const targetAcct = resolveAuthorizedAccountId(user, accountId);
+    if (!targetAcct) {
+      return res.status(403).json({ error: 'Akses ditolak: Tidak dapat mengeksekusi rebalance untuk akun lain.' });
+    }
     const targetPair = pairId || 'BTC-IDR';
 
     const result = portfolioRebalanceService.executeRebalance(targetAcct, targetPair, true);
@@ -3191,7 +3282,10 @@ mmConsoleRouter.get('/rebalance/history', requireMMOrAdmin, (req, res) => {
   try {
     const user = (req as any).user;
     const pairId = (req.query.pairId as string) || 'BTC-IDR';
-    const accountId = (req.query.accountId as string) || user.id;
+    const accountId = resolveAuthorizedAccountId(user, req.query.accountId as string | undefined);
+    if (!accountId) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
 
     const config = portfolioRebalanceService.getConfig(accountId, pairId);
     res.json({
@@ -3212,7 +3306,10 @@ mmConsoleRouter.get('/performance/metrics', requireMMOrAdmin, (req, res) => {
   try {
     const user = (req as any).user;
     const pairId = (req.query.pairId as string) || 'BTC-IDR';
-    const accountId = (req.query.accountId as string) || user.id;
+    const accountId = resolveAuthorizedAccountId(user, req.query.accountId as string | undefined);
+    if (!accountId) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
     const timeframe = ((req.query.timeframe as string) || '24H') as '1H' | '6H' | '24H' | '7D' | 'ALL';
 
     const metrics = portfolioRebalanceService.getPerformanceMetrics(accountId, pairId, timeframe);
@@ -3348,4 +3445,47 @@ mmConsoleRouter.post('/thresholds/:id/test', requireMMOrAdmin, (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
+
+// Alias lifecycle endpoints for /bots/:id/* (used by SmartHftLadderSection & /api/mm/v1 parity)
+mmConsoleRouter.post('/bots/:id/start', requireMMOrAdmin, (req, res) => {
+  const user = (req as any).user;
+  const bot = db.botInstances.get(req.params.id);
+  if (!bot) return res.status(404).json({ error: 'Bot tidak ditemukan' });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: 'Akses ditolak: Bot ini bukan milik Anda.' });
+  }
+  const validation = botWorkerManager.validateConfig(bot);
+  if (!validation.isValid) {
+    return res.status(400).json({ error: `Konfigurasi tidak valid: ${validation.errors.join('; ')}`, details: validation.errors });
+  }
+  const started = botWorkerManager.startWorker(bot.id);
+  if (!started) {
+    return res.status(400).json({ error: bot.errorInfo || 'Gagal memulai worker bot.' });
+  }
+  res.json({ success: true, message: `Bot ${bot.name} berhasil dijalankan.`, bot });
+});
+
+mmConsoleRouter.post('/bots/:id/pause', requireMMOrAdmin, (req, res) => {
+  const user = (req as any).user;
+  const bot = db.botInstances.get(req.params.id);
+  if (!bot) return res.status(404).json({ error: 'Bot tidak ditemukan' });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: 'Akses ditolak: Bot ini bukan milik Anda.' });
+  }
+  const paused = botWorkerManager.pauseWorker(bot.id);
+  res.json({ success: paused, bot });
+});
+
+mmConsoleRouter.post('/bots/:id/stop', requireMMOrAdmin, (req, res) => {
+  const user = (req as any).user;
+  const bot = db.botInstances.get(req.params.id);
+  if (!bot) return res.status(404).json({ error: 'Bot tidak ditemukan' });
+  if (!canAccessBot(user, bot)) {
+    return res.status(403).json({ error: 'Akses ditolak: Bot ini bukan milik Anda.' });
+  }
+  const cancelOpen = req.body?.cancelOpenOrders !== false;
+  const result = botWorkerManager.stopWorker(bot.id, cancelOpen);
+  res.json({ success: result.success, cancelledOrders: result.cancelledOrdersCount, bot });
+});
+
 

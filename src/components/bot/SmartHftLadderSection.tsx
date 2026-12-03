@@ -46,7 +46,7 @@ import {
   TradingPairItem,
   UserProfile,
 } from '../../types/index.js';
-import { safeFetchJson } from '../../lib/safeFetch.js';
+import { apiFetch, safeFetchJson } from '../../lib/safeFetch.js';
 import { Button } from '../ui/Button.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
 import { PanelHeader } from '../ui/PanelHeader.js';
@@ -392,7 +392,7 @@ export const SmartHftLadderSection: React.FC<Props> = ({
         }
       }
       if (!codeToDownload) {
-        const rawRes = await fetch('/api/mm/smart-hft/python-script?download=true');
+        const rawRes = await apiFetch('/api/mm/smart-hft/python-script?download=true');
         if (!rawRes.ok) throw new Error('Gagal mengunduh script Python.');
         const blob = await rawRes.blob();
         const url = URL.createObjectURL(blob);

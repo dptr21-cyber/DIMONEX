@@ -14,6 +14,10 @@ import { Button } from '../ui/Button.js';
 import { SegmentedTabs } from '../ui/Tabs.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
 import { DimonexIcon, DIMONEX_HERO_BANNER_SRC } from '../ui/DimonexBrand.js';
+import { apiFetch } from '../../lib/safeFetch.js';
+
+const ENABLE_DEMO_ACCOUNTS =
+  import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEMO_ACCOUNTS === 'true';
 
 interface Props {
   isOpen: boolean;
@@ -113,7 +117,7 @@ export const AuthModal: React.FC<Props> = ({ isOpen, onClose, onAuthSuccess }) =
     const endpoint = tab === 'LOGIN' ? '/api/auth/login' : '/api/auth/register';
 
     try {
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -255,48 +259,49 @@ export const AuthModal: React.FC<Props> = ({ isOpen, onClose, onAuthSuccess }) =
           </Button>
         </form>
 
-        {/* Demo Fast Account Presets — Full 8 Test Accounts */}
-        <div className="pt-3 border-t border-[#202B34] space-y-2.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] text-[#A1AFB8] font-medium flex items-center gap-1.5">
-              <KeyRound className="w-3.5 h-3.5 text-[#8DA5B1]" />
-              Akun Pengujian Resmi (Isi Cepat):
-            </span>
-            <StatusBadge tone="success">8 Akun Aktif</StatusBadge>
-          </div>
+        {ENABLE_DEMO_ACCOUNTS && (
+          <div className="pt-3 border-t border-[#202B34] space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] text-[#A1AFB8] font-medium flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-[#8DA5B1]" />
+                Akun Pengujian Resmi (Isi Cepat):
+              </span>
+              <StatusBadge tone="success">8 Akun Aktif</StatusBadge>
+            </div>
 
-          <div className="max-h-52 overflow-y-auto pr-1 space-y-1.5 scrollbar-thin">
-            {TEST_ACCOUNTS.map(acc => (
-              <div
-                key={acc.email}
-                className="p-2.5 bg-[#111820] hover:bg-[#17212B] rounded-[7px] border border-[#202B34] hover:border-[#2B3944] transition-colors flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-semibold text-[#E4EBEF] truncate">{acc.label}</span>
-                    <StatusBadge tone={acc.tone}>{acc.role}</StatusBadge>
-                  </div>
-                  <div className="text-[10px] text-[#71818B] font-mono truncate mt-0.5">
-                    {acc.email} · {acc.pass}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleQuickLogin(acc.email, acc.pass)}
-                  className="px-2.5 py-1 bg-[#1D2832] hover:bg-[#222F3A] text-[#E4EBEF] border border-[#2B3944] rounded-[5px] font-medium text-[10px] transition-colors shrink-0 cursor-pointer"
+            <div className="max-h-52 overflow-y-auto pr-1 space-y-1.5 scrollbar-thin">
+              {TEST_ACCOUNTS.map(acc => (
+                <div
+                  key={acc.email}
+                  className="p-2.5 bg-[#111820] hover:bg-[#17212B] rounded-[7px] border border-[#202B34] hover:border-[#2B3944] transition-colors flex items-center justify-between gap-2"
                 >
-                  Pilih
-                </button>
-              </div>
-            ))}
-          </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-[#E4EBEF] truncate">{acc.label}</span>
+                      <StatusBadge tone={acc.tone}>{acc.role}</StatusBadge>
+                    </div>
+                    <div className="text-[10px] text-[#71818B] font-mono truncate mt-0.5">
+                      {acc.email} · {acc.pass}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickLogin(acc.email, acc.pass)}
+                    className="px-2.5 py-1 bg-[#1D2832] hover:bg-[#222F3A] text-[#E4EBEF] border border-[#2B3944] rounded-[5px] font-medium text-[10px] transition-colors shrink-0 cursor-pointer"
+                  >
+                    Pilih
+                  </button>
+                </div>
+              ))}
+            </div>
 
-          <div className="text-[10px] text-[#71818B] text-center pt-1 flex items-center justify-center gap-1.5">
-            <DimonexIcon size="xs" />
-            <span>Seluruh akun terdokumentasi di</span>
-            <span className="text-[#A5BAC4] font-mono font-medium">README_AKUN_TEST.md</span>
+            <div className="text-[10px] text-[#71818B] text-center pt-1 flex items-center justify-center gap-1.5">
+              <DimonexIcon size="xs" />
+              <span>Seluruh akun terdokumentasi di</span>
+              <span className="text-[#A5BAC4] font-mono font-medium">README_AKUN_TEST.md</span>
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </Modal>
   );

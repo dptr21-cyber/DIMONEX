@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { UserBalance, UserProfile, TradingPairItem } from '../../types/index.js';
 import { formatIDR, safeBigInt } from '../../lib/formatters.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 import { Button } from '../ui/Button.js';
 import { Input } from '../ui/Input.js';
 import { Modal } from '../ui/Modal.js';
@@ -144,7 +145,7 @@ export const WalletView: React.FC<Props> = ({
   const fetchSupportedAssets = useCallback(async () => {
     try {
       setIsLoadingAssets(true);
-      const res = await fetch('/api/wallet/supported-assets');
+      const res = await apiFetch('/api/wallet/supported-assets');
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data) && data.length > 0) {
@@ -366,7 +367,7 @@ export const WalletView: React.FC<Props> = ({
       return;
     }
 
-    fetch(`/api/wallet/crypto/deposit-address/${selectedAsset}?network=${selectedNetwork}`, {
+    apiFetch(`/api/wallet/crypto/deposit-address/${selectedAsset}?network=${selectedNetwork}`, {
       headers: { Authorization: `Bearer ${token}` }
     })
       .then(res => res.json())
@@ -460,7 +461,7 @@ export const WalletView: React.FC<Props> = ({
 
     try {
       setIsLoadingTxs(true);
-      const res = await fetch('/api/wallet/transactions', {
+      const res = await apiFetch('/api/wallet/transactions', {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok) {
@@ -504,7 +505,7 @@ export const WalletView: React.FC<Props> = ({
     try {
       if (selectedAsset === 'IDR') {
         const bank = selectedNetwork.replace('VA_', '') || 'BCA';
-        const res = await fetch('/api/wallet/idr/simulate-deposit-payment', {
+        const res = await apiFetch('/api/wallet/idr/simulate-deposit-payment', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -521,7 +522,7 @@ export const WalletView: React.FC<Props> = ({
 
         showToast('success', 'Deposit Berhasil!', data.message || `Saldo IDR bertambah ${formatIDR(depositAmount)}`);
       } else {
-        const res = await fetch('/api/wallet/crypto/simulate-deposit-block', {
+        const res = await apiFetch('/api/wallet/crypto/simulate-deposit-block', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -566,7 +567,7 @@ export const WalletView: React.FC<Props> = ({
     setIsSubmittingWd(true);
     try {
       if (selectedAsset === 'IDR') {
-        const res = await fetch('/api/wallet/idr/withdraw', {
+        const res = await apiFetch('/api/wallet/idr/withdraw', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -584,7 +585,7 @@ export const WalletView: React.FC<Props> = ({
 
         showToast('success', 'Penarikan Diproses', data.message);
       } else {
-        const res = await fetch('/api/wallet/crypto/withdraw', {
+        const res = await apiFetch('/api/wallet/crypto/withdraw', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

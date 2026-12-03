@@ -30,6 +30,7 @@ import { SegmentedTabs } from '../ui/Tabs.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
 import { AssetIcon } from '../ui/AssetIcon.js';
 import { useToast } from '../ui/Toast.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 import {
   EarnPayoutItem,
   EarnPositionItem,
@@ -159,7 +160,7 @@ export const EarnView: React.FC<Props> = ({
     try {
       const token = localStorage.getItem('dimonex_auth_token');
       if (user && token) {
-        const res = await fetch('/api/earn/summary', {
+        const res = await apiFetch('/api/earn/summary', {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok) {
@@ -171,7 +172,7 @@ export const EarnView: React.FC<Props> = ({
         }
       }
 
-      const pubRes = await fetch('/api/earn/vaults');
+      const pubRes = await apiFetch('/api/earn/vaults');
       if (!pubRes.ok) {
         const errData = await pubRes.json().catch(() => ({}));
         throw new Error(errData.error || 'Gagal memuat katalog Vault Earn');
@@ -320,7 +321,7 @@ export const EarnView: React.FC<Props> = ({
     try {
       const idempotencyKey = `web-${activeVault.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const [res] = await Promise.all([
-        fetch('/api/earn/subscribe', {
+        apiFetch('/api/earn/subscribe', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -378,7 +379,7 @@ export const EarnView: React.FC<Props> = ({
     if (!token) return;
     setBusyPositionId(pos.id);
     try {
-      const res = await fetch(`/api/earn/positions/${encodeURIComponent(pos.id)}/claim`, {
+      const res = await apiFetch(`/api/earn/positions/${encodeURIComponent(pos.id)}/claim`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -423,7 +424,7 @@ export const EarnView: React.FC<Props> = ({
     if (!token) return;
     setBusyPositionId(pos.id);
     try {
-      const res = await fetch(`/api/earn/positions/${encodeURIComponent(pos.id)}/auto-compound`, {
+      const res = await apiFetch(`/api/earn/positions/${encodeURIComponent(pos.id)}/auto-compound`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -492,7 +493,7 @@ export const EarnView: React.FC<Props> = ({
       }
 
       const [res] = await Promise.all([
-        fetch(`/api/earn/positions/${encodeURIComponent(activePos.id)}/redeem`, {
+        apiFetch(`/api/earn/positions/${encodeURIComponent(activePos.id)}/redeem`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

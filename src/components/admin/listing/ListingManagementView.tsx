@@ -50,7 +50,7 @@ import { ConfirmationDialog } from '../../ui/ConfirmationDialog.js';
 import { StatusBadge } from '../../ui/StatusBadge.js';
 import { useToast } from '../../ui/Toast.js';
 import { formatQuotePrice, parseDecimalToUnits, formatUnitsToDecimal } from '../../../lib/formatters.js';
-import { safeFetchJson, runConcurrentTasks } from '../../../lib/safeFetch.js';
+import { safeFetchJson, runConcurrentTasks, apiFetch } from '../../../lib/safeFetch.js';
 import { formatCountdownCompact } from '../../trading/MarketCountdownOverlay.js';
 
 function toLocalDateTimeInput(ts: number): string {
@@ -173,11 +173,11 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
 
   const [eligibleAccounts, setEligibleAccounts] = useState<any[]>([]);
 
-  const getAuthHeaders = () => {
+  const getAuthHeaders = (): Record<string, string> => {
     const token = localStorage.getItem('dimonex_auth_token');
     return {
       'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     };
   };
 
@@ -256,7 +256,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
     }
     setIsSubmittingSchedule(true);
     try {
-      const res = await fetch(`/api/admin/listings/${scheduleTargetListing.id}/schedule`, {
+      const res = await apiFetch(`/api/admin/listings/${scheduleTargetListing.id}/schedule`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ scheduledAt: parsedTs })
@@ -277,7 +277,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
   const handleCancelSchedule = async (id: string) => {
     setIsSubmittingSchedule(true);
     try {
-      const res = await fetch(`/api/admin/listings/${id}/unschedule`, {
+      const res = await apiFetch(`/api/admin/listings/${id}/unschedule`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ reason: 'Jadwal listing dibatalkan oleh admin' })
@@ -344,7 +344,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
         payload.maxOrderSize = tokenEditForm.maxOrderSize;
       }
 
-      const res = await fetch('/api/admin/pairs/update-config', {
+      const res = await apiFetch('/api/admin/pairs/update-config', {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify(payload)
@@ -419,7 +419,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
   // Submit Draft to Review
   const handleSubmitForReview = async (listingId: string) => {
     try {
-      const res = await fetch(`/api/admin/listings/${listingId}/submit`, {
+      const res = await apiFetch(`/api/admin/listings/${listingId}/submit`, {
         method: 'POST',
         headers: getAuthHeaders()
       });
@@ -441,7 +441,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
     }
     setIsSubmittingReview(true);
     try {
-      const res = await fetch(`/api/admin/listings/${selectedListing.id}/approve`, {
+      const res = await apiFetch(`/api/admin/listings/${selectedListing.id}/approve`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ reason: reviewReason })
@@ -468,7 +468,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
     }
     setIsSubmittingReview(true);
     try {
-      const res = await fetch(`/api/admin/listings/${selectedListing.id}/reject`, {
+      const res = await apiFetch(`/api/admin/listings/${selectedListing.id}/reject`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ reason: reviewReason })
@@ -491,7 +491,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
     setIsActivating(true);
     try {
       const idempotencyKey = `ui-act-${listingId}-${Date.now()}`;
-      const res = await fetch(`/api/admin/listings/${listingId}/activate`, {
+      const res = await apiFetch(`/api/admin/listings/${listingId}/activate`, {
         method: 'POST',
         headers: {
           ...getAuthHeaders(),
@@ -529,7 +529,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
     setIsConfirmSubmitting(true);
     try {
       const endpoint = confirmDialog.mode === 'SUSPEND' ? 'suspend' : 'resume';
-      const res = await fetch(`/api/admin/listings/${confirmDialog.listingId}/${endpoint}`, {
+      const res = await apiFetch(`/api/admin/listings/${confirmDialog.listingId}/${endpoint}`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ reason })
@@ -558,7 +558,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
   // Reconcile Engine Readiness
   const handleReconcile = async (listingId: string) => {
     try {
-      const res = await fetch(`/api/admin/listings/${listingId}/reconcile`, {
+      const res = await apiFetch(`/api/admin/listings/${listingId}/reconcile`, {
         headers: getAuthHeaders()
       });
       const data = await res.json();
@@ -578,7 +578,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
   // Toggle Deposit Status
   const handleToggleDeposit = async (listingId: string, currentEnabled: boolean) => {
     try {
-      const res = await fetch(`/api/admin/listings/${listingId}/toggle-deposit`, {
+      const res = await apiFetch(`/api/admin/listings/${listingId}/toggle-deposit`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ enabled: !currentEnabled })
@@ -595,7 +595,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
   // Toggle Withdrawal Status
   const handleToggleWithdraw = async (listingId: string, currentEnabled: boolean) => {
     try {
-      const res = await fetch(`/api/admin/listings/${listingId}/toggle-withdraw`, {
+      const res = await apiFetch(`/api/admin/listings/${listingId}/toggle-withdraw`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ enabled: !currentEnabled })
@@ -624,7 +624,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
 
       // 1. If creating brand new asset first
       if (wizardData.isNewAsset) {
-        const createAssetRes = await fetch('/api/admin/listings/assets', {
+        const createAssetRes = await apiFetch('/api/admin/listings/assets', {
           method: 'POST',
           headers: getAuthHeaders(),
           body: JSON.stringify({
@@ -652,7 +652,7 @@ export const ListingManagementView: React.FC<Props> = ({ currentUser, onRefreshM
           : { id: 'ast-idr-0000-0000-000000000001' });
 
       // 3. Create Listing Request
-      const createListingRes = await fetch('/api/admin/listings', {
+      const createListingRes = await apiFetch('/api/admin/listings', {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({

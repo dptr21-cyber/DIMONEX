@@ -35,6 +35,7 @@ import {
 import { formatQuotePrice, formatDateTime } from '../../../lib/formatters.js';
 import { Button } from '../../ui/Button.js';
 import { StatusBadge } from '../../ui/StatusBadge.js';
+import { apiFetch } from '../../../lib/safeFetch.js';
 
 interface Props {
   strategies: ModularStrategyMetadata[];
@@ -217,7 +218,7 @@ export const BacktestingLab: React.FC<Props> = ({
   const fetchHistory = async () => {
     if (!isAuthenticated) return;
     try {
-      const res = await fetch('/api/modular-bots/backtest/history', {
+      const res = await apiFetch('/api/modular-bots/backtest/history', {
         headers: { Authorization: `Bearer ${localStorage.getItem('dimonex_auth_token') || localStorage.getItem('dimonex_token') || ''}` },
       });
       if (res.ok) {
@@ -271,7 +272,7 @@ export const BacktestingLab: React.FC<Props> = ({
             ]
           : undefined;
 
-      const res = await fetch('/api/modular-bots/backtest', {
+      const res = await apiFetch('/api/modular-bots/backtest', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

@@ -12,6 +12,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import * as d3 from 'd3';
 import { Play, Pause, RefreshCw } from 'lucide-react';
 import { safeFetchJson, runSingleFlight } from '../../lib/safeFetch.js';
+import { resolveMmWsUrl } from '../../lib/envConfig.js';
 import {
   TradingPairItem,
   EngineTelemetrySnapshot,
@@ -122,6 +123,8 @@ export const HftEngineTelemetrySection: React.FC<Props> = ({
     [windowSeconds, pairFilter]
   );
 
+  const [wsLiveActive, setWsLiveActive] = useState<boolean>(false);
+
   useEffect(() => {
     fetchTelemetry(true);
     return () => {
@@ -130,11 +133,72 @@ export const HftEngineTelemetrySection: React.FC<Props> = ({
   }, [fetchTelemetry]);
 
   useEffect(() => {
-    if (!isStreaming) return;
+    if (!isStreaming) {
+      setWsLiveActive(false);
+      return;
+    }
+
+    const canUseDefaultWs = windowSeconds === 60 && pairFilter === 'ALL';
+    let ws: WebSocket | null = null;
+    let isDisposed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connectMmWs = () => {
+      if (isDisposed || !canUseDefaultWs) {
+        setWsLiveActive(false);
+        return;
+      }
+      const wsUrl = resolveMmWsUrl();
+      if (!wsUrl) return;
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.onopen = () => {
+          if (isDisposed || !ws || ws.readyState !== WebSocket.OPEN) return;
+          const token = localStorage.getItem('dimonex_auth_token');
+          if (token) {
+            ws.send(JSON.stringify({ action: 'auth', token }));
+          }
+          ws.send(JSON.stringify({ action: 'subscribe', channel: 'telemetry' }));
+        };
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg.type === 'auth_ok' && ws?.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ action: 'subscribe', channel: 'telemetry' }));
+            } else if (msg.type === 'telemetry' && msg.data?.summary) {
+              setWsLiveActive(true);
+              setSnapshot(msg.data);
+              setLastUpdated(Date.now());
+              setIsLoading(false);
+            }
+          } catch {}
+        };
+        ws.onerror = () => {
+          setWsLiveActive(false);
+        };
+        ws.onclose = () => {
+          setWsLiveActive(false);
+          if (!isDisposed && isStreaming && canUseDefaultWs) {
+            reconnectTimer = setTimeout(connectMmWs, 3000);
+          }
+        };
+      } catch {
+        setWsLiveActive(false);
+      }
+    };
+
+    if (canUseDefaultWs) {
+      connectMmWs();
+    } else {
+      setWsLiveActive(false);
+    }
+
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (canUseDefaultWs && ws?.readyState === WebSocket.OPEN) return;
       fetchTelemetry(false);
-    }, 1500);
+    }, 2000);
+
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         fetchTelemetry(false);
@@ -142,10 +206,14 @@ export const HftEngineTelemetrySection: React.FC<Props> = ({
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
+      isDisposed = true;
+      setWsLiveActive(false);
       clearInterval(timer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      ws?.close();
     };
-  }, [isStreaming, fetchTelemetry]);
+  }, [isStreaming, windowSeconds, pairFilter, fetchTelemetry]);
 
   const formatIDR = (val: number): string => {
     return new Intl.NumberFormat('id-ID', {
@@ -719,7 +787,11 @@ export const HftEngineTelemetrySection: React.FC<Props> = ({
                 className={`w-1.5 h-1.5 rounded-full ${isStreaming ? 'bg-[#35B887] animate-pulse' : 'bg-[#71818B]'}`}
                 aria-hidden="true"
               />
-              {isStreaming ? 'Live Stream (1.5s)' : 'Stream Paused'}
+              {isStreaming
+                ? wsLiveActive
+                  ? 'Live WS (/ws/mm/v1)'
+                  : 'Live Poll (2s)'
+                : 'Stream Paused'}
             </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums">{summary.activeBotsCount} Active Bots</span>

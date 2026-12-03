@@ -10,7 +10,7 @@
  */
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { runSingleFlight } from '../../lib/safeFetch.js';
+import { apiFetch, runSingleFlight } from '../../lib/safeFetch.js';
 import {
   Activity,
   AlertTriangle,
@@ -175,7 +175,7 @@ export const VolumeExecutionV2Panel: React.FC<Props> = ({
     return runSingleFlight('volume-v2:list', async () => {
       setIsLoading(true);
       try {
-        const res = await fetch('/api/bot/volume-v2/list', {
+        const res = await apiFetch('/api/bot/volume-v2/list', {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok) {
@@ -215,7 +215,7 @@ export const VolumeExecutionV2Panel: React.FC<Props> = ({
     setFeedback(null);
     setIsDeploying(true);
     try {
-      const res = await fetch('/api/bot/volume-v2/deploy', {
+      const res = await apiFetch('/api/bot/volume-v2/deploy', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -275,7 +275,7 @@ export const VolumeExecutionV2Panel: React.FC<Props> = ({
         action === 'reconcile'
           ? `/api/bot/volume-v2/${botId}/reconcile`
           : `/api/bot/volume-v2/${action}`;
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -301,7 +301,7 @@ export const VolumeExecutionV2Panel: React.FC<Props> = ({
       return;
     }
     try {
-      const res = await fetch('/api/bot/volume-v2/emergency-stop-all', {
+      const res = await apiFetch('/api/bot/volume-v2/emergency-stop-all', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });

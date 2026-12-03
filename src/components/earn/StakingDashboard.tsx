@@ -30,6 +30,7 @@ import {
 import { Button } from '../ui/Button.js';
 import { AssetIcon } from '../ui/AssetIcon.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 import {
   EarnPositionItem,
   EarnSummaryResponse,
@@ -109,7 +110,7 @@ export const StakingDashboard: React.FC<StakingDashboardProps> = ({
     try {
       const token = localStorage.getItem('dimonex_auth_token');
       if (user && token) {
-        const res = await fetch('/api/earn/summary', {
+        const res = await apiFetch('/api/earn/summary', {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok) {
@@ -121,7 +122,7 @@ export const StakingDashboard: React.FC<StakingDashboardProps> = ({
         }
       }
 
-      const pubRes = await fetch('/api/earn/vaults');
+      const pubRes = await apiFetch('/api/earn/vaults');
       if (!pubRes.ok) {
         const err = await pubRes.json().catch(() => ({}));
         throw new Error(err.error || 'Failed to fetch staking vaults');

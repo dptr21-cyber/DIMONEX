@@ -39,6 +39,7 @@ import { playThresholdSound } from '../../lib/thresholdAudio.js';
 import { Button } from '../ui/Button.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
 import { useToast } from '../ui/Toast.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 
 interface Props {
   environment: Environment;
@@ -159,7 +160,7 @@ export const PriceThresholdSection: React.FC<Props> = ({
 
     setSubmitting(true);
     try {
-      const res = await fetch('/api/mm/thresholds', {
+      const res = await apiFetch('/api/mm/thresholds', {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({
@@ -194,7 +195,7 @@ export const PriceThresholdSection: React.FC<Props> = ({
 
   const handleToggleTrigger = async (t: PriceThresholdTrigger, patch: Record<string, any>) => {
     try {
-      const res = await fetch(`/api/mm/thresholds/${t.id}`, {
+      const res = await apiFetch(`/api/mm/thresholds/${t.id}`, {
         method: 'PUT',
         headers: getAuthHeaders(),
         body: JSON.stringify(patch),
@@ -213,7 +214,7 @@ export const PriceThresholdSection: React.FC<Props> = ({
 
   const handleDeleteTrigger = async (id: string) => {
     try {
-      const res = await fetch(`/api/mm/thresholds/${id}`, {
+      const res = await apiFetch(`/api/mm/thresholds/${id}`, {
         method: 'DELETE',
         headers: getAuthHeaders(),
       });
@@ -234,7 +235,7 @@ export const PriceThresholdSection: React.FC<Props> = ({
       if (t.soundEnabled && !soundMuted) {
         playThresholdSound(t.soundTone);
       }
-      const res = await fetch(`/api/mm/thresholds/${t.id}/test`, {
+      const res = await apiFetch(`/api/mm/thresholds/${t.id}/test`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ executeBotAdjustment: t.action !== 'NONE' }),

@@ -52,6 +52,8 @@ import {
 import { TradingPairItem, TradeItem, CandleItem, OrderItem, UserProfile } from '../../types/index.js';
 import { isWebSocketSupported, reportWebSocketSuccess, reportWebSocketFailure } from '../../utils/wsHelper.js';
 import { safeBigInt } from '../../lib/formatters.js';
+import { apiFetch } from '../../lib/safeFetch.js';
+import { resolveCoreWsUrl } from '../../lib/envConfig.js';
 import {
   Timeframe,
   ChartHoverInfo,
@@ -416,7 +418,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
       prefSaveTimerRef.current = setTimeout(() => {
         const token = localStorage.getItem('dimonex_auth_token');
         if (!token) return;
-        fetch('/api/auth/preferences', {
+        apiFetch('/api/auth/preferences', {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
@@ -450,7 +452,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
 
     const token = localStorage.getItem('dimonex_auth_token');
     if (user && token) {
-      fetch(`/api/trading/chart-drawings/${pair.id}`, {
+      apiFetch(`/api/trading/chart-drawings/${pair.id}`, {
         headers: { Authorization: `Bearer ${token}` },
       })
         .then(r => (r.ok ? r.json() : null))
@@ -486,7 +488,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
       if (user && token) {
         if (drawingsSaveTimerRef.current) clearTimeout(drawingsSaveTimerRef.current);
         drawingsSaveTimerRef.current = setTimeout(() => {
-          fetch(`/api/trading/chart-drawings/${pair.id}`, {
+          apiFetch(`/api/trading/chart-drawings/${pair.id}`, {
             method: 'PUT',
             headers: {
               'Content-Type': 'application/json',
@@ -510,7 +512,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
       } catch {}
       const token = localStorage.getItem('dimonex_auth_token');
       if (user && token) {
-        fetch(`/api/trading/chart-drawings/${pair.id}`, {
+        apiFetch(`/api/trading/chart-drawings/${pair.id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ drawings: previous }),
@@ -1302,7 +1304,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
     }
 
     try {
-      const res = await fetch(`/api/trading/candles/${pair.id}?timeframe=${timeframe}&limit=250`);
+      const res = await apiFetch(`/api/trading/candles/${pair.id}?timeframe=${timeframe}&limit=250`);
       if (!res.ok) return;
       let data: CandleItem[] = await res.json();
       if (isDisposedRef.current || reqId !== loadRequestIdRef.current) return;
@@ -1376,7 +1378,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
     try {
       const interval = TF_SECONDS[timeframe] || 900;
       const beforeSec = oldest.time - interval;
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/trading/candles/${pair.id}?timeframe=${timeframe}&before=${beforeSec}&limit=200`
       );
       if (!res.ok || isDisposedRef.current) return;
@@ -1432,7 +1434,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
     try {
       const interval = TF_SECONDS[timeframe] || 900;
       const fromSec = Math.max(0, lastBarRef.current.time - interval * 3);
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/trading/candles/${pair.id}?timeframe=${timeframe}&from=${fromSec}&limit=200`
       );
       if (!res.ok || isDisposedRef.current) return;
@@ -1755,7 +1757,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
     const token = localStorage.getItem('dimonex_auth_token');
     if (!token) return;
     let active = true;
-    fetch(`/api/trading/my-trades/${pair.id}`, {
+    apiFetch(`/api/trading/my-trades/${pair.id}`, {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then(r => (r.ok ? r.json() : null))
@@ -1785,7 +1787,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
       setPriceAlerts([]);
       return;
     }
-    fetch(`/api/trading/price-alerts/${pair.id}`, {
+    apiFetch(`/api/trading/price-alerts/${pair.id}`, {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then(r => (r.ok ? r.json() : []))
@@ -1996,8 +1998,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
     const connectWs = () => {
       if (isDisposed || isDisposedRef.current) return;
       try {
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const wsUrl = `${protocol}//${window.location.host}/ws`;
+        const wsUrl = resolveCoreWsUrl();
         ws = new WebSocket(wsUrl);
 
         ws.onopen = () => {
@@ -2079,7 +2080,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
     }
     const rawUnits = BigInt(Math.round(num * 10 ** quoteDec)).toString();
     try {
-      const res = await fetch('/api/trading/price-alerts', {
+      const res = await apiFetch('/api/trading/price-alerts', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2108,7 +2109,7 @@ export const DimonexChart: React.FC<DimonexChartProps> = ({
     const token = localStorage.getItem('dimonex_auth_token');
     if (!token) return;
     try {
-      const res = await fetch(`/api/trading/price-alerts/${alertId}`, {
+      const res = await apiFetch(`/api/trading/price-alerts/${alertId}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });

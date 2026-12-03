@@ -22,6 +22,7 @@ import {
 } from '../db/types.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { marketWsService } from '../websocket/MarketDataWs.js';
+import { mmReadModelPublisher } from './MmReadModelPublisher.js';
 import { botWorkerManager } from './BotWorkerManager.js';
 import { SmartHftLadderBotExecutor } from './bots/SmartHftLadderBot.js';
 import { DepthLiquidityBotExecutor } from './bots/DepthLiquidityBot.js';
@@ -379,6 +380,7 @@ class PriceThresholdService {
       type: 'price_threshold_triggered',
       event,
     });
+    void mmReadModelPublisher.publishThresholdEvent(event);
   }
 
   private resolveTargetBots(trigger: PriceThresholdTrigger): BotInstance[] {
@@ -566,6 +568,7 @@ class PriceThresholdService {
       bot.updatedAt = Date.now();
       db.botInstances.set(bot.id, bot);
       marketWsService.broadcastBotUpdate(bot);
+      void mmReadModelPublisher.publishBotUpdate(bot);
     }
 
     if (adjustedCount === 0) {

@@ -19,6 +19,7 @@ import {
 import { Button } from '../ui/Button.js';
 import { Input } from '../ui/Input.js';
 import { useToast } from '../ui/Toast.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 
 interface Props {
   pair: TradingPairItem;
@@ -290,7 +291,7 @@ export const OrderPlacementForm: React.FC<Props> = ({
 
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/trading/order', {
+      const res = await apiFetch('/api/trading/order', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

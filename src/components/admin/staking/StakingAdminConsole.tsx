@@ -9,7 +9,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { safeFetchJson, runConcurrentTasks } from '../../../lib/safeFetch.js';
+import { apiFetch, safeFetchJson, runConcurrentTasks } from '../../../lib/safeFetch.js';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -252,7 +252,7 @@ export const StakingAdminConsole: React.FC<Props> = ({ onNotify, onAuditRefresh 
     setActionBusy(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/treasury-fees/sweep', {
+      const res = await apiFetch('/api/admin/treasury-fees/sweep', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       });
@@ -362,7 +362,7 @@ export const StakingAdminConsole: React.FC<Props> = ({ onNotify, onAuditRefresh 
     setActionBusy(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/earn/settle-yield', {
+      const res = await apiFetch('/api/admin/earn/settle-yield', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ forceCycle }),
@@ -385,7 +385,7 @@ export const StakingAdminConsole: React.FC<Props> = ({ onNotify, onAuditRefresh 
     setActionBusy(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/earn/pools/update', {
+      const res = await apiFetch('/api/admin/earn/pools/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ vaultId: vault.id, status: nextStatus }),
@@ -425,7 +425,7 @@ export const StakingAdminConsole: React.FC<Props> = ({ onNotify, onAuditRefresh 
     setActionBusy(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/admin/earn/pools/update', {
+      const res = await apiFetch('/api/admin/earn/pools/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({
@@ -462,7 +462,7 @@ export const StakingAdminConsole: React.FC<Props> = ({ onNotify, onAuditRefresh 
     try {
       const token = localStorage.getItem('dimonex_auth_token');
       const dur = createForm.type === 'FLEXIBLE' ? 0 : Math.max(1, parseInt(createForm.durationDays, 10) || 30);
-      const res = await fetch('/api/admin/earn/pools', {
+      const res = await apiFetch('/api/admin/earn/pools', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({
@@ -501,7 +501,7 @@ export const StakingAdminConsole: React.FC<Props> = ({ onNotify, onAuditRefresh 
     setActionBusy(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch(`/api/admin/earn/positions/${unlockTarget.id}/unlock`, {
+      const res = await apiFetch(`/api/admin/earn/positions/${unlockTarget.id}/unlock`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ reason: unlockReason.trim() || 'Operational compliance unlock' }),
@@ -564,7 +564,7 @@ export const StakingAdminConsole: React.FC<Props> = ({ onNotify, onAuditRefresh 
         return;
       }
 
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method,
         headers: {
           'Content-Type': 'application/json',

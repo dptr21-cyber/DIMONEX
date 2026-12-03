@@ -36,27 +36,33 @@ dimonex/
 │   └── go.mod
 ├── deployments/                     # Docker, Nginx, & PostgreSQL Migrations
 │   ├── docker-compose.yml           # Legacy Go/NATS experimental stack
-│   ├── nginx/dimonex.conf           # Template Nginx reverse proxy & WebSocket (/ws)
+│   ├── nginx/dimonex.conf           # Template Nginx single-domain (legacy)
+│   ├── nginx/dimonex-multi-domain.conf # Template Nginx multi-domain (Landing, Exchange, Console, API)
 │   └── migrations/                  # 001..005 (Go) & 006_dimonex_nodejs_pg_schema.sql (Node.js prod)
 ├── docs/                            # Dokumentasi Arsitektur, ECS, & Migrasi DB
+│   ├── ARCHITECTURE_SPLIT.md        # Arsitektur 3 frontend + 2 backend PM2 (`dimonex-exchange` & `dimonex-mm-api`)
 │   ├── DEPLOYMENT_ECS.md            # Panduan deploy Alibaba Cloud ECS 8 GB RAM
 │   └── DATABASE_MIGRATION_PLAN.md   # Rencana migrasi zero-loss JSON -> PostgreSQL 16
+├── apps/                            # Entry HTML terpisah (landing, exchange, console)
 ├── docker-compose.yml               # Stack produksi Node.js + PostgreSQL 16 + Redis 7 (8 GB ECS)
-├── ecosystem.config.cjs             # Konfigurasi PM2 single-writer fork mode
+├── ecosystem.config.cjs             # Konfigurasi PM2 (`dimonex-exchange` fork + `dimonex-mm-api`)
 ├── openapi/                         # Spesifikasi OpenAPI 3.1
 │   └── dimonex-api.yaml
-├── server/                          # Live full-stack execution engine (Node/Express/TS)
+├── server/                          # Execution engine (Core) & MM API control plane
 │   ├── engine/                      # In-memory PriceLevel/Doubly-Linked OrderBook & MatchingEngine
 │   ├── ledger/                      # Double-Entry Ledger & PrecisionMath (BigInt)
-│   ├── db/                          # In-memory engine + PostgreSQL UNNEST write-behind & Redis
+│   ├── db/                          # In-memory engine + PostgreSQL UNNEST write-behind, mmReadPg, & Redis
 │   ├── scripts/                     # exportJsonState, migrateJsonToPostgres, verifyPostgresIntegrity
-│   ├── routes/                      # Auth, KYC, Trading, Wallet, API Keys, Admin, Risk, Metrics
-│   ├── websocket/                   # Authenticated & sequenced L2 depth + trade streaming
+│   ├── routes/                      # Auth, KYC, Trading, Wallet, API Keys, Admin, MM v1, Risk, Metrics
+│   ├── websocket/                   # Core MarketDataWs (`/ws`) & MM Console Ws (`/ws/mm/v1`)
+│   ├── serverApp.ts                 # Core Engine entrypoint (`server.js`, port 3000)
+│   ├── mmApiServer.ts               # Standalone MM API entrypoint (`mm-api.js`, port 3001)
 │   └── tests/                       # Acceptance, security/integrity, & engine benchmark suites
 ├── src/                             # Frontend UI (React 19 + Tailwind + Lightweight Charts)
-│   ├── components/                  # Chart, OrderBook, Trades, Form, Wallet, KYC, Security, Admin
+│   ├── apps/                        # Root apps terpisah: `landing/`, `exchange/`, `console/`
+│   ├── components/                  # Chart, OrderBook, Trades, Form, Wallet, KYC, MM Console, Admin
 │   ├── types/                       # Shared domain types & kamus bilingual (ID / EN)
-│   └── App.tsx                      # Master application view router
+│   └── main.tsx                     # Dispatcher dev mode (port 3000) & isolated multi-app builds
 ├── RUNBOOK_INSIDEN.md               # SOP tanggap darurat dan audit keuangan
 └── server.ts                        # Dev server entrypoint (port 3000)
 ```
@@ -132,9 +138,9 @@ npm run dev
 ```
 Aplikasi berjalan pada `http://localhost:3000` (Frontend + API + WebSocket `/ws`).
 
-Untuk build production & verifikasi database/keamanan:
+Untuk build production multi-domain (`server.js`, `mm-api.js`, `dist/landing`, `dist/exchange`, `dist/console`) & verifikasi database/keamanan:
 ```bash
-npm run build
+npm run build:all
 npx tsx server/tests/run_tests.ts
 npx tsx server/tests/test_security_and_integrity.ts
 npx tsx server/tests/benchmark_matching_engine.ts
@@ -151,8 +157,10 @@ npm run db:verify   # Audit otomatis double-entry, negative lock check, & parita
 
 ## 🚀 Panduan Deployment & Migrasi Database
 
+* **Arsitektur Multi-Domain & Dual-Backend (`dimonex.fun`, `app.dimonex.fun`, `console.dimonex.fun`, `api.dimonex.fun`):**
+  * Lihat **[docs/ARCHITECTURE_SPLIT.md](./docs/ARCHITECTURE_SPLIT.md)** untuk detail pemisahan 3 frontend, proses PM2 `dimonex-exchange` (:3000) + `dimonex-mm-api` (:3001), serta SSO lintas-subdomain.
 * **Alibaba Cloud ECS (8 GB RAM) + PostgreSQL 16 + Redis 7 (Direkomendasikan untuk Production):**
-  * Lihat **[docs/DEPLOYMENT_ECS.md](./docs/DEPLOYMENT_ECS.md)** untuk setup Docker Postgres/Redis, PM2 single-writer (`ecosystem.config.cjs`), Nginx (`/deployments/nginx/dimonex.conf`), & prosedur update kode GitHub yang aman.
+  * Lihat **[docs/DEPLOYMENT_ECS.md](./docs/DEPLOYMENT_ECS.md)** untuk setup Docker Postgres/Redis, PM2 (`ecosystem.config.cjs`), Nginx multi-domain (`/deployments/nginx/dimonex-multi-domain.conf`), & prosedur update kode GitHub yang aman.
   * Lihat **[docs/DATABASE_MIGRATION_PLAN.md](./docs/DATABASE_MIGRATION_PLAN.md)** untuk rencana migrasi lengkap JSON ke PostgreSQL, skema `006_dimonex_nodejs_pg_schema.sql`, serta verifikasi integritas finansial otomatis.
 * **AWS EC2 Deployment Guide:** Lihat **[DEPLOY_EC2.md](./DEPLOY_EC2.md)**.
 * **Vercel Serverless (Hanya Preview / Terbatas):** Lihat **[DEPLOY_VERCEL.md](./DEPLOY_VERCEL.md)**.

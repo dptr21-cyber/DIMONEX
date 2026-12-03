@@ -14,7 +14,7 @@
  */
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { safeFetchJson, runSingleFlight } from '../../lib/safeFetch.js';
+import { apiFetch, safeFetchJson, runSingleFlight } from '../../lib/safeFetch.js';
 import {
   ShieldCheck,
   AlertTriangle,
@@ -109,21 +109,7 @@ export const AdvancedMarketMakerSection: React.FC<Props> = ({
   }, [bots, selectedBotId]);
 
   const ensureAuthToken = async (): Promise<string> => {
-    const token = localStorage.getItem('dimonex_auth_token');
-    if (token) return token;
-    try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'mm@dimonex.id', password: 'MarketMaker2026!' }),
-      });
-      const data = await res.json();
-      if (data.token) {
-        localStorage.setItem('dimonex_auth_token', data.token);
-        return data.token;
-      }
-    } catch {}
-    return '';
+    return localStorage.getItem('dimonex_auth_token') || '';
   };
 
   const getAuthHeaders = async () => {
@@ -138,7 +124,7 @@ export const AdvancedMarketMakerSection: React.FC<Props> = ({
     try {
       setIsLoading(true);
       const headers = await getAuthHeaders();
-      const res = await fetch('/api/mm/advanced-bot/list', { headers });
+      const res = await apiFetch('/api/mm/advanced-bot/list', { headers });
       const data = await res.json();
       if (data.success && Array.isArray(data.bots)) {
         setBots(data.bots);
@@ -273,7 +259,7 @@ export const AdvancedMarketMakerSection: React.FC<Props> = ({
       setIsSaving(true);
       setFeedback(null);
       const headers = await getAuthHeaders();
-      const res = await fetch('/api/mm/advanced-bot/create', {
+      const res = await apiFetch('/api/mm/advanced-bot/create', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -328,7 +314,7 @@ export const AdvancedMarketMakerSection: React.FC<Props> = ({
       setIsSaving(true);
       setFeedback(null);
       const headers = await getAuthHeaders();
-      const res = await fetch(`/api/mm/advanced-bot/${selectedBotId}/update`, {
+      const res = await apiFetch(`/api/mm/advanced-bot/${selectedBotId}/update`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -380,7 +366,7 @@ export const AdvancedMarketMakerSection: React.FC<Props> = ({
       setIsSaving(true);
       setFeedback(null);
       const headers = await getAuthHeaders();
-      const res = await fetch(`/api/mm/advanced-bot/${selectedBotId}/${action}`, {
+      const res = await apiFetch(`/api/mm/advanced-bot/${selectedBotId}/${action}`, {
         method: 'POST',
         headers,
       });

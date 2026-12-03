@@ -12,6 +12,7 @@ import { formatCrypto, formatDateTime, safeBigInt, formatQuotePrice } from '../.
 import { SearchInput } from '../ui/Controls.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
 import { useToast } from '../ui/Toast.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 
 interface Props {
   openOrders: OrderItem[];
@@ -61,7 +62,7 @@ export const UserOrdersTable: React.FC<Props> = ({
     setIsCancellingAllBots(true);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/bot/cancel-all', {
+      const res = await apiFetch('/api/bot/cancel-all', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

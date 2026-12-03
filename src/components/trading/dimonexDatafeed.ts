@@ -31,6 +31,8 @@ import {
   SubscribeBarsCallback
 } from './chartTypes.js';
 import { isWebSocketSupported, reportWebSocketSuccess, reportWebSocketFailure } from '../../utils/wsHelper.js';
+import { apiFetch } from '../../lib/safeFetch.js';
+import { resolveCoreWsUrl } from '../../lib/envConfig.js';
 
 // Configuration constants
 export const SUPPORTED_RESOLUTIONS: ResolutionString[] = [
@@ -128,8 +130,7 @@ export class DimonexDatafeed implements IBasicDataFeed {
   private initWebSocket() {
     if (typeof window === 'undefined' || !isWebSocketSupported()) return;
     try {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws`;
+      const wsUrl = resolveCoreWsUrl();
       this.ws = new WebSocket(wsUrl);
 
       this.ws.onopen = () => {
@@ -265,7 +266,7 @@ export class DimonexDatafeed implements IBasicDataFeed {
     _symbolType: string,
     onResultReadyCallback: SearchSymbolsCallback
   ): void {
-    fetch(`/api/trading/search?query=${encodeURIComponent(userInput || '')}`)
+    apiFetch(`/api/trading/search?query=${encodeURIComponent(userInput || '')}`)
       .then(res => res.json())
       .then(data => {
         if (Array.isArray(data)) {
@@ -284,7 +285,7 @@ export class DimonexDatafeed implements IBasicDataFeed {
     onResolveErrorCallback: ErrorCallback
   ): void {
     const pairId = parseSymbolPairId(symbolName);
-    fetch(`/api/trading/symbols?symbol=${encodeURIComponent(pairId)}`)
+    apiFetch(`/api/trading/symbols?symbol=${encodeURIComponent(pairId)}`)
       .then(res => {
         if (!res.ok) throw new Error(`Symbol resolution failed: ${res.statusText}`);
         return res.json();
@@ -333,7 +334,7 @@ export class DimonexDatafeed implements IBasicDataFeed {
 
     const url = `/api/trading/candles/${pairId}?resolution=${encodeURIComponent(resolution)}&from=${from}&to=${to}&countback=${countBack || 300}`;
 
-    fetch(url)
+    apiFetch(url)
       .then(res => {
         if (!res.ok) throw new Error(`HTTP Error ${res.status}`);
         return res.json();
@@ -421,7 +422,7 @@ export class DimonexDatafeed implements IBasicDataFeed {
 
   // 7. getServerTime
   getServerTime(callback: (serverTime: number) => void): void {
-    fetch('/api/trading/time')
+    apiFetch('/api/trading/time')
       .then(res => res.text())
       .then(txt => {
         const timeSec = parseInt(txt, 10);

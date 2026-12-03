@@ -22,6 +22,7 @@ import { Modal } from '../ui/Modal.js';
 import { Button } from '../ui/Button.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
 import { useToast } from '../ui/Toast.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 
 interface CurrencyDiagnostic {
   currency: string;
@@ -101,7 +102,7 @@ export const BalanceDiagnosticModal: React.FC<Props> = ({
 
     try {
       setIsLoading(true);
-      const res = await fetch('/api/wallet/diagnostics', {
+      const res = await apiFetch('/api/wallet/diagnostics', {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok) {
@@ -127,7 +128,7 @@ export const BalanceDiagnosticModal: React.FC<Props> = ({
 
     try {
       setIsReconciling(true);
-      const res = await fetch('/api/wallet/diagnostics/reconcile', {
+      const res = await apiFetch('/api/wallet/diagnostics/reconcile', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

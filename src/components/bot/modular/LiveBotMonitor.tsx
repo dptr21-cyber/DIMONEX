@@ -25,6 +25,7 @@ import { Button } from '../../ui/Button.js';
 import { StatusBadge } from '../../ui/StatusBadge.js';
 import { SegmentedTabs } from '../../ui/Tabs.js';
 import { Modal } from '../../ui/Modal.js';
+import { apiFetch } from '../../../lib/safeFetch.js';
 
 interface Props {
   bot: ModularBotInstance;
@@ -58,7 +59,7 @@ export const LiveBotMonitor: React.FC<Props> = ({ bot, pairs, onRefresh }) => {
     setErrorMsg(null);
     setActionLoading(endpoint);
     try {
-      const res = await fetch(`/api/modular-bots/${bot.id}${endpoint}`, {
+      const res = await apiFetch(`/api/modular-bots/${bot.id}${endpoint}`, {
         method,
         headers: {
           'Content-Type': 'application/json',

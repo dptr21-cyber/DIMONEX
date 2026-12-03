@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <script>
+      (function() {
+        function isExtensionCrash(msg, src, err) {
+          var str = (msg || '') + ' ' + (src || '') + ' ' + (err && (err.message || err.stack) || '');
+          return (
+            str.indexOf('chrome-extension://') !== -1 ||
+            str.indexOf('moz-extension://') !== -1 ||
+            str.indexOf('inpage.js') !== -1 ||
+            str.indexOf('Failed to connect to MetaMask') !== -1 ||
+            str.indexOf('nkbihfbeogaeaoehlefnkodbefgpgknn') !== -1
+          );
+        }
+        window.addEventListener('error', function(event) {
+          var msg = event.message || (event.error && event.error.message);
+          var src = event.filename || (event.error && event.error.stack);
+          if (isExtensionCrash(msg, src, event.error)) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return true;
+          }
+        }, true);
+        window.addEventListener('unhandledrejection', function(event) {
+          var reason = event.reason;
+          var msg = reason && (reason.message || (typeof reason === 'string' ? reason : ''));
+          var stack = reason && reason.stack;
+          if (isExtensionCrash(msg, stack, reason)) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return true;
+          }
+        }, true);
+      })();
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="/assets/aistudio/logo-icon_16e0113c.png" />
+    <link rel="apple-touch-icon" href="/assets/aistudio/logo-icon_16e0113c.png" />
+    <title>DIMONEX — Institutional Crypto Exchange IDR & USDT</title>
+    <meta name="description" content="Precision in Every Trade. Institutional cryptocurrency exchange for Indonesian Rupiah (IDR) and USDT markets backed by a zero-float BigInt double-entry ledger." />
+    <meta property="og:title" content="DIMONEX — Institutional Crypto Exchange IDR & USDT" />
+    <meta property="og:description" content="Precision in Every Trade. Real-time order books, FIFO matching engine, and institutional custody." />
+    <meta property="og:image" content="/assets/aistudio/banner_116d9a8f.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-[#090D12] text-[#E4EBEF] antialiased selection:bg-[#8DA5B1]/30 selection:text-[#E4EBEF]">
+    <div id="root"></div>
+    <script type="module" src="../../src/apps/landing/main.tsx"></script>
+  </body>
+</html>

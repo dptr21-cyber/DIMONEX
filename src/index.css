@@ -1,4 +1,6 @@
 @import "tailwindcss";
+@source ".";
+@source "../apps";
 
 @theme {
   --font-sans: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;

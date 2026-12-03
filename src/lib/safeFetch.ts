@@ -7,6 +7,8 @@
  * when endpoints return HTML (such as SPA fallbacks or 404 pages).
  */
 
+import { resolveApiUrl } from './envConfig.js';
+
 export interface SafeFetchResult<T> {
   ok: boolean;
   status: number;
@@ -18,6 +20,14 @@ export interface SafeFetchResult<T> {
 export interface SafeFetchOptions {
   retries?: number;
   retryDelayMs?: number;
+}
+
+export function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const resolvedInput = typeof input === 'string' ? resolveApiUrl(input) : input;
+  return fetch(resolvedInput, {
+    credentials: 'include',
+    ...init,
+  });
 }
 
 function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promise<void> {
@@ -45,6 +55,7 @@ export async function safeFetchJson<T = any>(
 ): Promise<SafeFetchResult<T>> {
   const maxRetries = Math.max(0, options?.retries ?? 0);
   const retryDelayMs = Math.max(50, options?.retryDelayMs ?? 250);
+  const resolvedInput = typeof input === 'string' ? resolveApiUrl(input) : input;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (init?.signal?.aborted) {
@@ -52,7 +63,10 @@ export async function safeFetchJson<T = any>(
     }
 
     try {
-      const res = await fetch(input, init);
+      const res = await fetch(resolvedInput, {
+        credentials: 'include',
+        ...init,
+      });
       const contentType = res.headers.get('content-type') || '';
       const isJson = contentType.includes('application/json');
 

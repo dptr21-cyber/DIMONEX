@@ -10,13 +10,14 @@ DIMONEX uses a **single-writer in-memory Matching Engine** (`OrderBook` + `BigIn
 
 | Component | Configuration | Memory Allocation (8 GB Host) |
 | :--- | :--- | :--- |
-| **Linux OS + Nginx + Docker Daemon** | Base OS, systemd, reverse proxy | ~600 MB |
+| **Linux OS + Nginx + Docker Daemon** | Base OS, systemd, multi-domain static hosting & reverse proxy | ~600 MB |
 | **PostgreSQL 16 (`dimonex-postgres`)** | `shared_buffers=1GB`, `effective_cache_size=3GB`, `work_mem=16MB`, `maintenance_work_mem=256MB`, `wal_buffers=16MB`, `synchronous_commit=on` | ~1.5 – 2.0 GB |
 | **Redis 7 (`dimonex-redis`)** | `--appendonly yes`, `--maxmemory 1024mb`, `--maxmemory-policy allkeys-lru` | ~1.0 GB max |
-| **DIMONEX Engine (`dimonex-exchange`)** | Single-writer `fork` mode (`instances: 1`), `--max-old-space-size=4096` (PM2) or `3072` (Docker app) | ~1.5 – 3.5 GB |
-| **OS Page Cache & Burst Headroom** | File cache, backups, builds | ~1.5 GB |
+| **DIMONEX Core (`dimonex-exchange`, `:3000`)** | Single-writer `fork` mode (`instances: 1`), `--max-old-space-size=4096` (PM2) or `3072` (Docker app) | ~1.5 – 3.5 GB |
+| **DIMONEX MM API (`dimonex-mm-api`, `:3001`)** | Standalone MM REST `/api/mm/v1/*` & WS `/ws/mm/v1`, `fork` mode (`instances: 1`), `--max-old-space-size=1024` | ~150 – 400 MB |
+| **OS Page Cache & Burst Headroom** | File cache, backups, builds | ~1.2 GB |
 
-> **CRITICAL RULE**: **NEVER** run `pm2 start ... -i max` or `exec_mode: 'cluster'` (`instances > 1`). Multiple Node.js processes cannot share the in-memory `OrderBook` and will cause order book split-brain and balance corruption.
+> **CRITICAL RULE**: **NEVER** run `dimonex-exchange` with `pm2 start ... -i max` or `exec_mode: 'cluster'` (`instances > 1`). Multiple Node.js processes cannot share the in-memory `OrderBook` and will cause order book split-brain and balance corruption. For independent MM Console restarts without interrupting matching, restart only `dimonex-mm-api`. (See [ARCHITECTURE_SPLIT.md](./ARCHITECTURE_SPLIT.md).)
 
 ---
 
@@ -38,6 +39,22 @@ PORT=3000
 # Mandatory cryptographic secrets (>= 32 chars)
 SESSION_SECRET=<openssl rand -hex 32>
 API_KEY_ENCRYPTION_KEY=<openssl rand -hex 32>
+INTERNAL_IPC_SECRET=<openssl rand -hex 32>
+
+# Multi-domain SSO & Dual-Process Backend
+CORS_ALLOWED_ORIGINS="https://dimonex.fun,https://www.dimonex.fun,https://app.dimonex.fun,https://console.dimonex.fun"
+COOKIE_DOMAIN=".dimonex.fun"
+MM_API_PORT=3001
+CORE_INTERNAL_URL="http://127.0.0.1:3000"
+
+# Frontend build-time target URLs (baked into dist/landing, dist/exchange, dist/console)
+VITE_API_BASE_URL="https://api.dimonex.fun"
+VITE_MM_API_BASE_URL="https://api.dimonex.fun"
+VITE_WS_CORE_URL="wss://api.dimonex.fun/ws"
+VITE_WS_MM_URL="wss://api.dimonex.fun/ws/mm/v1"
+VITE_LANDING_URL="https://dimonex.fun"
+VITE_EXCHANGE_URL="https://app.dimonex.fun"
+VITE_CONSOLE_URL="https://console.dimonex.fun"
 
 # Production safety controls
 ALLOW_SIMULATED_DEPOSITS=false
@@ -82,15 +99,15 @@ docker compose ps
 npm run db:export
 npm run db:verify -- --json-only
 
-# 3. Quiesce any running app, migrate JSON -> PostgreSQL, and verify 1:1 parity
-pm2 stop dimonex-exchange 2>/dev/null || true
+# 3. Quiesce running processes, migrate JSON -> PostgreSQL, and verify 1:1 parity
+pm2 stop dimonex-exchange dimonex-mm-api 2>/dev/null || true
 npm run db:migrate
 npm run db:verify
 
-# 4. Install dependencies, build bundle (`dist/` + `server.js`), and start PM2
+# 4. Install dependencies, build all targets (`server.js`, `mm-api.js`, `dist/{landing,exchange,console}`), and start PM2
 npm ci
-npm run build
-pm2 delete dimonex-exchange 2>/dev/null || true
+npm run build:all
+pm2 delete dimonex-exchange dimonex-mm-api 2>/dev/null || true
 pm2 start ecosystem.config.cjs --env production
 pm2 save
 pm2 startup
@@ -108,25 +125,27 @@ docker compose ps
 
 ---
 
-## 4. Nginx Reverse Proxy & SSL Configuration
+## 4. Nginx Multi-Domain Reverse Proxy & SSL Configuration
 
-Copy the repository template from `deployments/nginx/dimonex.conf`:
+Copy the multi-domain blueprint from `deployments/nginx/dimonex-multi-domain.conf` (serves `dimonex.fun` -> `dist/landing`, `app.dimonex.fun` -> `dist/exchange`, `console.dimonex.fun` -> `dist/console`, and `api.dimonex.fun` -> `:3000` Core + `:3001` MM API):
 
 ```bash
-sudo cp /var/www/dimonex/DIMONEX/deployments/nginx/dimonex.conf /etc/nginx/sites-available/dimonex.conf
-# Edit server_name in /etc/nginx/sites-available/dimonex.conf to your domain (e.g. exchange.yourdomain.com)
+sudo cp /var/www/dimonex/DIMONEX/deployments/nginx/dimonex-multi-domain.conf /etc/nginx/sites-available/dimonex.conf
+# Verify server_name and SSL certificate blocks match your domains
 sudo ln -sf /etc/nginx/sites-available/dimonex.conf /etc/nginx/sites-enabled/dimonex.conf
 sudo rm -f /etc/nginx/sites-enabled/default
 sudo nginx -t && sudo systemctl reload nginx
 
-# Issue TLS certificate (requires DNS A record pointing to ECS Public IP)
-sudo certbot --nginx -d exchange.yourdomain.com
+# Issue TLS certificates for all 4 domains (requires DNS A records pointing to ECS Public IP)
+sudo certbot --nginx -d dimonex.fun -d www.dimonex.fun -d app.dimonex.fun -d console.dimonex.fun -d api.dimonex.fun
 ```
 
-Key Nginx settings included in `deployments/nginx/dimonex.conf`:
-- `/ws`: `proxy_http_version 1.1`, `Upgrade`/`Connection` headers, `proxy_buffering off`, 3600s timeouts.
-- `/metrics`: restricted to `127.0.0.1` / `::1` so internal telemetry is not exposed publicly.
-- `client_max_body_size 10m` and gzip compression.
+Key Nginx settings included in `deployments/nginx/dimonex-multi-domain.conf`:
+- `/ws` -> Core Engine (`127.0.0.1:3000`) and `/ws/mm/v1` -> MM API (`127.0.0.1:3001`) with `proxy_http_version 1.1`, `Upgrade`/`Connection` headers, and 3600s timeouts.
+- `/api/mm/*` and `/api/bot/mm/*` -> MM API (`127.0.0.1:3001`); all other `/api/*` -> Core Engine (`127.0.0.1:3000`).
+- `/internal/` and `/metrics` -> blocked (`403 Forbidden`) from public traffic.
+
+*(For legacy single-domain deployments, `deployments/nginx/dimonex.conf` remains available.)*
 
 ---
 
@@ -147,14 +166,16 @@ git fetch origin
 git status
 git pull --ff-only origin main   # If local uncommitted changes exist in server/data, stash or commit carefully; never overwrite server/data/
 
-# 3. Install dependencies, type-check, build, verify DB integrity, and reload PM2
+# 3. Install dependencies, type-check, build all targets, verify DB integrity, and reload PM2
 npm ci
 npm run lint
-npm run build
+npm run build:all
 npm run db:verify
 pm2 reload ecosystem.config.cjs --env production --update-env
-pm2 logs dimonex-exchange --lines 50
+pm2 logs --lines 50
 ```
+
+> **Zero-Downtime MM Console Updates:** If a change only affects `server/routes/mmV1.ts`, `server/websocket/MmConsoleWs.ts`, or frontend bundles (`dist/{landing,exchange,console}`), you can run `npm run build:frontends && npm run build:mm-api && pm2 reload dimonex-mm-api --update-env` without restarting `dimonex-exchange`.
 
 ---
 
@@ -162,14 +183,18 @@ pm2 logs dimonex-exchange --lines 50
 
 ### Health & Observability Endpoints
 ```bash
-# Full runtime, invariant, PostgreSQL, Redis & WebSocket summary
+# Core Engine health, invariants, PostgreSQL, Redis & WebSocket summary
 curl -fsS http://127.0.0.1:3000/health | jq .
+
+# Standalone MM API health & WebSocket summary
+curl -fsS http://127.0.0.1:3001/health | jq .
 
 # Double-entry invariant audit
 curl -fsS http://127.0.0.1:3000/api/ledger/verify-invariants | jq .
 
 # Prometheus metrics (OPS, TPS, matching p50/p95/p99, event-loop delay p95/p99, RSS/heap, PG queue depth)
 curl -fsS http://127.0.0.1:3000/metrics
+curl -fsS http://127.0.0.1:3001/metrics
 ```
 
 ### Automated Daily PostgreSQL Backups (`pg_dump`)

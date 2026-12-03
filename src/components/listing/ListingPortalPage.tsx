@@ -31,7 +31,7 @@ import { useToast } from '../ui/Toast.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
 import { AssetIcon } from '../ui/AssetIcon.js';
 import { SearchInput } from '../ui/Controls.js';
-import { safeFetchJson } from '../../lib/safeFetch.js';
+import { apiFetch, safeFetchJson } from '../../lib/safeFetch.js';
 
 const RECENT_LISTING_APPS_KEY = 'dimonex_recent_listing_apps';
 
@@ -117,7 +117,7 @@ export const ListingPortalPage: React.FC<Props> = ({
   const loadPublicAssets = async () => {
     setIsLoadingAssets(true);
     try {
-      const res = await fetch('/api/listing/public-list');
+      const res = await apiFetch('/api/listing/public-list');
       if (res.ok) {
         const json = await res.json();
         if (json.assets) {

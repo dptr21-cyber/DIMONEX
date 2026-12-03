@@ -18,6 +18,7 @@ import { Input } from '../ui/Input.js';
 import { CopyButton } from '../ui/Controls.js';
 import { ConfirmationDialog } from '../ui/ConfirmationDialog.js';
 import { useToast } from '../ui/Toast.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 
 interface Props {
   user: UserProfile | null;
@@ -56,7 +57,7 @@ export const SecurityView: React.FC<Props> = ({ user, onUserUpdated, onOpenAuthM
   const loadApiKeys = async () => {
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/api-keys/list', {
+      const res = await apiFetch('/api/api-keys/list', {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
@@ -69,7 +70,7 @@ export const SecurityView: React.FC<Props> = ({ user, onUserUpdated, onOpenAuthM
   const loadSessions = async () => {
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/auth/sessions', {
+      const res = await apiFetch('/api/auth/sessions', {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
@@ -84,7 +85,7 @@ export const SecurityView: React.FC<Props> = ({ user, onUserUpdated, onOpenAuthM
     setTotpMessage(null);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/auth/2fa/generate', {
+      const res = await apiFetch('/api/auth/2fa/generate', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` }
       });
@@ -104,7 +105,7 @@ export const SecurityView: React.FC<Props> = ({ user, onUserUpdated, onOpenAuthM
     setTotpMessage(null);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/auth/2fa/enable', {
+      const res = await apiFetch('/api/auth/2fa/enable', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -131,7 +132,7 @@ export const SecurityView: React.FC<Props> = ({ user, onUserUpdated, onOpenAuthM
     if (!code) return;
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/auth/2fa/disable', {
+      const res = await apiFetch('/api/auth/2fa/disable', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -157,7 +158,7 @@ export const SecurityView: React.FC<Props> = ({ user, onUserUpdated, onOpenAuthM
     setKeyError(null);
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      const res = await fetch('/api/api-keys/create', {
+      const res = await apiFetch('/api/api-keys/create', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -186,7 +187,7 @@ export const SecurityView: React.FC<Props> = ({ user, onUserUpdated, onOpenAuthM
     if (!revokeKeyId) return;
     try {
       const token = localStorage.getItem('dimonex_auth_token');
-      await fetch('/api/api-keys/revoke', {
+      await apiFetch('/api/api-keys/revoke', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

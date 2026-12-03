@@ -34,7 +34,8 @@ import {
   formatQuotePrice,
 } from '../../lib/formatters.js';
 import { BalanceDiagnosticModal } from '../wallet/BalanceDiagnosticModal.js';
-import { runSingleFlight } from '../../lib/safeFetch.js';
+import { apiFetch, runSingleFlight } from '../../lib/safeFetch.js';
+import { resolveCoreWsUrl } from '../../lib/envConfig.js';
 import {
   isWebSocketSupported,
   reportWebSocketSuccess,
@@ -179,7 +180,7 @@ export const TradingBotsView: React.FC<Props> = ({
     return runSingleFlight('trading-bots:list', async () => {
       try {
         setIsLoadingBots(true);
-        const res = await fetch('/api/bot/list', {
+        const res = await apiFetch('/api/bot/list', {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok) {
@@ -208,8 +209,7 @@ export const TradingBotsView: React.FC<Props> = ({
         return;
       }
       try {
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const wsUrl = `${protocol}//${window.location.host}/ws`;
+        const wsUrl = resolveCoreWsUrl();
         ws = new WebSocket(wsUrl);
 
         ws.onopen = () => {
@@ -360,7 +360,7 @@ export const TradingBotsView: React.FC<Props> = ({
         };
       }
 
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -397,7 +397,7 @@ export const TradingBotsView: React.FC<Props> = ({
 
     setStoppingId(botId);
     try {
-      const res = await fetch('/api/bot/stop', {
+      const res = await apiFetch('/api/bot/stop', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -432,7 +432,7 @@ export const TradingBotsView: React.FC<Props> = ({
     if (!token) return;
 
     try {
-      const res = await fetch('/api/bot/cancel-all', {
+      const res = await apiFetch('/api/bot/cancel-all', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

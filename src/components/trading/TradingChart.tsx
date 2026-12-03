@@ -10,6 +10,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { LayoutGrid, Eye, EyeOff, SlidersHorizontal, RotateCcw, X } from 'lucide-react';
 import { TradingPairItem, TradeItem, OrderItem, UserProfile } from '../../types/index.js';
 import { formatQuotePrice, formatPairVolume } from '../../lib/formatters.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 import {
   ChartMode,
   ChartSeriesType,
@@ -164,7 +165,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     let isMounted = true;
     const fetchRefPrice = async () => {
       try {
-        const res = await fetch(`/api/trading/reference-price/${pair.id}`);
+        const res = await apiFetch(`/api/trading/reference-price/${pair.id}`);
         if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
           const data = await res.json();
           if (isMounted) setRefPriceData(data);

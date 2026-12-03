@@ -42,6 +42,7 @@ import {
   safeBigInt,
 } from '../../lib/formatters.js';
 import { Button } from '../ui/Button.js';
+import { apiFetch } from '../../lib/safeFetch.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
 import { AssetIcon } from '../ui/AssetIcon.js';
 import { useToast } from '../ui/Toast.js';
@@ -162,7 +163,7 @@ export const FuturesTerminal: React.FC<FuturesTerminalProps> = ({
 
   const fetchMarkets = useCallback(async () => {
     try {
-      const res = await fetch('/api/futures/markets');
+      const res = await apiFetch('/api/futures/markets');
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.markets)) {
@@ -181,7 +182,7 @@ export const FuturesTerminal: React.FC<FuturesTerminalProps> = ({
       return;
     }
     try {
-      const res = await fetch('/api/futures/state', { headers: getAuthHeaders() });
+      const res = await apiFetch('/api/futures/state', { headers: getAuthHeaders() });
       if (res.ok) {
         const data = await res.json();
         setPositions(Array.isArray(data.positions) ? data.positions : []);
@@ -327,7 +328,7 @@ export const FuturesTerminal: React.FC<FuturesTerminalProps> = ({
 
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/futures/order', {
+      const res = await apiFetch('/api/futures/order', {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({
@@ -373,7 +374,7 @@ export const FuturesTerminal: React.FC<FuturesTerminalProps> = ({
   const handleClosePosition = async (positionId: string) => {
     setBusyId(positionId);
     try {
-      const res = await fetch(`/api/futures/position/${positionId}/close`, {
+      const res = await apiFetch(`/api/futures/position/${positionId}/close`, {
         method: 'POST',
         headers: getAuthHeaders(),
       });
@@ -398,7 +399,7 @@ export const FuturesTerminal: React.FC<FuturesTerminalProps> = ({
   const handleCancelOrder = async (orderId: string) => {
     setBusyId(orderId);
     try {
-      const res = await fetch(`/api/futures/order/${orderId}`, {
+      const res = await apiFetch(`/api/futures/order/${orderId}`, {
         method: 'DELETE',
         headers: getAuthHeaders(),
       });

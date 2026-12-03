@@ -25,6 +25,7 @@ class RedisCacheManager {
   private enabled = false;
   private connected = false;
   private lastError: string | null = null;
+  private lastSubscriberError: string | null = null;
 
   private memCache: Map<string, MemoryCacheEntry> = new Map();
   private memRateLimits: Map<string, MemoryRateEntry> = new Map();
@@ -51,7 +52,12 @@ class RedisCacheManager {
       maxRetriesPerRequest: 1,
       connectTimeout: 3000,
       enableReadyCheck: true,
-      retryStrategy: (times: number) => Math.min(times * 500, 5000),
+      retryStrategy: (times: number) => {
+        if (this.lastError && /ENOTFOUND|EAI_AGAIN/i.test(this.lastError)) {
+          return Math.min(times * 5000, 60_000);
+        }
+        return Math.min(times * 500, 15_000);
+      },
     };
 
     try {
@@ -71,6 +77,9 @@ class RedisCacheManager {
         this.connected = true;
         this.lastError = null;
         console.log('[DIMONEX Redis] Terhubung & siap (cache + rate-limit + idempotency aktif).');
+        if (this.pubsubHandlers.size > 0) {
+          this.ensureSubscriber();
+        }
       });
 
       this.client.on('close', () => {
@@ -79,9 +88,10 @@ class RedisCacheManager {
 
       this.client.on('error', (err: Error) => {
         this.connected = false;
-        if (this.lastError !== err.message) {
-          this.lastError = err.message;
-          console.warn('[DIMONEX Redis] Koneksi terganggu, menggunakan fallback memori sementara:', err.message);
+        const msg = err?.message || 'Redis connection unavailable';
+        if (this.lastError !== msg) {
+          this.lastError = msg;
+          console.log('[DIMONEX Redis] Mode fallback memori aktif (Redis tidak terjangkau:', msg + ')');
         }
       });
     } catch (err: any) {
@@ -257,11 +267,131 @@ class RedisCacheManager {
     return true;
   }
 
+  public async setFlagWithTtl(key: string, value: string, ttlMs: number): Promise<void> {
+    const safeTtl = Math.max(1000, Math.round(ttlMs));
+    this.memCache.set(key, { value, expiresAt: Date.now() + safeTtl });
+    if (this.client && this.connected) {
+      try {
+        await this.client.set(key, value, 'PX', safeTtl);
+      } catch {}
+    }
+  }
+
+  public async hasKey(key: string): Promise<boolean> {
+    const now = Date.now();
+    const local = this.memCache.get(key);
+    if (local) {
+      if (local.expiresAt > now) return true;
+      this.memCache.delete(key);
+    }
+    if (this.client && this.connected) {
+      try {
+        const exists = await this.client.exists(key);
+        return exists === 1;
+      } catch {}
+    }
+    return false;
+  }
+
+  // Dedicated Redis Pub/Sub support for Core -> MM API real-time streaming
+  private subscriber: Redis | null = null;
+  private pubsubHandlers: Map<string, Set<(message: string) => void>> = new Map();
+
+  private ensureSubscriber(): Redis | null {
+    // Only spin up a dedicated Pub/Sub connection once primary Redis is verified ready.
+    // When Redis is unreachable (e.g. ENOTFOUND in standalone preview), in-process fallback handles Pub/Sub cleanly.
+    if (!this.client || !this.enabled || !this.connected) return null;
+    if (this.subscriber) return this.subscriber;
+    try {
+      this.subscriber = this.client.duplicate();
+      this.subscriber.on('error', (err: Error) => {
+        const msg = err?.message || 'Redis PubSub unavailable';
+        if (this.lastSubscriberError !== msg) {
+          this.lastSubscriberError = msg;
+          console.log('[DIMONEX Redis PubSub] Subscriber fallback aktif:', msg);
+        }
+      });
+      this.subscriber.on('message', (channel: string, message: string) => {
+        const handlers = this.pubsubHandlers.get(channel);
+        if (!handlers) return;
+        for (const fn of handlers) {
+          try {
+            fn(message);
+          } catch {}
+        }
+      });
+      this.subscriber.on('ready', () => {
+        this.lastSubscriberError = null;
+        if (!this.subscriber) return;
+        for (const ch of this.pubsubHandlers.keys()) {
+          this.subscriber.subscribe(ch).catch(() => {});
+        }
+      });
+    } catch {
+      this.subscriber = null;
+    }
+    return this.subscriber;
+  }
+
+  public async publish(channel: string, payload: unknown): Promise<void> {
+    const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    // Always notify local in-process subscribers when Redis is not connected (single-process / preview mode)
+    const localHandlers = this.pubsubHandlers.get(channel);
+    if (localHandlers && (!this.client || !this.connected)) {
+      for (const fn of localHandlers) {
+        try {
+          fn(serialized);
+        } catch {}
+      }
+    }
+    if (this.client && this.connected) {
+      try {
+        await this.client.publish(channel, serialized);
+      } catch {}
+    }
+  }
+
+  public subscribe(channel: string, handler: (message: string) => void): () => void {
+    let set = this.pubsubHandlers.get(channel);
+    const isNewChannel = !set;
+    if (!set) {
+      set = new Set();
+      this.pubsubHandlers.set(channel, set);
+    }
+    set.add(handler);
+
+    const sub = this.ensureSubscriber();
+    if (sub && isNewChannel && sub.status === 'ready') {
+      sub.subscribe(channel).catch(() => {});
+    }
+
+    return () => {
+      const current = this.pubsubHandlers.get(channel);
+      if (!current) return;
+      current.delete(handler);
+      if (current.size === 0) {
+        this.pubsubHandlers.delete(channel);
+        if (this.subscriber && this.subscriber.status === 'ready') {
+          this.subscriber.unsubscribe(channel).catch(() => {});
+        }
+      }
+    };
+  }
+
   public async shutdown(): Promise<void> {
     if (this.cleanupTimer) {
       clearInterval(this.cleanupTimer);
       this.cleanupTimer = null;
     }
+    if (this.subscriber) {
+      try {
+        await this.subscriber.quit();
+      } catch {
+        try { this.subscriber.disconnect(); } catch {}
+      }
+      this.subscriber = null;
+    }
+    this.pubsubHandlers.clear();
     if (this.client) {
       try {
         await this.client.quit();
