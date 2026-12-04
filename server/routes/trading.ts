@@ -116,6 +116,8 @@ tradingRouter.get('/pairs', async (_req, res) => {
 
     return {
       ...pair,
+      priceDecimals: pair.priceDecimals,
+      tickSize: market?.tickSize || pair.tickSize || (pair.quoteCurrency === 'IDR' ? '100' : '1'),
       baseName: baseAsset?.name || pair.baseCurrency,
       baseLogoUrl: baseAsset?.logoUrl || '',
       quoteLogoUrl: quoteAsset?.logoUrl || '',
@@ -147,7 +149,11 @@ tradingRouter.get('/pairs', async (_req, res) => {
 tradingRouter.get('/ticker/:pairId', (req, res) => {
   const pair = db.tradingPairs.get(req.params.pairId);
   if (!pair) return res.status(404).json({ error: 'Pair tidak ditemukan' });
-  res.json(pair);
+  const market = db.markets.get(pair.id);
+  res.json({
+    ...pair,
+    tickSize: market?.tickSize || pair.tickSize || (pair.quoteCurrency === 'IDR' ? '100' : '1'),
+  });
 });
 
 // Get L2 Order Book Depth

@@ -1489,9 +1489,9 @@ class DatabaseStore {
     }
 
     // Inspect all pairs to avoid integer overflow / restrictive limits on tokens with high decimals
-    // and ensure all USDT-quoted pairs strictly enforce 6 quote decimals (1 USDT = 1,000,000 units)
+    // and heal legacy 8-decimal BTC-USDT/ETH-USDT seeds without clamping custom high-precision pairs (up to 18 decimals)
     for (const [pairId, pair] of this.tradingPairs.entries()) {
-      if (pair.quoteCurrency === 'USDT' && pair.quoteDecimals !== 6) {
+      if (pair.quoteCurrency === 'USDT' && pair.quoteDecimals === 8 && (pair.id === 'BTC-USDT' || pair.id === 'ETH-USDT')) {
         pair.quoteDecimals = 6;
       }
       const dec = pair.baseDecimals || 8;
@@ -1805,9 +1805,18 @@ class DatabaseStore {
       }
     }
 
-    // Keep recent ledger entries (last 2,000) to avoid unbounded memory growth
+    // Keep recent ledger entries (last ~2,000) without splitting any journalId across the prune boundary
     if (this.ledgerEntries.length > 2500) {
-      this.ledgerEntries = this.ledgerEntries.slice(-2000);
+      const cutIdx = this.ledgerEntries.length - 2000;
+      const droppedJournalIds = new Set<string>();
+      for (let i = 0; i < cutIdx; i++) {
+        if (this.ledgerEntries[i]?.journalId) {
+          droppedJournalIds.add(this.ledgerEntries[i].journalId);
+        }
+      }
+      this.ledgerEntries = this.ledgerEntries
+        .slice(cutIdx)
+        .filter((e) => !droppedJournalIds.has(e.journalId));
     }
 
     // Remove expired sessions continuously
@@ -2440,7 +2449,7 @@ class DatabaseStore {
     // 3. Ensure Markets Map matches Trading Pairs
     const idrAsset = defaultAssets[0];
     for (const pair of this.tradingPairs.values()) {
-      if (pair.quoteCurrency === 'USDT' && pair.quoteDecimals !== 6) {
+      if (pair.quoteCurrency === 'USDT' && pair.quoteDecimals === 8 && (pair.id === 'BTC-USDT' || pair.id === 'ETH-USDT')) {
         pair.quoteDecimals = 6;
       }
       if (!this.markets.has(pair.id)) {

@@ -9,7 +9,8 @@
 import React, { useRef, useEffect, useState, useMemo } from 'react';
 import * as d3 from 'd3';
 import { TradingPairItem } from '../../types/index.js';
-import { safeBigInt, formatQuotePrice } from '../../lib/formatters.js';
+import { safeBigInt } from '../../lib/formatters.js';
+import { formatExactPrice } from '../../lib/orderBookPrecision.js';
 import { ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
 
 interface Props {
@@ -56,7 +57,14 @@ export const D3DepthChart: React.FC<Props> = ({
   const quoteScale = 10 ** Math.max(0, quoteDecimals);
 
   const formatPrice = (priceUnitsStr: string) => {
-    return formatQuotePrice(priceUnitsStr, pair.quoteCurrency, quoteDecimals, true);
+    return formatExactPrice(priceUnitsStr, {
+      internalDecimals: quoteDecimals,
+      targetDecimals: quoteDecimals > 8 ? quoteDecimals : Math.min(quoteDecimals, 2),
+      isIDR: isQuoteIDR,
+      includeCurrency: true,
+      currencySymbol: pair.quoteCurrency,
+      preserveSignificantDigits: true,
+    });
   };
 
   const { bidPoints, askPoints, totalBidVol, totalAskVol, midPriceNum } = useMemo(() => {
@@ -300,7 +308,7 @@ export const D3DepthChart: React.FC<Props> = ({
           if (val >= 1000) return `$${(val / 1000).toFixed(1)}k`;
           if (val >= 1) return `$${val.toFixed(2)}`;
           if (val >= 0.01) return `$${val.toFixed(4)}`;
-          if (val > 0) return `$${val.toPrecision(3)}`;
+          if (val > 0) return `$${val.toFixed(Math.min(18, Math.max(4, Math.ceil(-Math.log10(val)) + 2))).replace(/0+$/, '')}`;
           return '$0';
         }
         if (val >= 1000000000) return `${(val / 1000000000).toFixed(1)}M`;

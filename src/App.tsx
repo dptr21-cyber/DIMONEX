@@ -42,8 +42,9 @@ import { AssetIcon } from './components/ui/AssetIcon.js';
 import { PercentageChange } from './components/ui/PriceDisplay.js';
 import { StatusBadge } from './components/ui/StatusBadge.js';
 import { SegmentedTabs } from './components/ui/Tabs.js';
-import { TradingPairItem, TradeItem, OrderItem, UserProfile, UserBalance, AppLanguage, SpotLayoutPreset } from './types/index.js';
+import { TradingPairItem, TradeItem, OrderItem, UserProfile, UserBalance, AppLanguage, SpotLayoutPreset, OrderBookDisplayPrecision } from './types/index.js';
 import { formatCrypto, formatQuotePrice, formatPairVolume, safeBigInt, formatUnitsToDecimal } from './lib/formatters.js';
+import { normalizeDisplayPrecision } from './lib/orderBookPrecision.js';
 import { safeFetchJson, runSingleFlight, apiFetch } from './lib/safeFetch.js';
 import { resolveCoreWsUrl, getCrossAppUrls } from './lib/envConfig.js';
 import { loadAssetRegistry, hydrateAssetRegistryFromList } from './lib/assetRegistry.js';
@@ -104,8 +105,14 @@ function AppContent() {
   // Order book sub-view mode (Book vs Depth D3) on trading terminal
   const [orderBookTab, setOrderBookTab] = useState<'BOOK' | 'DEPTH'>('BOOK');
 
-  // Spot Trading Workspace Layout Preferences (persisted per-user in DB + localStorage cache)
-  const readLocalSpotPrefs = (userId?: string): { spotLayout: SpotLayoutPreset; hideRecentTradesInChartFocus: boolean } => {
+  // Spot Trading Workspace & Order Book Preferences (persisted per-user in DB + localStorage cache)
+  const readLocalSpotPrefs = (
+    userId?: string
+  ): {
+    spotLayout: SpotLayoutPreset;
+    hideRecentTradesInChartFocus: boolean;
+    orderBookDisplayPrecision: OrderBookDisplayPrecision;
+  } => {
     try {
       const key = `dimonex_spot_prefs_${userId || 'guest'}`;
       const raw = localStorage.getItem(key);
@@ -118,25 +125,46 @@ function AppContent() {
               typeof parsed.hideRecentTradesInChartFocus === 'boolean'
                 ? parsed.hideRecentTradesInChartFocus
                 : true,
+            orderBookDisplayPrecision: normalizeDisplayPrecision(
+              parsed.orderBookDisplayPrecision ?? localStorage.getItem('dimonex_orderbook_display_precision')
+            ),
           };
         }
       }
     } catch {}
-    return { spotLayout: 'CLASSIC', hideRecentTradesInChartFocus: true };
+    return {
+      spotLayout: 'CLASSIC',
+      hideRecentTradesInChartFocus: true,
+      orderBookDisplayPrecision: normalizeDisplayPrecision(
+        localStorage.getItem('dimonex_orderbook_display_precision')
+      ),
+    };
   };
 
   const writeLocalSpotPrefs = (
-    prefs: { spotLayout: SpotLayoutPreset; hideRecentTradesInChartFocus: boolean },
+    prefs: {
+      spotLayout: SpotLayoutPreset;
+      hideRecentTradesInChartFocus: boolean;
+      orderBookDisplayPrecision?: OrderBookDisplayPrecision;
+    },
     userId?: string
   ) => {
     try {
-      localStorage.setItem(`dimonex_spot_prefs_${userId || 'guest'}`, JSON.stringify(prefs));
+      const normalizedPrecision = normalizeDisplayPrecision(prefs.orderBookDisplayPrecision);
+      localStorage.setItem(
+        `dimonex_spot_prefs_${userId || 'guest'}`,
+        JSON.stringify({ ...prefs, orderBookDisplayPrecision: normalizedPrecision })
+      );
+      localStorage.setItem('dimonex_orderbook_display_precision', String(normalizedPrecision));
     } catch {}
   };
 
   const [spotLayout, setSpotLayout] = useState<SpotLayoutPreset>(() => readLocalSpotPrefs().spotLayout);
   const [hideRecentTradesInChartFocus, setHideRecentTradesInChartFocus] = useState<boolean>(
     () => readLocalSpotPrefs().hideRecentTradesInChartFocus
+  );
+  const [orderBookDisplayPrecision, setOrderBookDisplayPrecision] = useState<OrderBookDisplayPrecision>(
+    () => readLocalSpotPrefs().orderBookDisplayPrecision
   );
   const [isSpotPreferencesOpen, setIsSpotPreferencesOpen] = useState(false);
   const [isSavingSpotPreferences, setIsSavingSpotPreferences] = useState(false);
@@ -252,10 +280,18 @@ function AppContent() {
           typeof data.user?.preferences?.hideRecentTradesInChartFocus === 'boolean'
             ? data.user.preferences.hideRecentTradesInChartFocus
             : true;
+        const restoredOrderBookPrecision = normalizeDisplayPrecision(
+          data.user?.preferences?.orderBookDisplayPrecision
+        );
         setSpotLayout(restoredLayout);
         setHideRecentTradesInChartFocus(restoredHideTrades);
+        setOrderBookDisplayPrecision(restoredOrderBookPrecision);
         writeLocalSpotPrefs(
-          { spotLayout: restoredLayout, hideRecentTradesInChartFocus: restoredHideTrades },
+          {
+            spotLayout: restoredLayout,
+            hideRecentTradesInChartFocus: restoredHideTrades,
+            orderBookDisplayPrecision: restoredOrderBookPrecision,
+          },
           data.user.id
         );
         refreshBalances();
@@ -283,6 +319,7 @@ function AppContent() {
     const guestPrefs = readLocalSpotPrefs();
     setSpotLayout(guestPrefs.spotLayout);
     setHideRecentTradesInChartFocus(guestPrefs.hideRecentTradesInChartFocus);
+    setOrderBookDisplayPrecision(guestPrefs.orderBookDisplayPrecision);
   };
 
   const adjustBalanceEntry = useCallback((b: UserBalance, deltaAvail: bigint, deltaLocked: bigint): UserBalance => {
@@ -429,12 +466,16 @@ function AppContent() {
           typeof serverPrefs?.hideRecentTradesInChartFocus === 'boolean'
             ? serverPrefs.hideRecentTradesInChartFocus
             : true;
+        const restoredOrderBookPrecision = normalizeDisplayPrecision(
+          serverPrefs?.orderBookDisplayPrecision
+        );
 
         const restoredUser: UserProfile = {
           ...data.user,
           preferences: {
             spotLayout: restoredLayout,
             hideRecentTradesInChartFocus: restoredHideTrades,
+            orderBookDisplayPrecision: restoredOrderBookPrecision,
             updatedAt: serverPrefs?.updatedAt,
           },
           kycStatus: data.kyc?.status || 'approved',
@@ -445,8 +486,13 @@ function AppContent() {
         setUser(restoredUser);
         setSpotLayout(restoredLayout);
         setHideRecentTradesInChartFocus(restoredHideTrades);
+        setOrderBookDisplayPrecision(restoredOrderBookPrecision);
         writeLocalSpotPrefs(
-          { spotLayout: restoredLayout, hideRecentTradesInChartFocus: restoredHideTrades },
+          {
+            spotLayout: restoredLayout,
+            hideRecentTradesInChartFocus: restoredHideTrades,
+            orderBookDisplayPrecision: restoredOrderBookPrecision,
+          },
           data.user.id
         );
         refreshBalances();
@@ -460,6 +506,7 @@ function AppContent() {
         const guestPrefs = readLocalSpotPrefs();
         setSpotLayout(guestPrefs.spotLayout);
         setHideRecentTradesInChartFocus(guestPrefs.hideRecentTradesInChartFocus);
+        setOrderBookDisplayPrecision(guestPrefs.orderBookDisplayPrecision);
       }
     } catch (e) {}
   }, [refreshBalances, refreshUserOrders, refreshUnreadNotifications]);
@@ -709,7 +756,11 @@ function AppContent() {
     setSpotLayout(nextLayout);
     setHideRecentTradesInChartFocus(nextHideRecentTrades);
     writeLocalSpotPrefs(
-      { spotLayout: nextLayout, hideRecentTradesInChartFocus: nextHideRecentTrades },
+      {
+        spotLayout: nextLayout,
+        hideRecentTradesInChartFocus: nextHideRecentTrades,
+        orderBookDisplayPrecision,
+      },
       user?.id
     );
 
@@ -728,6 +779,7 @@ function AppContent() {
             body: JSON.stringify({
               spotLayout: nextLayout,
               hideRecentTradesInChartFocus: nextHideRecentTrades,
+              orderBookDisplayPrecision,
             }),
           }
         );
@@ -1234,6 +1286,29 @@ function AppContent() {
                         pair={selectedPair}
                         depth={depth}
                         compact={spotLayout === 'CHART_FOCUS'}
+                        displayPrecision={orderBookDisplayPrecision}
+                        onChangeDisplayPrecision={(nextPrecision) => {
+                          setOrderBookDisplayPrecision(nextPrecision);
+                          writeLocalSpotPrefs(
+                            {
+                              spotLayout,
+                              hideRecentTradesInChartFocus,
+                              orderBookDisplayPrecision: nextPrecision,
+                            },
+                            user?.id
+                          );
+                          if (user) {
+                            const token = localStorage.getItem('dimonex_auth_token');
+                            safeFetchJson('/api/auth/preferences', {
+                              method: 'PUT',
+                              headers: {
+                                'Content-Type': 'application/json',
+                                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                              },
+                              body: JSON.stringify({ orderBookDisplayPrecision: nextPrecision }),
+                            }).catch(() => {});
+                          }
+                        }}
                         onSelectPrice={p => setSelectedPriceForOrder(p)}
                       />
                     ) : (
@@ -1294,6 +1369,7 @@ function AppContent() {
                     trades={recentTrades}
                     currentUserId={user?.id}
                     compact
+                    displayPrecision={orderBookDisplayPrecision}
                   />
                 </div>
 
@@ -1582,6 +1658,11 @@ function AppContent() {
             setSpotLayout(authedUser.preferences.spotLayout);
             setHideRecentTradesInChartFocus(
               authedUser.preferences.hideRecentTradesInChartFocus ?? true
+            );
+          }
+          if (authedUser?.preferences?.orderBookDisplayPrecision !== undefined) {
+            setOrderBookDisplayPrecision(
+              normalizeDisplayPrecision(authedUser.preferences.orderBookDisplayPrecision)
             );
           }
           fetchInitialData();

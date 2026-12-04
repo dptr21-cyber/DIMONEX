@@ -6,6 +6,12 @@
  * Number and currency formatters strictly enforcing tabular numerals and zero-float principles.
  */
 
+import {
+  expandPlainDecimal,
+  formatExactPrice,
+  isDecimalRepresentation,
+} from './orderBookPrecision.js';
+
 export function safeBigInt(val: any, fallback = 0n): bigint {
   if (val === null || val === undefined || val === '') return fallback;
   if (typeof val === 'bigint') return val;
@@ -32,12 +38,13 @@ export function safeBigInt(val: any, fallback = 0n): bigint {
 
 export function parseDecimalToUnits(val: string | number, decimals: number): bigint {
   const dec = Math.max(0, Math.trunc(decimals || 0));
-  const rawStr = String(val ?? '').trim().replace(/,/g, '');
-  if (!rawStr) return 0n;
-  if (!/^\d*\.?\d*$/.test(rawStr) || rawStr === '.') return 0n;
+  const cleaned = String(val ?? '').trim().replace(/,/g, '');
+  if (!cleaned) return 0n;
+  const expanded = /[eE][+-]?\d+/.test(cleaned) ? expandPlainDecimal(cleaned) : cleaned;
+  if (!/^\d*\.?\d*$/.test(expanded) || expanded === '.') return 0n;
 
-  const [intRaw = '0', fracRaw = ''] = rawStr.split('.');
-  const cleanInt = intRaw || '0';
+  const [intRaw = '0', fracRaw = ''] = expanded.split('.');
+  const cleanInt = intRaw.replace(/^0+(?=\d)/, '') || '0';
   if (dec === 0) return BigInt(cleanInt);
 
   const paddedFrac = fracRaw.slice(0, dec).padEnd(dec, '0');
@@ -91,10 +98,10 @@ export function formatQuotePrice(
   units: string | bigint | number,
   quoteCurrency = 'IDR',
   quoteDecimals = 2,
-  includeCurrency = true
+  includeCurrency = true,
+  displayPrecisionDecimals?: number
 ): string {
   try {
-    const raw = safeBigInt(units);
     const qCurr = (quoteCurrency || 'IDR').toUpperCase();
     const dec = Math.max(
       0,
@@ -102,64 +109,40 @@ export function formatQuotePrice(
         ? quoteDecimals
         : (qCurr === 'USDT' ? 6 : 2)
     );
-    const scale = 10n ** BigInt(dec);
+    const isRaw =
+      typeof units === 'bigint' ||
+      (typeof units === 'string' && !isDecimalRepresentation(units));
+    const normalizedInput: string | bigint =
+      typeof units === 'number' ? String(units) : units;
 
     if (qCurr === 'IDR') {
-      const isNeg = raw < 0n;
-      const abs = isNeg ? -raw : raw;
-      const effScale = dec > 0 ? scale : 1n;
-      const rupiah = abs / effScale;
-      const sen = dec > 0 ? abs % effScale : 0n;
-      const formattedRupiah = rupiah.toLocaleString('id-ID');
-
-      let res = `Rp ${isNeg ? '-' : ''}${formattedRupiah}`;
-      if (sen !== 0n && dec > 0) {
-        const senStr = sen.toString().padStart(dec, '0').slice(0, 2);
-        res = `${res},${senStr}`;
-      }
-      return includeCurrency
-        ? res
-        : (sen !== 0n && dec > 0
-            ? `${isNeg ? '-' : ''}${formattedRupiah},${sen.toString().padStart(dec, '0').slice(0, 2)}`
-            : `${isNeg ? '-' : ''}${formattedRupiah}`);
+      const targetDec =
+        displayPrecisionDecimals !== undefined ? displayPrecisionDecimals : 0;
+      return formatExactPrice(normalizedInput, {
+        internalDecimals: dec,
+        targetDecimals: targetDec,
+        isRawUnits: isRaw,
+        isIDR: true,
+        includeCurrency,
+        currencySymbol: 'IDR',
+        preserveSignificantDigits: true,
+      });
     }
 
-    // USDT / USD / other non-IDR quotes
-    const isNeg = raw < 0n;
-    const abs = isNeg ? -raw : raw;
-    const integerPart = dec > 0 ? abs / scale : abs;
-    const fracPart = dec > 0 ? abs % scale : 0n;
+    const targetDec =
+      displayPrecisionDecimals !== undefined
+        ? displayPrecisionDecimals
+        : Math.min(dec, 2);
 
-    if (dec === 0) {
-      const formattedNum = `${isNeg ? '-' : ''}${integerPart.toLocaleString('en-US')}`;
-      return includeCurrency ? `${formattedNum} ${qCurr}` : formattedNum;
-    }
-
-    const fullFrac = fracPart.toString().padStart(dec, '0');
-    let fracStr: string;
-
-    if (abs === 0n) {
-      fracStr = '00';
-    } else if (integerPart === 0n) {
-      // Sub-$1 price (including micro-caps like 0.000025 USDT): keep all significant digits up to `dec`
-      const trimmed = fullFrac.replace(/0+$/, '');
-      if (trimmed.length <= 2) {
-        fracStr = trimmed.padEnd(2, '0');
-      } else {
-        fracStr = trimmed;
-      }
-    } else if (integerPart < 100n) {
-      // $1 - $99.999999: keep at least 2 decimals, preserve significant decimals up to dec
-      const trimmed = fullFrac.replace(/0+$/, '');
-      fracStr = trimmed.length <= 2 ? trimmed.padEnd(2, '0') : trimmed.slice(0, Math.min(dec, 6));
-    } else {
-      // >= $100 (e.g. BTC-USDT 68,500.25): keep at least 2 decimals, preserve up to 4 if non-zero beyond cent
-      const trimmed = fullFrac.replace(/0+$/, '');
-      fracStr = trimmed.length <= 2 ? trimmed.padEnd(2, '0') : trimmed.slice(0, Math.min(dec, 4));
-    }
-
-    const formattedNum = `${isNeg ? '-' : ''}${integerPart.toLocaleString('en-US')}.${fracStr}`;
-    return includeCurrency ? `${formattedNum} ${qCurr}` : formattedNum;
+    return formatExactPrice(normalizedInput, {
+      internalDecimals: dec,
+      targetDecimals: targetDec,
+      isRawUnits: isRaw,
+      isIDR: false,
+      includeCurrency,
+      currencySymbol: qCurr,
+      preserveSignificantDigits: true,
+    });
   } catch {
     return (quoteCurrency || '').toUpperCase() === 'IDR' ? 'Rp 0' : `0 ${quoteCurrency || ''}`.trim();
   }

@@ -16,6 +16,10 @@ import {
   parseDecimalToUnits,
   formatUnitsToDecimal,
 } from '../../lib/formatters.js';
+import {
+  expandPlainDecimal,
+  isDecimalRepresentation,
+} from '../../lib/orderBookPrecision.js';
 import { Button } from '../ui/Button.js';
 import { Input } from '../ui/Input.js';
 import { useToast } from '../ui/Toast.js';
@@ -105,10 +109,18 @@ export const OrderPlacementForm: React.FC<Props> = ({
 
   useEffect(() => {
     if (selectedPriceUnits) {
-      const units = safeBigInt(selectedPriceUnits);
-      if (units > 0n) {
-        setPriceInput(formatUnitsToDecimal(units, quoteDecimals, true));
-        setAllocationPct(null);
+      if (isDecimalRepresentation(selectedPriceUnits)) {
+        const plain = expandPlainDecimal(selectedPriceUnits);
+        if (plain !== '0') {
+          setPriceInput(plain);
+          setAllocationPct(null);
+        }
+      } else {
+        const units = safeBigInt(selectedPriceUnits);
+        if (units > 0n) {
+          setPriceInput(formatUnitsToDecimal(units, quoteDecimals, true));
+          setAllocationPct(null);
+        }
       }
     }
   }, [selectedPriceUnits, quoteDecimals]);

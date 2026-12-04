@@ -28,9 +28,12 @@ export type BotType =
 
 export type SpotLayoutPreset = 'CLASSIC' | 'PRO_TERMINAL' | 'CHART_FOCUS';
 
+export type OrderBookDisplayPrecision = 'auto' | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18;
+
 export interface UserTradingPreferences {
   spotLayout: SpotLayoutPreset;
   hideRecentTradesInChartFocus?: boolean;
+  orderBookDisplayPrecision?: OrderBookDisplayPrecision;
   updatedAt?: number;
 }
 
@@ -592,6 +595,8 @@ export interface TradingPairItem {
   quoteCurrency: string;
   baseDecimals: number;
   quoteDecimals: number;
+  priceDecimals?: number;
+  tickSize?: string;
   baseLogoUrl?: string;
   baseName?: string;
   quoteLogoUrl?: string;

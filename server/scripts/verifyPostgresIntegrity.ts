@@ -94,9 +94,15 @@ function auditExchangeState(state: PersistedExchangeState) {
     byJournal.set(e.journalId, cur);
   }
   let imbalancedJournals = 0;
+  const imbalancedJournalDetails: Array<{ journalId: string; debit: string; credit: string }> = [];
   for (const [jId, sums] of byJournal.entries()) {
     if (sums.debit !== sums.credit) {
       imbalancedJournals++;
+      imbalancedJournalDetails.push({
+        journalId: jId,
+        debit: sums.debit.toString(),
+        credit: sums.credit.toString(),
+      });
       failures.push(`Double-entry imbalance in journal ${jId}: debit=${sums.debit} credit=${sums.credit}`);
     }
   }
@@ -155,6 +161,7 @@ function auditExchangeState(state: PersistedExchangeState) {
   return {
     failures,
     warnings,
+    imbalancedJournalDetails,
     summary: {
       users: (state.users || []).length,
       accounts: accounts.length,
@@ -186,10 +193,12 @@ async function main() {
   };
 
   let sourceState: PersistedExchangeState | null = null;
+  let jsonImbalancedDetails: Array<{ journalId: string; debit: string; credit: string }> = [];
   if (fs.existsSync(exchangeFile)) {
     sourceState = JSON.parse(fs.readFileSync(exchangeFile, 'utf-8')) as PersistedExchangeState;
     const jsonAuditRes = auditExchangeState(sourceState);
     report.jsonAudit = jsonAuditRes.summary;
+    jsonImbalancedDetails = jsonAuditRes.imbalancedJournalDetails;
     report.failures.push(...jsonAuditRes.failures);
     report.warnings.push(...jsonAuditRes.warnings);
   } else if (jsonOnlyFlag) {
@@ -266,6 +275,50 @@ async function main() {
       const imbalancedJournalsInPg = (pgJournalCheckRes.rows || []).length;
       if (imbalancedJournalsInPg > 0) {
         report.failures.push(`PostgreSQL detected ${imbalancedJournalsInPg} imbalanced journal transactions`);
+      }
+
+      // If JSON snapshot has truncated ring-buffer boundary journals (from slice(-2000)),
+      // verify them against authoritative full PostgreSQL ledger_entries before failing.
+      if (jsonImbalancedDetails.length > 0 && imbalancedJournalsInPg === 0) {
+        const jIds = jsonImbalancedDetails.map((d) => d.journalId);
+        const pgVerifyBoundaryRes = await pool.query(
+          `
+            SELECT journal_id,
+              SUM(CASE WHEN entry_type = 'DEBIT' THEN amount::numeric ELSE 0 END) AS total_debit,
+              SUM(CASE WHEN entry_type = 'CREDIT' THEN amount::numeric ELSE 0 END) AS total_credit
+            FROM ledger_entries
+            WHERE journal_id = ANY($1::text[])
+            GROUP BY journal_id
+          `,
+          [jIds]
+        );
+        const verifiedBalancedIds = new Set<string>();
+        for (const r of pgVerifyBoundaryRes.rows || []) {
+          if (r.total_debit !== null && r.total_credit !== null) {
+            try {
+              const d = BigInt(String(r.total_debit));
+              const c = BigInt(String(r.total_credit));
+              if (d === c && d > 0n) {
+                verifiedBalancedIds.add(String(r.journal_id));
+              }
+            } catch {
+              // ignore non-integer
+            }
+          }
+        }
+        if (verifiedBalancedIds.size > 0) {
+          report.failures = report.failures.filter((msg) => {
+            for (const jId of verifiedBalancedIds) {
+              if (msg.startsWith(`Double-entry imbalance in journal ${jId}:`)) {
+                report.warnings.push(
+                  `JSON ring-buffer boundary journal ${jId} truncated in snapshot (verified balanced in PostgreSQL)`
+                );
+                return false;
+              }
+            }
+            return true;
+          });
+        }
       }
 
       const orphanTradesInPg = Number(orphanTradesRes.rows?.[0]?.cnt || 0);

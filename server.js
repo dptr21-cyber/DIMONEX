@@ -2297,7 +2297,7 @@ var init_database = __esm({
           }
         }
         for (const [pairId, pair] of this.tradingPairs.entries()) {
-          if (pair.quoteCurrency === "USDT" && pair.quoteDecimals !== 6) {
+          if (pair.quoteCurrency === "USDT" && pair.quoteDecimals === 8 && (pair.id === "BTC-USDT" || pair.id === "ETH-USDT")) {
             pair.quoteDecimals = 6;
           }
           const dec = pair.baseDecimals || 8;
@@ -2572,7 +2572,14 @@ var init_database = __esm({
           }
         }
         if (this.ledgerEntries.length > 2500) {
-          this.ledgerEntries = this.ledgerEntries.slice(-2e3);
+          const cutIdx = this.ledgerEntries.length - 2e3;
+          const droppedJournalIds = /* @__PURE__ */ new Set();
+          for (let i = 0; i < cutIdx; i++) {
+            if (this.ledgerEntries[i]?.journalId) {
+              droppedJournalIds.add(this.ledgerEntries[i].journalId);
+            }
+          }
+          this.ledgerEntries = this.ledgerEntries.slice(cutIdx).filter((e) => !droppedJournalIds.has(e.journalId));
         }
         const nowMs = Date.now();
         for (const [tokenKey, sess] of this.sessions.entries()) {
@@ -3165,7 +3172,7 @@ var init_database = __esm({
         }
         const idrAsset = defaultAssets[0];
         for (const pair of this.tradingPairs.values()) {
-          if (pair.quoteCurrency === "USDT" && pair.quoteDecimals !== 6) {
+          if (pair.quoteCurrency === "USDT" && pair.quoteDecimals === 8 && (pair.id === "BTC-USDT" || pair.id === "ETH-USDT")) {
             pair.quoteDecimals = 6;
           }
           if (!this.markets.has(pair.id)) {
@@ -8992,6 +8999,16 @@ authRouter.post("/login", authRateLimiter, (req, res) => {
   }
 });
 var VALID_SPOT_LAYOUTS = /* @__PURE__ */ new Set(["CLASSIC", "PRO_TERMINAL", "CHART_FOCUS"]);
+var VALID_ORDERBOOK_PRECISIONS = /* @__PURE__ */ new Set(["auto", "2", "4", "6", "8", "10", "12", "14", "16", "18"]);
+function normalizeOrderBookDisplayPrecision(raw) {
+  if (raw === "auto" || raw === void 0 || raw === null || raw === "") return "auto";
+  const s = String(raw).trim().toLowerCase();
+  if (s === "auto") return "auto";
+  if (VALID_ORDERBOOK_PRECISIONS.has(s)) {
+    return parseInt(s, 10);
+  }
+  return "auto";
+}
 function getNormalizedPreferences(userId) {
   const dbUser = db.users.get(userId);
   const prefs = dbUser?.preferences;
@@ -8999,6 +9016,7 @@ function getNormalizedPreferences(userId) {
   return {
     spotLayout,
     hideRecentTradesInChartFocus: prefs?.hideRecentTradesInChartFocus ?? true,
+    orderBookDisplayPrecision: normalizeOrderBookDisplayPrecision(prefs?.orderBookDisplayPrecision),
     chartSettings: prefs?.chartSettings,
     updatedAt: prefs?.updatedAt || dbUser?.updatedAt || Date.now()
   };
@@ -9019,16 +9037,22 @@ authRouter.put("/preferences", requireAuth, (req, res) => {
   if (!dbUser) {
     return res.status(404).json({ error: "Pengguna tidak ditemukan" });
   }
-  const { spotLayout, hideRecentTradesInChartFocus, chartSettings } = req.body || {};
+  const { spotLayout, hideRecentTradesInChartFocus, orderBookDisplayPrecision, chartSettings } = req.body || {};
   if (spotLayout !== void 0 && !VALID_SPOT_LAYOUTS.has(spotLayout)) {
     return res.status(400).json({
       error: "Preset layout tidak valid. Pilihan: CLASSIC, PRO_TERMINAL, CHART_FOCUS"
+    });
+  }
+  if (orderBookDisplayPrecision !== void 0 && !VALID_ORDERBOOK_PRECISIONS.has(String(orderBookDisplayPrecision).trim().toLowerCase())) {
+    return res.status(400).json({
+      error: "Display precision tidak valid. Pilihan: auto, 2, 4, 6, 8, 10, 12, 14, 16, 18"
     });
   }
   const current = getNormalizedPreferences(user.id);
   const nextPrefs = {
     spotLayout: spotLayout || current.spotLayout,
     hideRecentTradesInChartFocus: typeof hideRecentTradesInChartFocus === "boolean" ? hideRecentTradesInChartFocus : current.hideRecentTradesInChartFocus,
+    orderBookDisplayPrecision: orderBookDisplayPrecision !== void 0 ? normalizeOrderBookDisplayPrecision(orderBookDisplayPrecision) : current.orderBookDisplayPrecision,
     chartSettings: chartSettings && typeof chartSettings === "object" ? { ...current.chartSettings || {}, ...chartSettings } : current.chartSettings,
     updatedAt: Date.now()
   };
@@ -19362,6 +19386,8 @@ tradingRouter.get("/pairs", async (_req, res) => {
     const resolvedListingStatus = pair.isDelisted ? "DELISTED" : listing?.status === "SCHEDULED" && !pair.isActive ? "SCHEDULED" : listing?.status || (pair.isActive ? "ACTIVE" : "PREPARING");
     return {
       ...pair,
+      priceDecimals: pair.priceDecimals,
+      tickSize: market?.tickSize || pair.tickSize || (pair.quoteCurrency === "IDR" ? "100" : "1"),
       baseName: baseAsset?.name || pair.baseCurrency,
       baseLogoUrl: baseAsset?.logoUrl || "",
       quoteLogoUrl: quoteAsset?.logoUrl || "",
@@ -19389,7 +19415,11 @@ tradingRouter.get("/pairs", async (_req, res) => {
 tradingRouter.get("/ticker/:pairId", (req, res) => {
   const pair = db.tradingPairs.get(req.params.pairId);
   if (!pair) return res.status(404).json({ error: "Pair tidak ditemukan" });
-  res.json(pair);
+  const market = db.markets.get(pair.id);
+  res.json({
+    ...pair,
+    tickSize: market?.tickSize || pair.tickSize || (pair.quoteCurrency === "IDR" ? "100" : "1")
+  });
 });
 tradingRouter.get("/depth/:pairId", async (req, res) => {
   try {
@@ -25839,8 +25869,9 @@ marketsRouter.get("/", (req, res) => {
         baseName: baseAsset?.name || baseSym,
         baseLogoUrl: baseAsset?.logoUrl || "",
         quoteLogoUrl: quoteAsset?.logoUrl || "",
-        baseDecimals: baseAsset ? baseAsset.decimals : 8,
-        quoteDecimals: quoteAsset ? quoteAsset.decimals : 2,
+        baseDecimals: pair?.baseDecimals ?? (baseAsset ? baseAsset.decimals : 8),
+        quoteDecimals: pair?.quoteDecimals ?? (quoteAsset ? quoteAsset.decimals : 2),
+        priceDecimals: pair?.priceDecimals,
         tickSize: m.tickSize,
         lotSize: m.lotSize,
         minQuantity: m.minQuantity,
@@ -25952,8 +25983,9 @@ marketsRouter.get("/:symbol", (req, res) => {
         baseName: baseAsset?.name || market.symbol.split("-")[0],
         baseLogoUrl: baseAsset?.logoUrl || "",
         quoteLogoUrl: quoteAsset?.logoUrl || "",
-        baseDecimals: baseAsset ? baseAsset.decimals : 8,
-        quoteDecimals: quoteAsset ? quoteAsset.decimals : 2,
+        baseDecimals: pair?.baseDecimals ?? (baseAsset ? baseAsset.decimals : 8),
+        quoteDecimals: pair?.quoteDecimals ?? (quoteAsset ? quoteAsset.decimals : 2),
+        priceDecimals: pair?.priceDecimals,
         tickSize: market.tickSize,
         lotSize: market.lotSize,
         minQuantity: market.minQuantity,

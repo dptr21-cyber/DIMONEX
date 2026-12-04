@@ -118,6 +118,19 @@ authRouter.post('/login', authRateLimiter, (req, res) => {
 });
 
 const VALID_SPOT_LAYOUTS = new Set(['CLASSIC', 'PRO_TERMINAL', 'CHART_FOCUS']);
+const VALID_ORDERBOOK_PRECISIONS = new Set<string>(['auto', '2', '4', '6', '8', '10', '12', '14', '16', '18']);
+
+function normalizeOrderBookDisplayPrecision(
+  raw: unknown
+): 'auto' | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18 {
+  if (raw === 'auto' || raw === undefined || raw === null || raw === '') return 'auto';
+  const s = String(raw).trim().toLowerCase();
+  if (s === 'auto') return 'auto';
+  if (VALID_ORDERBOOK_PRECISIONS.has(s)) {
+    return parseInt(s, 10) as 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18;
+  }
+  return 'auto';
+}
 
 function getNormalizedPreferences(userId: string) {
   const dbUser = db.users.get(userId);
@@ -129,6 +142,7 @@ function getNormalizedPreferences(userId: string) {
   return {
     spotLayout,
     hideRecentTradesInChartFocus: prefs?.hideRecentTradesInChartFocus ?? true,
+    orderBookDisplayPrecision: normalizeOrderBookDisplayPrecision(prefs?.orderBookDisplayPrecision),
     chartSettings: prefs?.chartSettings,
     updatedAt: prefs?.updatedAt || dbUser?.updatedAt || Date.now()
   };
@@ -153,10 +167,18 @@ authRouter.put('/preferences', requireAuth, (req, res) => {
     return res.status(404).json({ error: 'Pengguna tidak ditemukan' });
   }
 
-  const { spotLayout, hideRecentTradesInChartFocus, chartSettings } = req.body || {};
+  const { spotLayout, hideRecentTradesInChartFocus, orderBookDisplayPrecision, chartSettings } = req.body || {};
   if (spotLayout !== undefined && !VALID_SPOT_LAYOUTS.has(spotLayout)) {
     return res.status(400).json({
       error: 'Preset layout tidak valid. Pilihan: CLASSIC, PRO_TERMINAL, CHART_FOCUS'
+    });
+  }
+  if (
+    orderBookDisplayPrecision !== undefined &&
+    !VALID_ORDERBOOK_PRECISIONS.has(String(orderBookDisplayPrecision).trim().toLowerCase())
+  ) {
+    return res.status(400).json({
+      error: 'Display precision tidak valid. Pilihan: auto, 2, 4, 6, 8, 10, 12, 14, 16, 18'
     });
   }
 
@@ -167,6 +189,10 @@ authRouter.put('/preferences', requireAuth, (req, res) => {
       typeof hideRecentTradesInChartFocus === 'boolean'
         ? hideRecentTradesInChartFocus
         : current.hideRecentTradesInChartFocus,
+    orderBookDisplayPrecision:
+      orderBookDisplayPrecision !== undefined
+        ? normalizeOrderBookDisplayPrecision(orderBookDisplayPrecision)
+        : current.orderBookDisplayPrecision,
     chartSettings:
       chartSettings && typeof chartSettings === 'object'
         ? { ...(current.chartSettings || {}), ...chartSettings }

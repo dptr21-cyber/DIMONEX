@@ -3,17 +3,30 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * src/components/trading/OrderBookView.tsx
- * High-performance Order Book Depth Visualizer in Obsidian Iridium matte style.
+ * High-performance Order Book Depth Visualizer in Obsidian Iridium matte style
+ * supporting up to 18-decimal precision without truncation, scientific notation,
+ * or floating-point rounding.
  */
 
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { TradingPairItem } from '../../types/index.js';
+import { TradingPairItem, OrderBookDisplayPrecision } from '../../types/index.js';
 import {
   formatCrypto,
   safeBigInt,
-  formatQuotePrice,
   parseDecimalToUnits,
 } from '../../lib/formatters.js';
+import {
+  DisplayPrecision,
+  DISPLAY_PRECISION_OPTIONS,
+  normalizeDisplayPrecision,
+  resolveOrderBookPrecision,
+  formatExactPrice,
+  comparePriceValues,
+  decimalToUnitsBigInt,
+  computeOrderBookGroupingOptions,
+  isDecimalRepresentation,
+  expandPlainDecimal,
+} from '../../lib/orderBookPrecision.js';
 import { D3DepthChart } from './D3DepthChart.js';
 import {
   AreaChart as AreaChartIcon,
@@ -40,6 +53,8 @@ interface Props {
   myOrdersByPrice?: Map<string, UserOrderSummary>;
   userRole?: string;
   compact?: boolean;
+  displayPrecision?: OrderBookDisplayPrecision;
+  onChangeDisplayPrecision?: (precision: OrderBookDisplayPrecision) => void;
   onSelectPrice: (priceUnits: string) => void;
 }
 
@@ -47,6 +62,7 @@ export type OrderBookViewMode = 'SPLIT' | 'DEPTH_D3' | 'HYBRID' | 'BIDS' | 'ASKS
 
 export interface AggregatedLevel {
   price: string;
+  rawPrice: string;
   qty: string;
   cumQty: string;
   orderCount: number;
@@ -62,6 +78,8 @@ export const OrderBookView: React.FC<Props> = ({
   myOpenOrderPrices,
   myOrdersByPrice,
   compact = false,
+  displayPrecision: controlledDisplayPrecision,
+  onChangeDisplayPrecision,
   onSelectPrice,
 }) => {
   const [showHeatmap, setShowHeatmapState] = useState<boolean>(() => {
@@ -90,6 +108,27 @@ export const OrderBookView: React.FC<Props> = ({
     localStorage.setItem('dimonex_orderbook_view', mode);
   };
 
+  const [uncontrolledDisplayPrecision, setUncontrolledDisplayPrecision] =
+    useState<DisplayPrecision>(() =>
+      normalizeDisplayPrecision(localStorage.getItem('dimonex_orderbook_display_precision'))
+    );
+
+  const selectedDisplayPrecision: DisplayPrecision =
+    controlledDisplayPrecision !== undefined
+      ? normalizeDisplayPrecision(controlledDisplayPrecision)
+      : uncontrolledDisplayPrecision;
+
+  const handleSelectDisplayPrecision = (rawValue: string) => {
+    const next = normalizeDisplayPrecision(rawValue);
+    if (controlledDisplayPrecision === undefined) {
+      setUncontrolledDisplayPrecision(next);
+    }
+    try {
+      localStorage.setItem('dimonex_orderbook_display_precision', String(next));
+    } catch {}
+    onChangeDisplayPrecision?.(next);
+  };
+
   const isQuoteIDR = (pair.quoteCurrency || 'IDR').toUpperCase() === 'IDR';
   const quoteDecimals =
     pair.quoteDecimals !== undefined && pair.quoteDecimals !== null
@@ -98,157 +137,131 @@ export const OrderBookView: React.FC<Props> = ({
       ? 2
       : 6;
 
+  // Observe visible prices purely with BigInt/string precision so active significant digits are never clipped
+  const observedBookPrices = useMemo(() => {
+    const samples: string[] = [];
+    if (depth.asks) {
+      for (let i = 0; i < Math.min(depth.asks.length, 60); i++) {
+        if (depth.asks[i]?.[0]) samples.push(depth.asks[i][0]);
+      }
+    }
+    if (depth.bids) {
+      for (let i = 0; i < Math.min(depth.bids.length, 60); i++) {
+        if (depth.bids[i]?.[0]) samples.push(depth.bids[i][0]);
+      }
+    }
+    return samples;
+  }, [depth.asks, depth.bids]);
+
+  const precisionMeta = useMemo(
+    () => resolveOrderBookPrecision(pair, selectedDisplayPrecision, observedBookPrices),
+    [pair, selectedDisplayPrecision, observedBookPrices]
+  );
+
+  // For IDR quotes in 'auto' mode with zero fractional sen, preserve clean whole-Rupiah styling
+  const effectiveRowTargetDecimals =
+    isQuoteIDR &&
+    selectedDisplayPrecision === 'auto' &&
+    precisionMeta.observedMaxPrecision === 0 &&
+    precisionMeta.tickPrecision === 0
+      ? 0
+      : precisionMeta.effectivePrecision;
+
   const refPriceUnits = useMemo(() => {
-    const lp = safeBigInt(pair.lastPrice);
+    const lp = decimalToUnitsBigInt(pair.lastPrice || '0', quoteDecimals);
     if (lp > 0n) return lp;
     const bestAsk = depth.asks?.[0]?.[0];
-    if (bestAsk) return safeBigInt(bestAsk);
+    if (bestAsk) return decimalToUnitsBigInt(bestAsk, quoteDecimals);
     const bestBid = depth.bids?.[0]?.[0];
-    if (bestBid) return safeBigInt(bestBid);
+    if (bestBid) return decimalToUnitsBigInt(bestBid, quoteDecimals);
     return 0n;
-  }, [pair.lastPrice, depth.asks, depth.bids]);
+  }, [pair.lastPrice, depth.asks, depth.bids, quoteDecimals]);
 
-  const aggregationOptions = useMemo(() => {
-    const scaleNum = 10 ** Math.max(0, quoteDecimals);
-    const refPrice = Number(refPriceUnits) / (scaleNum || 1);
+  const aggregationOptions = useMemo(
+    () => computeOrderBookGroupingOptions(refPriceUnits, quoteDecimals, isQuoteIDR),
+    [refPriceUnits, quoteDecimals, isQuoteIDR]
+  );
 
-    if (isQuoteIDR) {
-      if (refPrice > 0 && refPrice < 10000) {
-        return [
-          { label: 'Exact', value: 'exact' },
-          { label: '1', value: '1' },
-          { label: '10', value: '10' },
-          { label: '100', value: '100' },
-          { label: '1K', value: '1000' },
-        ];
-      }
-      return [
-        { label: 'Exact', value: 'exact' },
-        { label: '10', value: '10' },
-        { label: '100', value: '100' },
-        { label: '1K', value: '1000' },
-        { label: '10K', value: '10000' },
-      ];
-    }
-
-    if (refPrice > 0 && refPrice < 0.01) {
-      return [
-        { label: 'Exact', value: 'exact' },
-        { label: '0.00001', value: '0.00001' },
-        { label: '0.0001', value: '0.0001' },
-        { label: '0.001', value: '0.001' },
-        { label: '0.01', value: '0.01' },
-      ];
-    }
-    if (refPrice > 0 && refPrice < 1) {
-      return [
-        { label: 'Exact', value: 'exact' },
-        { label: '0.0001', value: '0.0001' },
-        { label: '0.001', value: '0.001' },
-        { label: '0.01', value: '0.01' },
-        { label: '0.1', value: '0.1' },
-      ];
-    }
-    if (refPrice > 0 && refPrice < 100) {
-      return [
-        { label: 'Exact', value: 'exact' },
-        { label: '0.001', value: '0.001' },
-        { label: '0.01', value: '0.01' },
-        { label: '0.1', value: '0.1' },
-        { label: '1', value: '1' },
-      ];
-    }
-    if (refPrice >= 1000) {
-      return [
-        { label: 'Exact', value: 'exact' },
-        { label: '0.1', value: '0.1' },
-        { label: '1', value: '1' },
-        { label: '10', value: '10' },
-        { label: '100', value: '100' },
-      ];
-    }
-    return [
-      { label: 'Exact', value: 'exact' },
-      { label: '0.01', value: '0.01' },
-      { label: '0.1', value: '0.1' },
-      { label: '1', value: '1' },
-      { label: '10', value: '10' },
-    ];
-  }, [isQuoteIDR, quoteDecimals, refPriceUnits]);
-
-  const [precision, setPrecisionState] = useState<string>(() => {
+  const [groupingPrecision, setGroupingPrecisionState] = useState<string>(() => {
     const saved = localStorage.getItem('dimonex_orderbook_precision');
-    if (saved) return saved;
-    return 'exact';
+    return saved || 'exact';
   });
 
-  const setPrecision = (p: string) => {
-    setPrecisionState(p);
+  const setGroupingPrecision = (p: string) => {
+    setGroupingPrecisionState(p);
     localStorage.setItem('dimonex_orderbook_precision', p);
   };
 
   useEffect(() => {
-    if (!aggregationOptions.some(opt => opt.value === precision)) {
-      setPrecisionState('exact');
+    if (!aggregationOptions.some(opt => opt.value === groupingPrecision)) {
+      setGroupingPrecisionState('exact');
       localStorage.setItem('dimonex_orderbook_precision', 'exact');
     }
-  }, [pair.id, aggregationOptions, precision]);
+  }, [pair.id, aggregationOptions, groupingPrecision]);
 
   const stepUnits = useMemo<bigint>(() => {
-    if (precision === 'exact') return 1n;
-    const parsed = parseDecimalToUnits(precision, quoteDecimals);
+    if (groupingPrecision === 'exact') return 1n;
+    const parsed = parseDecimalToUnits(groupingPrecision, quoteDecimals);
     return parsed > 0n ? parsed : 1n;
-  }, [precision, quoteDecimals]);
+  }, [groupingPrecision, quoteDecimals]);
 
   const asksContainerRef = useRef<HTMLDivElement>(null);
 
   const aggregateSide = (
     entries: [string, string, string][],
     isAsk: boolean
-  ): { price: string; qty: string; cumQty: string; orderCount: number; side: 'BID' | 'ASK' }[] => {
+  ): { price: string; rawPrice: string; qty: string; cumQty: string; orderCount: number; side: 'BID' | 'ASK' }[] => {
     if (!entries || entries.length === 0) return [];
 
-    const bucketMap = new Map<string, { qty: bigint; count: number }>();
+    const bucketMap = new Map<string, { rawPrice: string; qty: bigint; count: number }>();
 
     for (const [pStr, qStr] of entries) {
-      try {
-        const rawP = safeBigInt(pStr);
-        const q = safeBigInt(qStr);
-        if (q <= 0n) continue;
+      const q = safeBigInt(qStr);
+      if (q <= 0n || !pStr) continue;
 
-        let bucketP: bigint;
-        if (stepUnits <= 1n) {
-          bucketP = rawP;
-        } else {
-          bucketP = isAsk
-            ? ((rawP + stepUnits - 1n) / stepUnits) * stepUnits
-            : (rawP / stepUnits) * stepUnits;
-        }
+      const trimmedP = String(pStr).trim();
+      const rawIsDecimal = isDecimalRepresentation(trimmedP);
 
-        const bucketKey = bucketP.toString();
-        const existing = bucketMap.get(bucketKey);
+      if (stepUnits <= 1n) {
+        // Exact ungrouped level: preserve original price representation and exact numeric key
+        const canonicalKey = rawIsDecimal ? expandPlainDecimal(trimmedP) : decimalToUnitsBigInt(trimmedP, quoteDecimals).toString();
+        const existing = bucketMap.get(canonicalKey);
         if (existing) {
           existing.qty += q;
           existing.count += 1;
         } else {
-          bucketMap.set(bucketKey, { qty: q, count: 1 });
+          bucketMap.set(canonicalKey, {
+            rawPrice: rawIsDecimal ? expandPlainDecimal(trimmedP) : trimmedP,
+            qty: q,
+            count: 1,
+          });
         }
-      } catch {
-        const existing = bucketMap.get(pStr);
-        const q = safeBigInt(qStr);
-        if (existing) {
-          existing.qty += q;
-          existing.count += 1;
-        } else {
-          bucketMap.set(pStr, { qty: q, count: 1 });
-        }
+        continue;
+      }
+
+      const rawP = decimalToUnitsBigInt(trimmedP, quoteDecimals);
+      const bucketP = isAsk
+        ? ((rawP + stepUnits - 1n) / stepUnits) * stepUnits
+        : (rawP / stepUnits) * stepUnits;
+
+      const bucketKey = bucketP.toString();
+      const existing = bucketMap.get(bucketKey);
+      if (existing) {
+        existing.qty += q;
+        existing.count += 1;
+      } else {
+        bucketMap.set(bucketKey, {
+          rawPrice: bucketKey,
+          qty: q,
+          count: 1,
+        });
       }
     }
 
+    // Exact numeric comparison (never lexicographical string sort)
     const sortedBuckets = Array.from(bucketMap.entries()).sort((a, b) => {
-      const pA = safeBigInt(a[0]);
-      const pB = safeBigInt(b[0]);
-      return isAsk ? (pA < pB ? -1 : pA > pB ? 1 : 0) : pA > pB ? -1 : pA < pB ? 1 : 0;
+      const cmp = comparePriceValues(a[0], b[0]);
+      return isAsk ? cmp : -cmp;
     });
 
     let runningCum = 0n;
@@ -256,6 +269,7 @@ export const OrderBookView: React.FC<Props> = ({
       runningCum += data.qty;
       return {
         price: p,
+        rawPrice: data.rawPrice,
         qty: data.qty.toString(),
         cumQty: runningCum.toString(),
         orderCount: data.count,
@@ -264,8 +278,14 @@ export const OrderBookView: React.FC<Props> = ({
     });
   };
 
-  const aggregatedAsks = useMemo(() => aggregateSide(depth.asks, true), [depth.asks, stepUnits]);
-  const aggregatedBids = useMemo(() => aggregateSide(depth.bids, false), [depth.bids, stepUnits]);
+  const aggregatedAsks = useMemo(
+    () => aggregateSide(depth.asks, true),
+    [depth.asks, stepUnits, quoteDecimals]
+  );
+  const aggregatedBids = useMemo(
+    () => aggregateSide(depth.bids, false),
+    [depth.bids, stepUnits, quoteDecimals]
+  );
 
   const rawDisplayAsks = useMemo(() => {
     const limit = viewMode === 'ASKS' ? 100 : 50;
@@ -280,15 +300,15 @@ export const OrderBookView: React.FC<Props> = ({
   const { maxVolume, maxSingleLevelVolume, topResistanceWall, topSupportWall } = useMemo(() => {
     let maxCum = 0n;
     let maxSingle = 0n;
-    let topAsk: { price: string; qty: bigint } | null = null;
-    let topBid: { price: string; qty: bigint } | null = null;
+    let topAsk: { price: string; rawPrice: string; qty: bigint } | null = null;
+    let topBid: { price: string; rawPrice: string; qty: bigint } | null = null;
 
     for (const a of rawDisplayAsks) {
       const q = safeBigInt(a.qty);
       const c = safeBigInt(a.cumQty);
       if (c > maxCum) maxCum = c;
       if (q > maxSingle) maxSingle = q;
-      if (!topAsk || q > topAsk.qty) topAsk = { price: a.price, qty: q };
+      if (!topAsk || q > topAsk.qty) topAsk = { price: a.price, rawPrice: a.rawPrice, qty: q };
     }
 
     for (const b of rawDisplayBids) {
@@ -296,7 +316,7 @@ export const OrderBookView: React.FC<Props> = ({
       const c = safeBigInt(b.cumQty);
       if (c > maxCum) maxCum = c;
       if (q > maxSingle) maxSingle = q;
-      if (!topBid || q > topBid.qty) topBid = { price: b.price, qty: q };
+      if (!topBid || q > topBid.qty) topBid = { price: b.price, rawPrice: b.rawPrice, qty: q };
     }
 
     return {
@@ -339,13 +359,30 @@ export const OrderBookView: React.FC<Props> = ({
     }
   }, [pair.id, viewMode]);
 
+  const formatBookPrice = (priceVal: string, includeCurrency = false) =>
+    formatExactPrice(priceVal, {
+      internalDecimals: precisionMeta.internalDecimals,
+      targetDecimals: effectiveRowTargetDecimals,
+      isIDR: isQuoteIDR,
+      includeCurrency,
+      currencySymbol: pair.quoteCurrency,
+      preserveSignificantDigits: true,
+    });
+
   const spreadFormatted = useMemo(() => {
     try {
-      return formatQuotePrice(depth.spread, pair.quoteCurrency, pair.quoteDecimals);
+      return formatExactPrice(depth.spread, {
+        internalDecimals: precisionMeta.internalDecimals,
+        targetDecimals: effectiveRowTargetDecimals,
+        isIDR: isQuoteIDR,
+        includeCurrency: true,
+        currencySymbol: pair.quoteCurrency,
+        preserveSignificantDigits: true,
+      });
     } catch {
       return depth.spread;
     }
-  }, [depth.spread, pair.quoteCurrency, pair.quoteDecimals]);
+  }, [depth.spread, precisionMeta.internalDecimals, effectiveRowTargetDecimals, isQuoteIDR, pair.quoteCurrency]);
 
   const getBucketUserOrderSummary = (
     bucketPrice: string,
@@ -356,7 +393,7 @@ export const OrderBookView: React.FC<Props> = ({
       return myOrdersByPrice.get(bucketPrice) || null;
     }
     try {
-      const bP = safeBigInt(bucketPrice);
+      const bP = decimalToUnitsBigInt(bucketPrice, quoteDecimals);
       const minP = isAsk ? bP - stepUnits + 1n : bP;
       const maxP = isAsk ? bP : bP + stepUnits - 1n;
 
@@ -366,7 +403,7 @@ export const OrderBookView: React.FC<Props> = ({
 
       for (const [pStr, summary] of myOrdersByPrice.entries()) {
         try {
-          const p = safeBigInt(pStr);
+          const p = decimalToUnitsBigInt(pStr, quoteDecimals);
           if (p >= minP && p <= maxP) {
             count += summary.count;
             totalQty += safeBigInt(summary.totalQty);
@@ -380,19 +417,32 @@ export const OrderBookView: React.FC<Props> = ({
     }
   };
 
+  // Responsive tabular numeral sizing for high-precision (up to 18 decimal) price strings
+  const rowPriceSizeClass =
+    precisionMeta.effectivePrecision >= 14
+      ? 'text-[10px] sm:text-[10.5px]'
+      : precisionMeta.effectivePrecision >= 9
+      ? 'text-[11px]'
+      : 'text-xs';
+
+  const rowGridClass =
+    'grid grid-cols-[minmax(0,1.75fr)_minmax(0,1fr)_minmax(0,1fr)] gap-1.5 px-2.5 sm:px-3 items-center';
+
   const renderAskRow = (row: AggregatedLevel, idx: number) => {
-    const { price, qty, cumQty, orderCount, densityPercent, isWall, isTopWall } = row;
+    const { price, rawPrice, qty, cumQty, orderCount, densityPercent, isWall, isTopWall } = row;
     const depthPercent =
       maxVolume > 0n ? Math.min(100, Number((safeBigInt(cumQty) * 100n) / maxVolume)) : 0;
     const userOrderSummary = getBucketUserOrderSummary(price, true);
     const isMyOrder = Boolean(userOrderSummary);
+    const formattedPrice = formatBookPrice(rawPrice, false);
 
     return (
       <button
         key={`ask-${price}-${idx}`}
         type="button"
-        onClick={() => onSelectPrice(price)}
-        className={`relative grid grid-cols-3 px-3 py-0.5 text-xs font-mono tabular-nums text-right hover:bg-[#EA5B65]/12 transition-colors w-full cursor-pointer ${
+        onClick={() => onSelectPrice(rawPrice)}
+        title={`Price: ${formattedPrice} ${pair.quoteCurrency}`}
+        className={`relative ${rowGridClass} py-0.5 ${rowPriceSizeClass} font-mono tabular-nums text-right hover:bg-[#EA5B65]/12 transition-colors w-full cursor-pointer ${
           isMyOrder ? 'bg-[#EA5B65]/10 border-l-2 border-[#EA5B65]' : ''
         } ${
           showHeatmap && isTopWall
@@ -422,9 +472,9 @@ export const OrderBookView: React.FC<Props> = ({
           />
         )}
 
-        <div className="flex items-center gap-1.5 text-left relative z-10 overflow-hidden">
-          <span className="font-semibold text-[#EA5B65] truncate">
-            {formatQuotePrice(price, pair.quoteCurrency, pair.quoteDecimals)}
+        <div className="flex items-center gap-1 text-left relative z-10 min-w-0 overflow-x-auto scrollbar-none">
+          <span className="font-semibold text-[#EA5B65] whitespace-nowrap" data-testid="orderbook-ask-price">
+            {formattedPrice}
           </span>
           {isMyOrder && (
             <span className="text-[9px] px-1 rounded-[3px] bg-[#EA5B65] text-[#090D12] font-sans font-bold shrink-0">
@@ -434,16 +484,16 @@ export const OrderBookView: React.FC<Props> = ({
           {showHeatmap && isTopWall && (
             <span className="text-[9px] px-1 rounded-[3px] bg-[#2C2415] text-[#D6A85C] border border-[#D6A85C]/40 font-sans font-semibold flex items-center gap-0.5 shrink-0">
               <Flame className="w-2.5 h-2.5" />
-              <span>WALL</span>
+              <span className="hidden sm:inline">WALL</span>
             </span>
           )}
         </div>
 
-        <div className="relative z-10 text-[#E4EBEF] flex items-center justify-end gap-1">
-          <span>{formatCrypto(qty, pair.baseDecimals)}</span>
+        <div className="relative z-10 text-[#E4EBEF] flex items-center justify-end gap-1 min-w-0">
+          <span className="whitespace-nowrap">{formatCrypto(qty, pair.baseDecimals)}</span>
           {orderCount > 1 && (
             <span
-              className="text-[9px] text-[#A1AFB8] bg-[#17212B] px-1 rounded border border-[#2B3944] font-sans"
+              className="text-[9px] text-[#A1AFB8] bg-[#17212B] px-1 rounded border border-[#2B3944] font-sans shrink-0"
               title={`${orderCount} orders aggregated`}
             >
               {orderCount}x
@@ -451,7 +501,7 @@ export const OrderBookView: React.FC<Props> = ({
           )}
         </div>
 
-        <span className="text-[#71818B] relative z-10 text-right">
+        <span className="text-[#71818B] relative z-10 text-right whitespace-nowrap min-w-0">
           {formatCrypto(cumQty, pair.baseDecimals)}
         </span>
       </button>
@@ -459,18 +509,20 @@ export const OrderBookView: React.FC<Props> = ({
   };
 
   const renderBidRow = (row: AggregatedLevel, idx: number) => {
-    const { price, qty, cumQty, orderCount, densityPercent, isWall, isTopWall } = row;
+    const { price, rawPrice, qty, cumQty, orderCount, densityPercent, isWall, isTopWall } = row;
     const depthPercent =
       maxVolume > 0n ? Math.min(100, Number((safeBigInt(cumQty) * 100n) / maxVolume)) : 0;
     const userOrderSummary = getBucketUserOrderSummary(price, false);
     const isMyOrder = Boolean(userOrderSummary);
+    const formattedPrice = formatBookPrice(rawPrice, false);
 
     return (
       <button
         key={`bid-${price}-${idx}`}
         type="button"
-        onClick={() => onSelectPrice(price)}
-        className={`relative grid grid-cols-3 px-3 py-0.5 text-xs font-mono tabular-nums text-right hover:bg-[#16A879]/12 transition-colors w-full cursor-pointer ${
+        onClick={() => onSelectPrice(rawPrice)}
+        title={`Price: ${formattedPrice} ${pair.quoteCurrency}`}
+        className={`relative ${rowGridClass} py-0.5 ${rowPriceSizeClass} font-mono tabular-nums text-right hover:bg-[#16A879]/12 transition-colors w-full cursor-pointer ${
           isMyOrder ? 'bg-[#16A879]/10 border-l-2 border-[#16A879]' : ''
         } ${
           showHeatmap && isTopWall
@@ -500,9 +552,9 @@ export const OrderBookView: React.FC<Props> = ({
           />
         )}
 
-        <div className="flex items-center gap-1.5 text-left relative z-10 overflow-hidden">
-          <span className="font-semibold text-[#16A879] truncate">
-            {formatQuotePrice(price, pair.quoteCurrency, pair.quoteDecimals)}
+        <div className="flex items-center gap-1 text-left relative z-10 min-w-0 overflow-x-auto scrollbar-none">
+          <span className="font-semibold text-[#16A879] whitespace-nowrap" data-testid="orderbook-bid-price">
+            {formattedPrice}
           </span>
           {isMyOrder && (
             <span className="text-[9px] px-1 rounded-[3px] bg-[#16A879] text-[#090D12] font-sans font-bold shrink-0">
@@ -512,16 +564,16 @@ export const OrderBookView: React.FC<Props> = ({
           {showHeatmap && isTopWall && (
             <span className="text-[9px] px-1 rounded-[3px] bg-[#2C2415] text-[#D6A85C] border border-[#D6A85C]/40 font-sans font-semibold flex items-center gap-0.5 shrink-0">
               <Flame className="w-2.5 h-2.5" />
-              <span>WALL</span>
+              <span className="hidden sm:inline">WALL</span>
             </span>
           )}
         </div>
 
-        <div className="relative z-10 text-[#E4EBEF] flex items-center justify-end gap-1">
-          <span>{formatCrypto(qty, pair.baseDecimals)}</span>
+        <div className="relative z-10 text-[#E4EBEF] flex items-center justify-end gap-1 min-w-0">
+          <span className="whitespace-nowrap">{formatCrypto(qty, pair.baseDecimals)}</span>
           {orderCount > 1 && (
             <span
-              className="text-[9px] text-[#A1AFB8] bg-[#17212B] px-1 rounded border border-[#2B3944] font-sans"
+              className="text-[9px] text-[#A1AFB8] bg-[#17212B] px-1 rounded border border-[#2B3944] font-sans shrink-0"
               title={`${orderCount} orders aggregated`}
             >
               {orderCount}x
@@ -529,25 +581,27 @@ export const OrderBookView: React.FC<Props> = ({
           )}
         </div>
 
-        <span className="text-[#71818B] relative z-10 text-right">
+        <span className="text-[#71818B] relative z-10 text-right whitespace-nowrap min-w-0">
           {formatCrypto(cumQty, pair.baseDecimals)}
         </span>
       </button>
     );
   };
 
+  const isPriceChangePositive = useMemo(() => {
+    const raw = (pair.priceChangePercent24h || pair.priceChange24h || '0').replace(/[%+]/g, '').trim();
+    return !raw.startsWith('-');
+  }, [pair.priceChange24h, pair.priceChangePercent24h]);
+
   const renderSpreadBar = () => (
-    <div className="flex items-center justify-between px-3 py-1.5 bg-[#111820] border-y border-[#202B34] text-xs font-mono tabular-nums shrink-0">
-      <div className="flex items-center gap-2">
-        <span className="font-semibold text-sm text-[#E4EBEF]">
-          {formatQuotePrice(pair.lastPrice, pair.quoteCurrency, pair.quoteDecimals)}
+    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-[#111820] border-y border-[#202B34] text-xs font-mono tabular-nums shrink-0">
+      <div className="flex items-center gap-2 min-w-0 overflow-x-auto scrollbar-none">
+        <span className="font-semibold text-xs sm:text-sm text-[#E4EBEF] whitespace-nowrap" data-testid="orderbook-last-price">
+          {formatBookPrice(pair.lastPrice, true)}
         </span>
         <span
-          className={`text-[11px] font-semibold ${
-            (pair.priceChange24h || '').startsWith('+') ||
-            parseFloat(pair.priceChangePercent24h || pair.priceChange24h?.replace('+', '') || '0') >= 0
-              ? 'text-[#16A879]'
-              : 'text-[#EA5B65]'
+          className={`text-[11px] font-semibold shrink-0 ${
+            isPriceChangePositive ? 'text-[#16A879]' : 'text-[#EA5B65]'
           }`}
         >
           {pair.priceChange24h?.endsWith('%')
@@ -555,7 +609,7 @@ export const OrderBookView: React.FC<Props> = ({
             : `${pair.priceChange24h || '0.00'}%`}
         </span>
       </div>
-      <div className="text-[11px] text-[#71818B]">
+      <div className="text-[11px] text-[#71818B] whitespace-nowrap">
         <span>
           Spread: <strong className="text-[#A1AFB8]">{spreadFormatted}</strong>
         </span>
@@ -566,9 +620,9 @@ export const OrderBookView: React.FC<Props> = ({
   return (
     <div className="flex flex-col bg-[#141C24] border border-[#202B34] rounded-[8px] overflow-hidden h-full">
       {/* Header Controls */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-[#202B34] bg-[#111820]">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-2 border-b border-[#202B34] bg-[#111820]">
         <div className="flex items-center gap-2">
-          <h3 className="text-xs font-semibold text-[#E4EBEF]">Order Book</h3>
+          <h3 className="text-xs font-semibold text-[#E4EBEF] whitespace-nowrap">Order Book</h3>
 
           <div className="flex items-center bg-[#141C24] p-0.5 rounded-[6px] border border-[#202B34] gap-0.5">
             <button
@@ -639,7 +693,33 @@ export const OrderBookView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* Display Precision Selector */}
+          <div className="flex items-center gap-1">
+            <select
+              aria-label="Display Precision"
+              data-testid="display-precision-select"
+              value={String(selectedDisplayPrecision)}
+              onChange={e => handleSelectDisplayPrecision(e.target.value)}
+              title={`Display Precision (Effective: ${effectiveRowTargetDecimals} decimals)`}
+              className="bg-[#141C24] text-[#E4EBEF] border border-[#202B34] hover:border-[#8DA5B1]/60 focus:border-[#8DA5B1] rounded-[5px] px-1.5 py-1 text-[10px] font-mono font-medium outline-none cursor-pointer transition-colors"
+            >
+              {DISPLAY_PRECISION_OPTIONS.map(opt => (
+                <option key={String(opt.value)} value={String(opt.value)} className="bg-[#141C24] text-[#E4EBEF]">
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            {precisionMeta.wasAutoAdjusted && (
+              <span
+                className="text-[9px] font-mono px-1 py-0.5 rounded bg-[#1D2832] text-[#8DA5B1] border border-[#2B3944]"
+                title={`Automatically elevated to ${precisionMeta.effectivePrecision} decimals to preserve pair precision`}
+              >
+                Min {precisionMeta.effectivePrecision}
+              </span>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={toggleHeatmap}
@@ -659,9 +739,9 @@ export const OrderBookView: React.FC<Props> = ({
                 <button
                   key={opt.value}
                   type="button"
-                  onClick={() => setPrecision(opt.value)}
+                  onClick={() => setGroupingPrecision(opt.value)}
                   className={`px-1.5 py-0.5 rounded-[4px] font-semibold transition-colors cursor-pointer ${
-                    precision === opt.value
+                    groupingPrecision === opt.value
                       ? 'bg-[#8DA5B1] text-[#090D12]'
                       : 'text-[#71818B] hover:text-[#E4EBEF]'
                   }`}
@@ -676,16 +756,16 @@ export const OrderBookView: React.FC<Props> = ({
 
       {/* Tactical Wall Strip */}
       {showHeatmap && (topResistanceWall || topSupportWall) && viewMode !== 'DEPTH_D3' && (
-        <div className="grid grid-cols-2 px-3 py-1 bg-[#090D12] border-b border-[#202B34] text-[10px] font-mono tabular-nums">
-          <div className="flex items-center gap-1.5 overflow-hidden">
+        <div className="grid grid-cols-2 gap-2 px-3 py-1 bg-[#090D12] border-b border-[#202B34] text-[10px] font-mono tabular-nums">
+          <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto scrollbar-none">
             <TrendingDown className="w-3 h-3 text-[#EA5B65] shrink-0" />
             {topResistanceWall ? (
               <button
                 type="button"
-                onClick={() => onSelectPrice(topResistanceWall.price)}
-                className="flex items-center gap-1 text-[#EA5B65] hover:underline font-semibold truncate cursor-pointer"
+                onClick={() => onSelectPrice(topResistanceWall.rawPrice)}
+                className="flex items-center gap-1 text-[#EA5B65] hover:underline font-semibold whitespace-nowrap cursor-pointer"
               >
-                <span>{formatQuotePrice(topResistanceWall.price, pair.quoteCurrency, pair.quoteDecimals)}</span>
+                <span>{formatBookPrice(topResistanceWall.rawPrice, false)}</span>
                 <span className="text-[#71818B] font-normal">
                   ({formatCrypto(topResistanceWall.qty.toString(), pair.baseDecimals)})
                 </span>
@@ -695,15 +775,15 @@ export const OrderBookView: React.FC<Props> = ({
             )}
           </div>
 
-          <div className="flex items-center justify-end gap-1.5 overflow-hidden">
+          <div className="flex items-center justify-end gap-1.5 min-w-0 overflow-x-auto scrollbar-none">
             <TrendingUp className="w-3 h-3 text-[#16A879] shrink-0" />
             {topSupportWall ? (
               <button
                 type="button"
-                onClick={() => onSelectPrice(topSupportWall.price)}
-                className="flex items-center gap-1 text-[#16A879] hover:underline font-semibold truncate cursor-pointer"
+                onClick={() => onSelectPrice(topSupportWall.rawPrice)}
+                className="flex items-center gap-1 text-[#16A879] hover:underline font-semibold whitespace-nowrap cursor-pointer"
               >
-                <span>{formatQuotePrice(topSupportWall.price, pair.quoteCurrency, pair.quoteDecimals)}</span>
+                <span>{formatBookPrice(topSupportWall.rawPrice, false)}</span>
                 <span className="text-[#71818B] font-normal">
                   ({formatCrypto(topSupportWall.qty.toString(), pair.baseDecimals)})
                 </span>
@@ -739,7 +819,7 @@ export const OrderBookView: React.FC<Props> = ({
               compact
             />
           </div>
-          <div className="grid grid-cols-3 px-3 py-1 text-[10px] text-[#71818B] font-medium border-b border-[#202B34] bg-[#111820]/60">
+          <div className={`${rowGridClass} py-1 text-[10px] text-[#71818B] font-medium border-b border-[#202B34] bg-[#111820]/60`}>
             <span className="text-left">Price ({pair.quoteCurrency})</span>
             <span className="text-right">Size ({pair.baseCurrency})</span>
             <span className="text-right">Total</span>
@@ -762,7 +842,7 @@ export const OrderBookView: React.FC<Props> = ({
       )}
 
       {viewMode !== 'DEPTH_D3' && viewMode !== 'HYBRID' && (
-        <div className="grid grid-cols-3 px-3 py-1.5 text-[11px] text-[#71818B] font-medium border-b border-[#202B34] bg-[#111820]/60">
+        <div className={`${rowGridClass} py-1.5 text-[11px] text-[#71818B] font-medium border-b border-[#202B34] bg-[#111820]/60`}>
           <span className="text-left">Price ({pair.quoteCurrency})</span>
           <span className="text-right">Size ({pair.baseCurrency})</span>
           <span className="text-right">Total</span>
@@ -838,7 +918,10 @@ export const OrderBookView: React.FC<Props> = ({
           {displayAsks.length} Asks · {displayBids.length} Bids
         </span>
         <span className="text-[#A1AFB8]">
-          {precision === 'exact' ? 'Exact Precision' : `Grouped (${precision})`}
+          {selectedDisplayPrecision === 'auto'
+            ? `Auto (${effectiveRowTargetDecimals} dec)`
+            : `${effectiveRowTargetDecimals} Decimals${precisionMeta.wasAutoAdjusted ? ' (Min Enforced)' : ''}`}{' '}
+          · {groupingPrecision === 'exact' ? 'Exact' : `Group ${groupingPrecision}`}
         </span>
       </div>
     </div>

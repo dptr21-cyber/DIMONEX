@@ -74,9 +74,12 @@ export interface UserChartPreferences {
   crosshairMode?: 'NORMAL' | 'MAGNET';
 }
 
+export type OrderBookDisplayPrecision = 'auto' | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18;
+
 export interface UserTradingPreferences {
   spotLayout: SpotLayoutPreset;
   hideRecentTradesInChartFocus?: boolean;
+  orderBookDisplayPrecision?: OrderBookDisplayPrecision;
   chartSettings?: UserChartPreferences;
   updatedAt: number;
 }
@@ -624,6 +627,8 @@ export interface TradingPair {
   quoteCurrency: string;
   baseDecimals: number;
   quoteDecimals: number;
+  priceDecimals?: number;
+  tickSize?: string;
   minOrderSize: string; // in base units
   maxOrderSize: string;
   makerFeeBps: number;  // 10 = 0.10%
