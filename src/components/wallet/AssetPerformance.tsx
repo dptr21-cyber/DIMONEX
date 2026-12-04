@@ -24,7 +24,8 @@ import {
   Layers,
   BarChart2
 } from 'lucide-react';
-import { UserBalance } from '../../types/index.js';
+import { TradingPairItem, UserBalance } from '../../types/index.js';
+import { formatCryptoBalance, parseBalanceDecimal, safeBigInt } from '../../lib/formatters.js';
 import { AssetIcon } from '../ui/AssetIcon.js';
 import { Button } from '../ui/Button.js';
 
@@ -76,6 +77,8 @@ interface HoldingPerformance {
 
 interface AssetPerformanceProps {
   balances: UserBalance[];
+  pairs?: TradingPairItem[];
+  usdtIdrRate?: number;
   onNavigateTrade?: (pairId: string) => void;
   hideBalance?: boolean;
   defaultCurrencyRegion?: CurrencyRegion;
@@ -83,6 +86,8 @@ interface AssetPerformanceProps {
 
 export const AssetPerformance: React.FC<AssetPerformanceProps> = ({
   balances,
+  pairs = [],
+  usdtIdrRate = 16350,
   onNavigateTrade,
   hideBalance = false,
   defaultCurrencyRegion = 'IDR',
@@ -95,6 +100,7 @@ export const AssetPerformance: React.FC<AssetPerformanceProps> = ({
   const [viewMode, setViewMode] = useState<'CARDS' | 'TABLE'>('CARDS');
 
   const curr = CURRENCY_REGIONS[currencyRegion] || CURRENCY_REGIONS.IDR;
+  const effectiveRateVsUSD = curr.code === 'IDR' && usdtIdrRate > 0 ? usdtIdrRate : curr.rateVsUSD;
 
   const handleSelectRegion = (region: CurrencyRegion) => {
     setCurrencyRegion(region);
@@ -102,7 +108,7 @@ export const AssetPerformance: React.FC<AssetPerformanceProps> = ({
   };
 
   const formatValueInRegion = (usdValue: number, overrideDecimals?: number): string => {
-    const converted = usdValue * curr.rateVsUSD;
+    const converted = usdValue * effectiveRateVsUSD;
     const decimals = overrideDecimals !== undefined ? overrideDecimals : curr.decimalPlaces;
 
     const formattedNum = converted.toLocaleString(curr.locale, {
@@ -257,22 +263,64 @@ export const AssetPerformance: React.FC<AssetPerformanceProps> = ({
       }
     };
 
-    let totalCryptoValUSD = 0;
-    const rawHoldings = ['BTC', 'ETH', 'SOL', 'USDT'].map(sym => {
-      const b = balances.find(item => item.currency === sym);
-      let amount = 0;
-      if (b) {
-        const avail = parseFloat(b.available ? String(b.available) : b.balanceAvailable) || 0;
-        const locked = parseFloat(b.locked ? String(b.locked) : b.balanceLocked) || 0;
-        amount = avail + locked;
+    const safeRateIdr = usdtIdrRate > 0 ? usdtIdrRate : 16350;
+    const resolveLiveUsdPrice = (sym: string, fallbackUsd: number): number => {
+      if (sym === 'USDT' || sym === 'USDC') return 1.0;
+      const idrPair = pairs.find(p => p.baseCurrency === sym && p.quoteCurrency === 'IDR');
+      if (idrPair && idrPair.lastPrice) {
+        const pxIdr = Number(safeBigInt(idrPair.lastPrice)) / (10 ** (idrPair.quoteDecimals ?? 2));
+        if (pxIdr > 0) return pxIdr / safeRateIdr;
       }
-      const cfg = assetConfigs[sym];
-      const valUSD = amount * cfg.priceUSD;
+      const usdtPair = pairs.find(p => p.baseCurrency === sym && p.quoteCurrency === 'USDT');
+      if (usdtPair && usdtPair.lastPrice) {
+        const pxUsdt = Number(safeBigInt(usdtPair.lastPrice)) / (10 ** (usdtPair.quoteDecimals ?? 6));
+        if (pxUsdt > 0) return pxUsdt;
+      }
+      return fallbackUsd;
+    };
+
+    const extraSymbols = balances
+      .filter(b => {
+        const sym = (b.currency || '').toUpperCase();
+        if (!sym || sym === 'IDR' || sym in assetConfigs) return false;
+        const dec = sym === 'USDT' || sym === 'USDC' ? 6 : 8;
+        return parseBalanceDecimal(b, 'available', dec) + parseBalanceDecimal(b, 'locked', dec) > 0;
+      })
+      .map(b => b.currency.toUpperCase());
+
+    const symbolsToShow = Array.from(new Set(['BTC', 'ETH', 'SOL', 'USDT', ...extraSymbols]));
+
+    let totalCryptoValUSD = 0;
+    const rawHoldings = symbolsToShow.map(sym => {
+      const pairInfo = pairs.find(p => p.baseCurrency === sym);
+      const dec = sym === 'USDT' || sym === 'USDC' ? 6 : (pairInfo?.baseDecimals ?? 8);
+      const b = balances.find(item => item.currency.toUpperCase() === sym);
+      const avail = parseBalanceDecimal(b, 'available', dec);
+      const locked = parseBalanceDecimal(b, 'locked', dec);
+      const amount = avail + locked;
+
+      const baseCfg = assetConfigs[sym];
+      const livePriceUSD = resolveLiveUsdPrice(sym, baseCfg?.priceUSD ?? 0);
+      const valUSD = amount * livePriceUSD;
       totalCryptoValUSD += valUSD;
-      return { sym, amount, cfg, valUSD };
+
+      const cfg = baseCfg
+        ? { ...baseCfg, priceUSD: livePriceUSD }
+        : {
+            name: pairInfo?.baseName || sym,
+            priceUSD: livePriceUSD,
+            roiRates: { '24H': 0, '7D': 0, '30D': 0 },
+            trend: {
+              '24H': [{ time: '00:00', priceUSD: livePriceUSD }, { time: 'Now', priceUSD: livePriceUSD }],
+              '7D': [{ time: 'Day 1', priceUSD: livePriceUSD }, { time: 'Today', priceUSD: livePriceUSD }],
+              '30D': [{ time: 'Wk 1', priceUSD: livePriceUSD }, { time: 'Current', priceUSD: livePriceUSD }],
+            },
+          };
+
+      return { sym, dec, amount, cfg, valUSD };
     });
 
-    return rawHoldings.map(({ sym, amount, cfg, valUSD }) => {
+    return rawHoldings.map(({ sym, dec, amount, cfg, valUSD }) => {
       const allocPct = totalCryptoValUSD > 0 ? (valUSD / totalCryptoValUSD) * 100 : 0;
       const roi24h = cfg.roiRates['24H'];
       const roi7d = cfg.roiRates['7D'];
@@ -281,6 +329,7 @@ export const AssetPerformance: React.FC<AssetPerformanceProps> = ({
       return {
         symbol: sym,
         name: cfg.name,
+        decimals: dec,
         amount,
         currentPriceUSD: cfg.priceUSD,
         allocationPct: allocPct,
@@ -292,7 +341,7 @@ export const AssetPerformance: React.FC<AssetPerformanceProps> = ({
         trendSeries: cfg.trend
       };
     });
-  }, [balances]);
+  }, [balances, pairs, usdtIdrRate]);
 
   const CustomRechartsTooltip = ({ active, payload }: any) => {
     if (active && payload && payload.length) {
@@ -434,7 +483,7 @@ export const AssetPerformance: React.FC<AssetPerformanceProps> = ({
                     <div className="flex items-baseline justify-between text-xs">
                       <span className="text-[#71818B] font-sans">Ledger Balance:</span>
                       <span className="font-semibold text-[#E4EBEF]">
-                        {hideBalance ? '••••' : `${h.amount} ${h.symbol}`}
+                        {hideBalance ? '••••' : formatCryptoBalance(h.amount, h.symbol, (h as any).decimals ?? 8, false)}
                       </span>
                     </div>
                     <div className="flex items-baseline justify-between text-xs">
@@ -560,7 +609,7 @@ export const AssetPerformance: React.FC<AssetPerformanceProps> = ({
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right text-[#E4EBEF] font-semibold">
-                      {hideBalance ? '••••' : `${h.amount} ${h.symbol}`}
+                      {hideBalance ? '••••' : formatCryptoBalance(h.amount, h.symbol, (h as any).decimals ?? 8, false)}
                     </td>
                     <td className="py-3 px-3 text-right font-semibold text-[#E4EBEF]">
                       {hideBalance ? '••••' : formatValueInRegion(h.amount * h.currentPriceUSD)}

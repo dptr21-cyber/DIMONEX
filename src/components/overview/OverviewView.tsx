@@ -21,7 +21,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { TradingPairItem, UserBalance, UserProfile } from '../../types/index.js';
-import { formatQuotePrice, formatPairVolume, formatCrypto, formatIDR } from '../../lib/formatters.js';
+import { formatQuotePrice, formatPairVolume, formatCrypto, formatIDR, safeBigInt } from '../../lib/formatters.js';
 import { Button } from '../ui/Button.js';
 import { AssetIcon } from '../ui/AssetIcon.js';
 import {
@@ -106,18 +106,14 @@ export const OverviewView: React.FC<OverviewProps> = ({
     const idrBal = balances.find(b => b.currency === 'IDR');
     const usdtBal = balances.find(b => b.currency === 'USDT');
     const nonZeroAssets = balances.filter(b => {
-      try {
-        return (
-          BigInt(b.balanceAvailable || b.available || '0') > 0n ||
-          BigInt(b.balanceLocked || b.locked || '0') > 0n
-        );
-      } catch {
-        return false;
-      }
+      return (
+        safeBigInt(b.balanceAvailable || '0') > 0n ||
+        safeBigInt(b.balanceLocked || '0') > 0n
+      );
     }).length;
     return {
-      idrAvailable: idrBal ? formatIDR(idrBal.balanceAvailable || idrBal.available || '0') : 'Rp 0',
-      usdtAvailable: usdtBal ? formatCrypto(usdtBal.balanceAvailable || usdtBal.available || '0', 6) : '0.00',
+      idrAvailable: idrBal ? formatIDR(idrBal.balanceAvailable || '0') : 'Rp 0',
+      usdtAvailable: usdtBal ? formatCrypto(usdtBal.balanceAvailable || '0', 6) : '0.00',
       nonZeroAssets,
     };
   }, [user, balances]);

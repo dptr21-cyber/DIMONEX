@@ -19,7 +19,7 @@ import {
   Wallet
 } from 'lucide-react';
 import { TradingPairItem, UserBalance } from '../../types/index.js';
-import { formatQuotePrice, formatPairVolume, safeBigInt } from '../../lib/formatters.js';
+import { formatQuotePrice, formatPairVolume, safeBigInt, parseBalanceDecimal } from '../../lib/formatters.js';
 import { AssetIcon } from '../ui/AssetIcon.js';
 import { DIMONEX_HERO_BANNER_SRC } from '../ui/DimonexBrand.js';
 import { StatusBadge } from '../ui/StatusBadge.js';
@@ -60,18 +60,10 @@ export const MobileHomeView: React.FC<MobileHomeViewProps> = ({
 
     balances.forEach(b => {
       const curr = (b.currency || '').toUpperCase();
-      const dec = curr === 'IDR' ? 2 : curr === 'USDT' ? 6 : 8;
-      const divisor = 10 ** dec;
-      const avail =
-        parseFloat(b.displayAvailable) ||
-        parseFloat(b.available as string) ||
-        parseFloat(b.balanceAvailable) / divisor ||
-        0;
-      const locked =
-        parseFloat(b.displayLocked) ||
-        parseFloat(b.locked as string) ||
-        parseFloat(b.balanceLocked) / divisor ||
-        0;
+      const matchedPair = pairs.find(p => p.baseCurrency === curr);
+      const dec = matchedPair?.baseDecimals ?? (curr === 'IDR' ? 2 : (curr === 'USDT' || curr === 'USDC') ? 6 : 8);
+      const avail = parseBalanceDecimal(b, 'available', dec);
+      const locked = parseBalanceDecimal(b, 'locked', dec);
       const qty = avail + locked;
       if (qty <= 0) return;
 

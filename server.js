@@ -8071,6 +8071,7 @@ var RedisCacheManager = class {
     this.enabled = false;
     this.connected = false;
     this.lastError = null;
+    this.lastSubscriberError = null;
     this.memCache = /* @__PURE__ */ new Map();
     this.memRateLimits = /* @__PURE__ */ new Map();
     this.memIdempLocks = /* @__PURE__ */ new Map();
@@ -8094,7 +8095,12 @@ var RedisCacheManager = class {
       maxRetriesPerRequest: 1,
       connectTimeout: 3e3,
       enableReadyCheck: true,
-      retryStrategy: (times) => Math.min(times * 500, 5e3)
+      retryStrategy: (times) => {
+        if (this.lastError && /ENOTFOUND|EAI_AGAIN/i.test(this.lastError)) {
+          return Math.min(times * 5e3, 6e4);
+        }
+        return Math.min(times * 500, 15e3);
+      }
     };
     try {
       if (redisUrl) {
@@ -8112,15 +8118,19 @@ var RedisCacheManager = class {
         this.connected = true;
         this.lastError = null;
         console.log("[DIMONEX Redis] Terhubung & siap (cache + rate-limit + idempotency aktif).");
+        if (this.pubsubHandlers.size > 0) {
+          this.ensureSubscriber();
+        }
       });
       this.client.on("close", () => {
         this.connected = false;
       });
       this.client.on("error", (err) => {
         this.connected = false;
-        if (this.lastError !== err.message) {
-          this.lastError = err.message;
-          console.warn("[DIMONEX Redis] Koneksi terganggu, menggunakan fallback memori sementara:", err.message);
+        const msg = err?.message || "Redis connection unavailable";
+        if (this.lastError !== msg) {
+          this.lastError = msg;
+          console.log("[DIMONEX Redis] Mode fallback memori aktif (Redis tidak terjangkau:", msg + ")");
         }
       });
     } catch (err) {
@@ -8301,12 +8311,16 @@ var RedisCacheManager = class {
     return false;
   }
   ensureSubscriber() {
-    if (!this.client || !this.enabled) return null;
+    if (!this.client || !this.enabled || !this.connected) return null;
     if (this.subscriber) return this.subscriber;
     try {
       this.subscriber = this.client.duplicate();
       this.subscriber.on("error", (err) => {
-        console.warn("[DIMONEX Redis PubSub] Subscriber error:", err.message);
+        const msg = err?.message || "Redis PubSub unavailable";
+        if (this.lastSubscriberError !== msg) {
+          this.lastSubscriberError = msg;
+          console.log("[DIMONEX Redis PubSub] Subscriber fallback aktif:", msg);
+        }
       });
       this.subscriber.on("message", (channel, message) => {
         const handlers = this.pubsubHandlers.get(channel);
@@ -8319,6 +8333,7 @@ var RedisCacheManager = class {
         }
       });
       this.subscriber.on("ready", () => {
+        this.lastSubscriberError = null;
         if (!this.subscriber) return;
         for (const ch of this.pubsubHandlers.keys()) {
           this.subscriber.subscribe(ch).catch(() => {
@@ -8357,7 +8372,7 @@ var RedisCacheManager = class {
     }
     set.add(handler);
     const sub = this.ensureSubscriber();
-    if (sub && isNewChannel) {
+    if (sub && isNewChannel && sub.status === "ready") {
       sub.subscribe(channel).catch(() => {
       });
     }
@@ -8367,7 +8382,7 @@ var RedisCacheManager = class {
       current.delete(handler);
       if (current.size === 0) {
         this.pubsubHandlers.delete(channel);
-        if (this.subscriber) {
+        if (this.subscriber && this.subscriber.status === "ready") {
           this.subscriber.unsubscribe(channel).catch(() => {
           });
         }

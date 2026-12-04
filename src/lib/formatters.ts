@@ -254,6 +254,85 @@ export function formatCrypto(units: string | bigint | number, decimals: number, 
   }
 }
 
+/**
+ * Safely parse a balance entry to a JS number for UI valuation/display.
+ * Never parses formatted display strings (like "Rp 10.000" or "1,000.00 USDT")
+ * which break parseFloat(). Always uses authoritative raw BigInt units first,
+ * then falls back to unformatted decimal string.
+ */
+export function parseBalanceDecimal(
+  balance: {
+    balanceAvailable?: string;
+    balanceLocked?: string;
+    available?: string | number;
+    locked?: string | number;
+  } | undefined | null,
+  field: 'available' | 'locked',
+  decimals: number
+): number {
+  if (!balance) return 0;
+  const dec = Math.max(0, Math.trunc(decimals || 0));
+  const unitsVal = field === 'available' ? balance.balanceAvailable : balance.balanceLocked;
+  if (unitsVal !== undefined && unitsVal !== null && String(unitsVal).trim() !== '') {
+    const decimalStr = formatUnitsToDecimal(String(unitsVal).trim(), dec, false);
+    const num = Number(decimalStr);
+    if (Number.isFinite(num)) return num;
+  }
+  const plainVal = field === 'available' ? balance.available : balance.locked;
+  if (plainVal !== undefined && plainVal !== null && String(plainVal).trim() !== '') {
+    const cleaned = String(plainVal).trim().replace(/,/g, '');
+    const num = Number(cleaned);
+    if (Number.isFinite(num)) return num;
+  }
+  return 0;
+}
+
+/**
+ * Format crypto balance using consistent standard crypto convention:
+ * - Dot (.) as decimal separator, comma (,) as thousands separator (en-US)
+ * - Trims trailing decimal zeros without rounding to 3 decimals (prevents 676.925378 -> 676,925 confusion)
+ */
+export function formatCryptoBalance(
+  unitsOrAmount: string | bigint | number,
+  currencySymbol: string,
+  decimals: number,
+  isRawUnits = false
+): string {
+  try {
+    const dec = Math.max(0, Math.min(8, Math.trunc(decimals || 8)));
+    let rawStr: string;
+    if (isRawUnits) {
+      rawStr = formatUnitsToDecimal(unitsOrAmount, Math.max(0, Math.trunc(decimals || 8)), true);
+    } else {
+      const num = typeof unitsOrAmount === 'number' ? unitsOrAmount : Number(String(unitsOrAmount).replace(/,/g, ''));
+      if (!Number.isFinite(num) || num === 0) {
+        return `0 ${currencySymbol}`;
+      }
+      rawStr = num.toFixed(dec).replace(/\.?0+$/, '');
+    }
+
+    if (!rawStr || rawStr === '0' || rawStr === '-0') {
+      return `0 ${currencySymbol}`;
+    }
+
+    const isNeg = rawStr.startsWith('-');
+    const unsigned = isNeg ? rawStr.slice(1) : rawStr;
+    const [intRaw = '0', fracRaw = ''] = unsigned.split('.');
+    let formattedInt = intRaw;
+    try {
+      formattedInt = BigInt(intRaw).toLocaleString('en-US');
+    } catch {
+      formattedInt = Number(intRaw || '0').toLocaleString('en-US');
+    }
+    const cleanFrac = fracRaw.slice(0, dec).replace(/0+$/, '');
+    const sign = isNeg ? '-' : '';
+    const numberPart = cleanFrac ? `${sign}${formattedInt}.${cleanFrac}` : `${sign}${formattedInt}`;
+    return currencySymbol ? `${numberPart} ${currencySymbol}` : numberPart;
+  } catch {
+    return currencySymbol ? `0 ${currencySymbol}` : '0';
+  }
+}
+
 export function formatTimestamp(epochMs: number): string {
   const d = new Date(epochMs);
   return d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });

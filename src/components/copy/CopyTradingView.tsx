@@ -29,6 +29,7 @@ import { StatusBadge } from '../ui/StatusBadge.js';
 import { EmptyState } from '../ui/StateViews.js';
 import { useToast } from '../ui/Toast.js';
 import { safeFetchJson } from '../../lib/safeFetch.js';
+import { parseBalanceDecimal } from '../../lib/formatters.js';
 import { UserProfile, UserBalance } from '../../types/index.js';
 
 interface Props {
@@ -146,17 +147,7 @@ function formatCurrencyValue(currency: 'USDT' | 'IDR', num: number, signed = fal
 function getSpotAvailableNumber(balances: UserBalance[], currency: 'USDT' | 'IDR'): number {
   const b = balances.find(item => item.currency === currency);
   if (!b) return 0;
-  if (b.displayAvailable !== undefined && b.displayAvailable !== '') {
-    const parsed = parseFloat(String(b.displayAvailable));
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  if (b.available !== undefined) {
-    const parsed = parseFloat(String(b.available));
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  const divisor = currency === 'IDR' ? 100 : 1_000_000;
-  const raw = parseFloat(String(b.balanceAvailable || '0'));
-  return Number.isFinite(raw) ? raw / divisor : 0;
+  return parseBalanceDecimal(b, 'available', currency === 'IDR' ? 2 : 6);
 }
 
 export const CopyTradingView: React.FC<Props> = ({

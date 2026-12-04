@@ -52,6 +52,7 @@ export function createDimonexViteConfig(options: CreateDimonexViteConfigOptions 
 
   return {
     root: rootPath,
+    envDir: workspaceRoot,
     publicDir: path.resolve(workspaceRoot, 'public'),
     plugins: [react(), tailwindcss()],
     define: options.target

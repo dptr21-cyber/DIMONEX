@@ -15,7 +15,7 @@ import { StatusBadge } from '../ui/StatusBadge.js';
 import { AssetIcon } from '../ui/AssetIcon.js';
 import { useToast } from '../ui/Toast.js';
 import { UserProfile, UserBalance, TradingPairItem } from '../../types/index.js';
-import { safeBigInt } from '../../lib/formatters.js';
+import { safeBigInt, parseBalanceDecimal } from '../../lib/formatters.js';
 
 interface Props {
   user: UserProfile | null;
@@ -118,14 +118,12 @@ export const ConvertView: React.FC<Props> = ({
   const fromBalanceFormatted = useMemo(() => {
     const b = balances.find(item => item.currency === fromAsset);
     if (!b) return '0';
-    const dec = fromAsset === 'IDR' ? 2 : fromAsset === 'USDT' ? 6 : 8;
-    const val =
-      parseFloat(b.displayAvailable) ||
-      parseFloat(b.available as string) ||
-      parseFloat(b.balanceAvailable) / (10 ** dec) ||
-      0;
+    const curr = fromAsset.toUpperCase();
+    const matchedPair = pairs.find(p => p.baseCurrency === curr);
+    const dec = matchedPair?.baseDecimals ?? (curr === 'IDR' ? 2 : (curr === 'USDT' || curr === 'USDC') ? 6 : 8);
+    const val = parseBalanceDecimal(b, 'available', dec);
     return val > 0 ? val.toString() : '0';
-  }, [balances, fromAsset]);
+  }, [balances, fromAsset, pairs]);
 
   useEffect(() => {
     const timer = setInterval(() => {

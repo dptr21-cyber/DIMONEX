@@ -24,7 +24,7 @@ import {
   Calendar
 } from 'lucide-react';
 import { UserBalance, UserProfile, TradingPairItem } from '../../types/index.js';
-import { formatIDR, safeBigInt } from '../../lib/formatters.js';
+import { formatIDR, formatCryptoBalance, parseBalanceDecimal, safeBigInt } from '../../lib/formatters.js';
 import { apiFetch } from '../../lib/safeFetch.js';
 import { Button } from '../ui/Button.js';
 import { Input } from '../ui/Input.js';
@@ -379,42 +379,57 @@ export const WalletView: React.FC<Props> = ({
       });
   }, [selectedAsset, selectedNetwork]);
 
-  const getAssetPriceIDR = useCallback((symbol: string): number => {
-    if (symbol === 'IDR') return 1;
+  const usdtPriceIDR = useMemo(() => {
+    const usdtIdrPair = pairs.find(p => p.baseCurrency === 'USDT' && p.quoteCurrency === 'IDR');
+    if (usdtIdrPair && usdtIdrPair.lastPrice) {
+      const dec = usdtIdrPair.quoteDecimals ?? 2;
+      const rate = Number(safeBigInt(usdtIdrPair.lastPrice)) / (10 ** dec);
+      if (rate > 0) return rate;
+    }
+    return 16350;
+  }, [pairs]);
 
-    const pair = pairs.find(p => p.baseCurrency === symbol && p.quoteCurrency === 'IDR');
-    if (pair && pair.lastPrice) {
-      const dec = pair.quoteDecimals ?? 2;
-      const priceNum = Number(safeBigInt(pair.lastPrice)) / (10 ** dec);
+  const getAssetPriceIDR = useCallback((symbol: string): number => {
+    const upper = symbol.toUpperCase();
+    if (upper === 'IDR') return 1;
+    if (upper === 'USDT' || upper === 'USDC') return usdtPriceIDR;
+
+    const idrPair = pairs.find(p => p.baseCurrency === upper && p.quoteCurrency === 'IDR');
+    if (idrPair && idrPair.lastPrice) {
+      const dec = idrPair.quoteDecimals ?? 2;
+      const priceNum = Number(safeBigInt(idrPair.lastPrice)) / (10 ** dec);
       if (priceNum > 0) return priceNum;
+    }
+
+    const usdtPair = pairs.find(p => p.baseCurrency === upper && p.quoteCurrency === 'USDT');
+    if (usdtPair && usdtPair.lastPrice) {
+      const dec = usdtPair.quoteDecimals ?? 6;
+      const priceUsdt = Number(safeBigInt(usdtPair.lastPrice)) / (10 ** dec);
+      if (priceUsdt > 0) return priceUsdt * usdtPriceIDR;
     }
 
     const benchmarks: Record<string, number> = {
       BTC: 1450000000,
       ETH: 48500000,
       SOL: 2850000,
-      USDT: 16350,
       TON: 85000,
       DOGE: 5500
     };
-    return benchmarks[symbol] || 50000;
-  }, [pairs]);
+    return benchmarks[upper] || 0;
+  }, [pairs, usdtPriceIDR]);
 
-  const { totalEstimatedIDR, assetHoldings, allocationData } = useMemo(() => {
+  const { totalEstimatedIDR, totalEstimatedUSDT, assetHoldings, allocationData } = useMemo(() => {
     let totalIDR = 0;
 
     const holdings = allAvailableTokens.map(tok => {
       const curr = tok.symbol;
+      const decimals = tok.decimals ?? (curr === 'IDR' ? 2 : (curr === 'USDT' || curr === 'USDC' ? 6 : 8));
       const b = balances.find(item => item.currency === curr);
-      let avail = 0;
-      let locked = 0;
-
-      if (b) {
-        const decimals = curr === 'IDR' ? 2 : (curr === 'USDT' ? 6 : 8);
-        const divisor = 10 ** decimals;
-        avail = parseFloat(b.displayAvailable) || parseFloat(b.available as string) || (parseFloat(b.balanceAvailable) / divisor) || 0;
-        locked = parseFloat(b.displayLocked) || parseFloat(b.locked as string) || (parseFloat(b.balanceLocked) / divisor) || 0;
-      }
+      const avail = parseBalanceDecimal(b, 'available', decimals);
+      const locked = parseBalanceDecimal(b, 'locked', decimals);
+      const availableUnits = b?.balanceAvailable || '0';
+      const lockedUnits = b?.balanceLocked || '0';
+      const totalUnits = (safeBigInt(availableUnits) + safeBigInt(lockedUnits)).toString();
 
       const total = avail + locked;
       const price = getAssetPriceIDR(curr);
@@ -424,9 +439,13 @@ export const WalletView: React.FC<Props> = ({
       return {
         currency: curr,
         name: tok.name,
+        decimals,
         available: avail,
         locked,
         total,
+        availableUnits,
+        lockedUnits,
+        totalUnits,
         valIDR,
         priceIDR: price
       };
@@ -452,8 +471,9 @@ export const WalletView: React.FC<Props> = ({
         };
       });
 
-    return { totalEstimatedIDR: totalIDR, assetHoldings: holdings, allocationData: allocation };
-  }, [allAvailableTokens, balances, getAssetPriceIDR]);
+    const totalUSDT = usdtPriceIDR > 0 ? totalIDR / usdtPriceIDR : 0;
+    return { totalEstimatedIDR: totalIDR, totalEstimatedUSDT: totalUSDT, assetHoldings: holdings, allocationData: allocation };
+  }, [allAvailableTokens, balances, getAssetPriceIDR, usdtPriceIDR]);
 
   const fetchTransactions = useCallback(async () => {
     const token = localStorage.getItem('dimonex_auth_token');
@@ -658,14 +678,17 @@ export const WalletView: React.FC<Props> = ({
               </button>
             </div>
 
-            <div className="flex items-baseline gap-3 font-mono tabular-nums">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 font-mono tabular-nums">
               <h2 className="text-2xl lg:text-3xl font-semibold text-[#E4EBEF] tracking-tight">
                 {hideBalance ? 'Rp ••••••••••' : formatIDR(String(Math.round(totalEstimatedIDR * 100)))}
               </h2>
-              <span className="text-xs text-[#71818B]">
+              <span className="text-xs text-[#A1AFB8]">
                 {hideBalance
-                  ? '≈ $••••'
-                  : `≈ $${(totalEstimatedIDR / 16350).toLocaleString('en-US', { maximumFractionDigits: 2 })} USDT`}
+                  ? '≈ •••• USDT'
+                  : `≈ ${totalEstimatedUSDT.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT`}
+              </span>
+              <span className="text-[11px] text-[#71818B]">
+                (1 USDT = Rp {Math.round(usdtPriceIDR).toLocaleString('id-ID')})
               </span>
             </div>
 
@@ -811,22 +834,22 @@ export const WalletView: React.FC<Props> = ({
                         {hideBalance
                           ? '••••'
                           : h.currency === 'IDR'
-                          ? formatIDR(String(Math.round(h.available * 100)))
-                          : `${h.available.toLocaleString()} ${h.currency}`}
+                          ? formatIDR(h.availableUnits)
+                          : formatCryptoBalance(h.availableUnits, h.currency, h.decimals, true)}
                       </td>
                       <td className="py-3 px-4 text-right text-[#D6A85C]">
                         {hideBalance
                           ? '••••'
                           : h.currency === 'IDR'
-                          ? formatIDR(String(Math.round(h.locked * 100)))
-                          : `${h.locked.toLocaleString()} ${h.currency}`}
+                          ? formatIDR(h.lockedUnits)
+                          : formatCryptoBalance(h.lockedUnits, h.currency, h.decimals, true)}
                       </td>
                       <td className="py-3 px-4 text-right font-semibold text-[#E4EBEF]">
                         {hideBalance
                           ? '••••'
                           : h.currency === 'IDR'
-                          ? formatIDR(String(Math.round(h.total * 100)))
-                          : `${h.total.toLocaleString()} ${h.currency}`}
+                          ? formatIDR(h.totalUnits)
+                          : formatCryptoBalance(h.totalUnits, h.currency, h.decimals, true)}
                       </td>
                       <td className="py-3 px-4 text-right font-semibold text-[#E4EBEF]">
                         {hideBalance ? '••••' : formatIDR(String(Math.round(h.valIDR * 100)))}
@@ -875,7 +898,13 @@ export const WalletView: React.FC<Props> = ({
             </div>
           </div>
 
-          <AssetPerformance balances={balances} onNavigateTrade={onNavigateTrade} hideBalance={hideBalance} />
+          <AssetPerformance
+            balances={balances}
+            pairs={pairs}
+            usdtIdrRate={usdtPriceIDR}
+            onNavigateTrade={onNavigateTrade}
+            hideBalance={hideBalance}
+          />
         </div>
       )}
 

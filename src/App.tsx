@@ -291,8 +291,9 @@ function AppContent() {
     const nextAvail = curAvail + deltaAvail > 0n ? curAvail + deltaAvail : 0n;
     const nextLocked = curLocked + deltaLocked > 0n ? curLocked + deltaLocked : 0n;
     const nextTotal = nextAvail + nextLocked;
-    const isIdr = b.currency.toUpperCase() === 'IDR';
-    const dec = isIdr ? 2 : 8;
+    const upperCurr = b.currency.toUpperCase();
+    const isIdr = upperCurr === 'IDR';
+    const dec = isIdr ? 2 : (upperCurr === 'USDT' || upperCurr === 'USDC') ? 6 : 8;
     return {
       ...b,
       balanceAvailable: nextAvail.toString(),
