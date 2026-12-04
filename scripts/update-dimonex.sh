@@ -405,6 +405,15 @@ if $ROLLBACK_MODE; then
   exit 0
 fi
 
+if ! $BACKUP_ONLY && command -v df >/dev/null 2>&1; then
+  FREE_MB="$(df -Pm "$APP_DIR" | awk 'NR==2 {print $4}' || echo 0)"
+  if [[ "$FREE_MB" =~ ^[0-9]+$ ]] && [[ "$FREE_MB" -lt 300 ]]; then
+    log_err "Ruang disk tersisa hanya ${FREE_MB} MB (minimal 300 MB dibutuhkan untuk backup & build)."
+    log_err "Bersihkan disk dulu (misal: docker image prune -af && npm cache clean --force && sudo journalctl --vacuum-time=2d)."
+    exit 1
+  fi
+fi
+
 LAST_BACKUP_DIR=""
 run_backup
 
@@ -434,15 +443,28 @@ if [[ "$PREV_SHA" == "$REMOTE_SHA" ]] && ! $FORCE_UPDATE; then
   exit 0
 fi
 
-# Tangani perubahan lokal pada file hasil build (server.js / mm-api.js) agar git pull tidak bentrok
-DIRTY_FILES="$(git diff --name-only HEAD || true)"
+# Tangani perubahan lokal pada file hasil build (server.js / mm-api.js),
+# live state (server/data/*), dan tuning RAM lokal (ecosystem.config.cjs)
+# Abaikan perubahan permission file (chmod +x) via core.fileMode=false
+DIRTY_FILES="$(git -c core.fileMode=false diff --name-only HEAD || true)"
+RESTORE_LIVE_DATA=false
+RESTORE_ECOSYSTEM=false
 if [[ -n "$DIRTY_FILES" ]]; then
   NON_GENERATED=()
   GENERATED_TO_RESET=()
+  LIVE_DATA_TO_RESET=()
   while IFS= read -r f; do
     [[ -z "$f" ]] && continue
     case "$f" in
       server.js|mm-api.js)
+        GENERATED_TO_RESET+=("$f")
+        ;;
+      server/data/*)
+        LIVE_DATA_TO_RESET+=("$f")
+        ;;
+      ecosystem.config.cjs)
+        RESTORE_ECOSYSTEM=true
+        cp -p "$APP_DIR/ecosystem.config.cjs" "$LAST_BACKUP_DIR/ecosystem.config.cjs.local"
         GENERATED_TO_RESET+=("$f")
         ;;
       *)
@@ -459,8 +481,14 @@ if [[ -n "$DIRTY_FILES" ]]; then
   fi
 
   if [[ ${#GENERATED_TO_RESET[@]} -gt 0 ]]; then
-    log_info "Mereset file bundle hasil build lokal (${GENERATED_TO_RESET[*]}) sebelum git pull (sudah di-backup)."
+    log_info "Mengamankan sementara file (${GENERATED_TO_RESET[*]}) sebelum git pull (sudah di-backup)."
     git checkout -- "${GENERATED_TO_RESET[@]}"
+  fi
+
+  if [[ ${#LIVE_DATA_TO_RESET[@]} -gt 0 ]]; then
+    log_info "Mengamankan live runtime state server/data/ sementara sebelum git pull..."
+    git checkout -- "${LIVE_DATA_TO_RESET[@]}"
+    RESTORE_LIVE_DATA=true
   fi
 fi
 
@@ -469,6 +497,16 @@ if [[ "$PREV_SHA" != "$REMOTE_SHA" ]]; then
   git log --oneline "${PREV_SHA}..origin/${BRANCH}" | head -n 20 || true
   git pull --ff-only origin "$BRANCH"
   log_ok "Git updated: ${PREV_SHA:0:7} -> $(git rev-parse --short HEAD)"
+fi
+
+if $RESTORE_LIVE_DATA && [[ -f "$LAST_BACKUP_DIR/server-data.tar.gz" ]]; then
+  tar -xzf "$LAST_BACKUP_DIR/server-data.tar.gz" -C "$APP_DIR"
+  log_ok "Live server/data/ dipulihkan kembali (saldo & state produksi tetap utuh)"
+fi
+
+if $RESTORE_ECOSYSTEM && [[ -f "$LAST_BACKUP_DIR/ecosystem.config.cjs.local" ]]; then
+  cp -p "$LAST_BACKUP_DIR/ecosystem.config.cjs.local" "$APP_DIR/ecosystem.config.cjs"
+  log_ok "Konfigurasi lokal ecosystem.config.cjs dipulihkan kembali"
 fi
 
 NEW_SHA="$(git rev-parse HEAD)"
