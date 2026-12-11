@@ -205,6 +205,25 @@ export class OrderBook {
     }
   }
 
+  public hasOrder(orderId: string): boolean {
+    return this.orderIndex.has(orderId);
+  }
+
+  public getLiveBookOrders(): Order[] {
+    const out: Order[] = [];
+    for (const node of this.orderIndex.values()) {
+      out.push(node.order);
+    }
+    return out;
+  }
+
+  public evictOrphanOrderNode(orderId: string): boolean {
+    const node = this.orderIndex.get(orderId);
+    if (!node) return false;
+    this.removeNode(node);
+    return true;
+  }
+
   private insertPriceSorted(prices: bigint[], price: bigint, desc: boolean) {
     let low = 0;
     let high = prices.length;
@@ -369,23 +388,28 @@ export class OrderBook {
     return isPrivilegedRole(makerRole) && isPrivilegedRole(takerRole);
   }
 
-  private calculateRemainingLockForOrder(order: Order, remainingQty: bigint): bigint {
-    const trackedLock = BigInt(order.lockedAmount || '0');
-    if (remainingQty <= 0n) return 0n;
-    if (order.side === 'SELL') {
-      return trackedLock > 0n && trackedLock <= remainingQty ? trackedLock : remainingQty;
+  private releaseTrackedLockForTermination(order: Order, overridePrevLock?: string): bigint {
+    const trackedLock = BigInt(overridePrevLock ?? order.lockedAmount ?? '0');
+    const unlockCurrency =
+      order.lockedCurrency ||
+      (order.side === 'BUY' ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency);
+    order.lockedAmount = '0';
+
+    const existingRes = db.getReservationByOrderId(order.id);
+    const resRem = existingRes ? BigInt(existingRes.remainingAmount || '0') : 0n;
+    const expectedUnlock = resRem > trackedLock ? resRem : trackedLock;
+
+    if (expectedUnlock > 0n || existingRes) {
+      return LedgerService.releaseReservation({
+        sourceType: existingRes?.sourceType,
+        referenceId: order.id,
+        amountUnits: expectedUnlock,
+        releaseToAvailable: true,
+        fallbackUserId: order.userId,
+        fallbackCurrency: unlockCurrency,
+      });
     }
-    if (order.orderType === 'LIMIT' && BigInt(order.price) > 0n) {
-      const unlockQuote = PrecisionMath.calculateQuoteAmount(
-        remainingQty,
-        this.pairConfig.baseDecimals,
-        BigInt(order.price)
-      );
-      const unlockFee = PrecisionMath.calculateFee(unlockQuote, this.pairConfig.takerFeeBps);
-      const expectedRem = unlockQuote + unlockFee;
-      return trackedLock > 0n && trackedLock < expectedRem ? trackedLock : expectedRem;
-    }
-    return trackedLock;
+    return 0n;
   }
 
   private consumeOrderLockSlice(order: Order, matchQty: bigint, remBefore: bigint, remAfter: bigint): bigint {
@@ -477,36 +501,24 @@ export class OrderBook {
       if (isSelfTrade && !allowMMWash && stpPolicy !== 'ALLOW_WASH') {
         if (stpPolicy === 'CANCEL_MAKER' || stpPolicy === 'REJECT_BOTH') {
           this.removeNode(makerNode, makerRemainingQty);
-          const makerUnlock = this.calculateRemainingLockForOrder(makerOrder, makerRemainingQty);
           makerOrder.status = 'CANCELLED';
-          makerOrder.lockedAmount = '0';
           makerOrder.updatedAt = Date.now();
+          this.releaseTrackedLockForTermination(makerOrder);
           db.orders.set(makerOrder.id, makerOrder);
           result.cancelledOrders.push(makerOrder);
           result.events.push(this.recordEvent('ORDER_CANCELLED', { orderId: makerOrder.id, reason: 'SELF_TRADE_PREVENTION' }));
-
-          if (makerUnlock > 0n) {
-            const unlockCurrency = makerOrder.side === 'BUY' ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-            LedgerService.unlockBalanceUpToLocked(makerOrder.userId, unlockCurrency, makerUnlock);
-          }
 
           if (stpPolicy === 'CANCEL_MAKER') {
             continue;
           }
         }
 
-        const takerUnlock = this.calculateRemainingLockForOrder(takerOrder, takerRemainingQty);
         takerOrder.status = 'CANCELLED';
-        takerOrder.lockedAmount = '0';
         takerOrder.updatedAt = Date.now();
+        this.releaseTrackedLockForTermination(takerOrder);
         db.orders.set(takerOrder.id, takerOrder);
         result.cancelledOrders.push(takerOrder);
         result.events.push(this.recordEvent('ORDER_CANCELLED', { orderId: takerOrder.id, reason: 'SELF_TRADE_PREVENTION' }));
-
-        if (takerUnlock > 0n) {
-          const unlockCurrency = takerOrder.side === 'BUY' ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-          LedgerService.unlockBalanceUpToLocked(takerOrder.userId, unlockCurrency, takerUnlock);
-        }
         takerRemainingQty = 0n;
         break;
       }
@@ -569,21 +581,30 @@ export class OrderBook {
         const msg = String(err?.message || err);
         if (msg.includes('Maker')) {
           console.warn(`[OrderBook] Evicting insolvent resting maker order (${makerOrder.id}) during processOrder:`, msg);
-          const makerUnlock = this.calculateRemainingLockForOrder(makerOrder, makerRemainingQty);
           this.removeNode(makerNode, makerRemainingQty);
           makerOrder.status = 'CANCELLED';
-          makerOrder.lockedAmount = '0';
           makerOrder.updatedAt = Date.now();
+          try {
+            this.releaseTrackedLockForTermination(makerOrder, makerPrevLock);
+          } catch {}
           db.orders.set(makerOrder.id, makerOrder);
           result.cancelledOrders.push(makerOrder);
           result.events.push(this.recordEvent('ORDER_CANCELLED', { orderId: makerOrder.id, reason: 'SETTLEMENT_INVARIANT_EVICTION' }));
-          if (makerUnlock > 0n) {
-            const unlockCurrency = makerOrder.side === 'BUY' ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-            try {
-              LedgerService.unlockBalanceUpToLocked(makerOrder.userId, unlockCurrency, makerUnlock);
-            } catch {}
-          }
           continue;
+        }
+        if (result.trades.length > 0 && msg.includes('Taker')) {
+          // Prior fill slice(s) already committed; terminate remaining taker cleanly instead of throwing
+          console.warn(`[OrderBook] Terminating remaining taker order (${takerOrder.id}) after partial fill due to taker settlement boundary:`, msg);
+          takerOrder.status = 'CANCELLED';
+          takerOrder.updatedAt = Date.now();
+          try {
+            this.releaseTrackedLockForTermination(takerOrder, takerPrevLock);
+          } catch {}
+          db.orders.set(takerOrder.id, takerOrder);
+          result.cancelledOrders.push(takerOrder);
+          result.events.push(this.recordEvent('ORDER_CANCELLED', { orderId: takerOrder.id, reason: 'PARTIAL_SETTLEMENT_BALANCE_CAP' }));
+          takerRemainingQty = 0n;
+          break;
         }
         throw err;
       }
@@ -592,8 +613,12 @@ export class OrderBook {
       const newMakerFilled = BigInt(makerOrder.filledQuantity) + matchQty;
       makerOrder.filledQuantity = newMakerFilled.toString();
       makerOrder.status = newMakerFilled === BigInt(makerOrder.quantity) ? 'FILLED' : 'PARTIALLY_FILLED';
+      if (makerOrder.status === 'FILLED') {
+        makerOrder.lockedAmount = '0';
+      }
       makerOrder.updatedAt = Date.now();
       db.orders.set(makerOrder.id, makerOrder);
+      LedgerService.syncReservationWithOrderLock(makerOrder);
       result.makerOrdersUpdated.push(makerOrder);
 
       if (makerOrder.status === 'FILLED') {
@@ -610,8 +635,12 @@ export class OrderBook {
       const newTakerFilled = BigInt(takerOrder.quantity) - takerRemainingQty;
       takerOrder.filledQuantity = newTakerFilled.toString();
       takerOrder.status = takerRemainingQty === 0n ? 'FILLED' : 'PARTIALLY_FILLED';
+      if (takerOrder.status === 'FILLED') {
+        takerOrder.lockedAmount = '0';
+      }
       takerOrder.updatedAt = Date.now();
       db.orders.set(takerOrder.id, takerOrder);
+      LedgerService.syncReservationWithOrderLock(takerOrder);
 
       // Persist & notify
       db.trades.push(trade);
@@ -633,18 +662,12 @@ export class OrderBook {
     // Handle Unfilled Portion of Taker Order
     if (takerRemainingQty > 0n) {
       if (takerOrder.orderType === 'MARKET' || takerOrder.timeInForce === 'IOC') {
-        const remainingLock = this.calculateRemainingLockForOrder(takerOrder, takerRemainingQty);
         takerOrder.status = 'CANCELLED';
-        takerOrder.lockedAmount = '0';
         takerOrder.updatedAt = Date.now();
+        this.releaseTrackedLockForTermination(takerOrder);
         db.orders.set(takerOrder.id, takerOrder);
         result.cancelledOrders.push(takerOrder);
         result.events.push(this.recordEvent('IOC_EXPIRED', { orderId: takerOrder.id, unfilled: takerRemainingQty.toString() }));
-
-        if (remainingLock > 0n) {
-          const unlockCurrency = takerOrder.side === 'BUY' ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-          LedgerService.unlockBalanceUpToLocked(takerOrder.userId, unlockCurrency, remainingLock);
-        }
       } else {
         this.insertOrderIntoBook(takerOrder, result);
       }
@@ -768,20 +791,15 @@ export class OrderBook {
         const evictNode = (node: BookNode) => {
           const ord = node.order;
           const rem = BigInt(ord.quantity) - BigInt(ord.filledQuantity);
-          const unlockAmt = this.calculateRemainingLockForOrder(ord, rem);
           this.removeNode(node, rem > 0n ? rem : 0n);
           ord.status = 'CANCELLED';
-          ord.lockedAmount = '0';
           ord.updatedAt = Date.now();
+          try {
+            this.releaseTrackedLockForTermination(ord);
+          } catch {}
           db.orders.set(ord.id, ord);
           res.cancelledOrders.push(ord);
           res.events.push(this.recordEvent('ORDER_CANCELLED', { orderId: ord.id, reason: 'SETTLEMENT_INVARIANT_EVICTION' }));
-          if (unlockAmt > 0n) {
-            const unlockCurr = ord.side === 'BUY' ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-            try {
-              LedgerService.unlockBalanceUpToLocked(ord.userId, unlockCurr, unlockAmt);
-            } catch {}
-          }
         };
 
         if (msg.includes('Taker')) {
@@ -806,6 +824,7 @@ export class OrderBook {
         this.invalidateCache(makerNode.side);
       }
       db.orders.set(makerOrder.id, makerOrder);
+      LedgerService.syncReservationWithOrderLock(makerOrder);
       if (!res.makerOrdersUpdated.some(o => o.id === makerOrder.id)) {
         res.makerOrdersUpdated.push(makerOrder);
       }
@@ -824,6 +843,7 @@ export class OrderBook {
         this.invalidateCache(takerNode.side);
       }
       db.orders.set(takerOrder.id, takerOrder);
+      LedgerService.syncReservationWithOrderLock(takerOrder);
       if (!res.makerOrdersUpdated.some(o => o.id === takerOrder.id) && takerOrder.id !== res.takerOrder?.id) {
         res.makerOrdersUpdated.push(takerOrder);
       }
@@ -884,16 +904,10 @@ export class OrderBook {
       this.removeNode(node, remainingQty > 0n ? remainingQty : 0n);
     }
 
-    const unlockAmount = this.calculateRemainingLockForOrder(targetOrder, remainingQty);
     targetOrder.status = 'CANCELLED';
-    targetOrder.lockedAmount = '0';
     targetOrder.updatedAt = Date.now();
+    this.releaseTrackedLockForTermination(targetOrder);
     db.orders.set(targetOrder.id, targetOrder);
-
-    if (unlockAmount > 0n) {
-      const unlockCurrency = targetOrder.side === 'BUY' ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-      LedgerService.unlockBalanceUpToLocked(targetOrder.userId, unlockCurrency, unlockAmount);
-    }
 
     this.recordEvent('ORDER_CANCELLED', { orderId, userId });
     return targetOrder;

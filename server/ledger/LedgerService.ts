@@ -16,7 +16,15 @@
 import crypto from 'crypto';
 import { db, SYSTEM_FEE_ID, SYSTEM_HOT_WALLET_ID } from '../db/database.js';
 import { postgresStore } from '../db/postgresStore.js';
-import { JournalTransaction, LedgerEntry, LedgerAccount, JournalTxType } from '../db/types.js';
+import {
+  JournalTransaction,
+  LedgerEntry,
+  LedgerAccount,
+  JournalTxType,
+  BalanceReservation,
+  ReservationSourceType,
+  Order,
+} from '../db/types.js';
 
 export interface EntryDraft {
   accountId: string;
@@ -231,11 +239,231 @@ export class LedgerService {
     if (amountUnits <= 0n) return 0n;
     const userAcc = db.createOrGetAccount(userId, currency);
     const locked = BigInt(userAcc.balanceLocked);
+    if (amountUnits > locked) {
+      db.auditLogs.push({
+        id: crypto.randomUUID(),
+        actorId: userId,
+        action: 'LEDGER_UNDERLOCK_WARNING',
+        resource: `account:${userAcc.id}`,
+        details: `Requested unlock ${amountUnits} ${currency} exceeds balanceLocked ${locked}; unlocked capped at ${locked}.`,
+        createdAt: Date.now(),
+      });
+    }
     const toUnlock = amountUnits > locked ? locked : amountUnits;
     if (toUnlock > 0n) {
       this.unlockBalance(userId, currency, toUnlock);
     }
     return toUnlock;
+  }
+
+  /**
+   * Authoritative Balance Reservation creation (Spot Order, Bot Order, Futures, Withdrawal).
+   * Atomically moves funds Available -> Locked and persists provenance in BalanceReservation.
+   */
+  static reserveBalance(params: {
+    userId: string;
+    currency: string;
+    amountUnits: bigint;
+    sourceType: ReservationSourceType;
+    referenceId: string;
+    pairId?: string;
+    botId?: string;
+  }): BalanceReservation {
+    const { userId, currency, amountUnits, sourceType, referenceId, pairId, botId } = params;
+    if (amountUnits <= 0n) {
+      throw new Error(`Reservation amount must be strictly positive: got ${amountUnits}`);
+    }
+    const existing = db.getReservationByReference(sourceType, referenceId);
+    if (existing) {
+      if (existing.status === 'ACTIVE' || existing.status === 'PARTIALLY_RELEASED') {
+        return existing;
+      }
+      throw new Error(`Reservation reference already finalized (${sourceType}:${referenceId})`);
+    }
+
+    this.lockBalance(userId, currency, amountUnits);
+    const acc = db.createOrGetAccount(userId, currency);
+    const now = Date.now();
+    const reservation: BalanceReservation = {
+      id: crypto.randomUUID(),
+      userId,
+      accountId: acc.id,
+      currency,
+      sourceType,
+      referenceId,
+      botId,
+      pairId,
+      initialAmount: amountUnits.toString(),
+      remainingAmount: amountUnits.toString(),
+      consumedAmount: '0',
+      releasedAmount: '0',
+      status: 'ACTIVE',
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.balanceReservations.set(reservation.id, reservation);
+    db.scheduleSave();
+    return reservation;
+  }
+
+  /**
+   * Synchronizes an order's BalanceReservation with order.lockedAmount after partial/full fills.
+   */
+  static syncReservationWithOrderLock(order: Order, sourceType?: ReservationSourceType): BalanceReservation | null {
+    const res =
+      (sourceType ? db.getReservationByReference(sourceType, order.id) : undefined) ||
+      db.getReservationByOrderId(order.id);
+    if (!res) return null;
+
+    const prevRem = BigInt(res.remainingAmount || '0');
+    const nextRem = BigInt(order.lockedAmount || '0');
+    if (nextRem < 0n) return res;
+
+    if (prevRem > nextRem) {
+      const consumedDelta = prevRem - nextRem;
+      res.consumedAmount = (BigInt(res.consumedAmount || '0') + consumedDelta).toString();
+    }
+    res.remainingAmount = nextRem.toString();
+    if (nextRem === 0n) {
+      res.status = BigInt(res.consumedAmount || '0') > 0n ? 'CONSUMED' : 'RELEASED';
+    } else if (BigInt(res.releasedAmount || '0') > 0n) {
+      res.status = 'PARTIALLY_RELEASED';
+    } else {
+      res.status = 'ACTIVE';
+    }
+    res.updatedAt = Date.now();
+    db.balanceReservations.set(res.id, res);
+    return res;
+  }
+
+  /**
+   * Consumes part or all of a BalanceReservation (without touching balanceLocked directly).
+   */
+  static consumeReservation(
+    sourceType: ReservationSourceType,
+    referenceId: string,
+    amountUnits?: bigint
+  ): BalanceReservation | null {
+    const res = db.getReservationByReference(sourceType, referenceId);
+    if (!res) return null;
+
+    const rem = BigInt(res.remainingAmount || '0');
+    const toConsume = amountUnits !== undefined ? (amountUnits <= rem ? amountUnits : rem) : rem;
+    if (toConsume > 0n) {
+      res.remainingAmount = (rem - toConsume).toString();
+      res.consumedAmount = (BigInt(res.consumedAmount || '0') + toConsume).toString();
+    }
+    const newRem = BigInt(res.remainingAmount || '0');
+    if (newRem === 0n) {
+      res.status = BigInt(res.consumedAmount || '0') > 0n ? 'CONSUMED' : 'RELEASED';
+    } else if (BigInt(res.releasedAmount || '0') > 0n) {
+      res.status = 'PARTIALLY_RELEASED';
+    } else {
+      res.status = 'ACTIVE';
+    }
+    res.updatedAt = Date.now();
+    db.balanceReservations.set(res.id, res);
+    return res;
+  }
+
+  /**
+   * Moves locked margin ownership from a filled Futures Order reservation into a Futures Position reservation.
+   */
+  static reassignFuturesOrderReservationToPosition(params: {
+    orderId: string;
+    positionId: string;
+    userId: string;
+    currency: string;
+    pairId: string;
+    marginUnits: bigint;
+  }): BalanceReservation {
+    this.consumeReservation('FUTURES_ORDER', params.orderId, params.marginUnits);
+    const now = Date.now();
+    const existingPosRes = db.getReservationByReference('FUTURES_POSITION', params.positionId);
+    if (existingPosRes) {
+      existingPosRes.initialAmount = (BigInt(existingPosRes.initialAmount || '0') + params.marginUnits).toString();
+      existingPosRes.remainingAmount = (BigInt(existingPosRes.remainingAmount || '0') + params.marginUnits).toString();
+      existingPosRes.status = 'ACTIVE';
+      existingPosRes.updatedAt = now;
+      db.balanceReservations.set(existingPosRes.id, existingPosRes);
+      return existingPosRes;
+    }
+
+    const acc = db.createOrGetAccount(params.userId, params.currency);
+    const posRes: BalanceReservation = {
+      id: crypto.randomUUID(),
+      userId: params.userId,
+      accountId: acc.id,
+      currency: params.currency,
+      sourceType: 'FUTURES_POSITION',
+      referenceId: params.positionId,
+      pairId: params.pairId,
+      initialAmount: params.marginUnits.toString(),
+      remainingAmount: params.marginUnits.toString(),
+      consumedAmount: '0',
+      releasedAmount: '0',
+      status: 'ACTIVE',
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.balanceReservations.set(posRes.id, posRes);
+    return posRes;
+  }
+
+  /**
+   * Idempotently releases remaining (or partial) reservation back from balanceLocked to balanceAvailable.
+   */
+  static releaseReservation(params: {
+    sourceType?: ReservationSourceType;
+    referenceId: string;
+    amountUnits?: bigint;
+    releaseToAvailable?: boolean;
+    fallbackUserId?: string;
+    fallbackCurrency?: string;
+  }): bigint {
+    const { sourceType, referenceId, amountUnits, releaseToAvailable = true, fallbackUserId, fallbackCurrency } = params;
+    let res: BalanceReservation | undefined;
+    if (sourceType) {
+      res = db.getReservationByReference(sourceType, referenceId);
+    } else {
+      res =
+        db.getReservationByOrderId(referenceId) ||
+        db.getReservationByReference('FUTURES_ORDER', referenceId) ||
+        db.getReservationByReference('FUTURES_POSITION', referenceId) ||
+        db.getReservationByReference('WITHDRAWAL', referenceId);
+    }
+
+    if (!res) {
+      if (releaseToAvailable && fallbackUserId && fallbackCurrency && amountUnits && amountUnits > 0n) {
+        return this.unlockBalanceUpToLocked(fallbackUserId, fallbackCurrency, amountUnits);
+      }
+      return 0n;
+    }
+
+    const rem = BigInt(res.remainingAmount || '0');
+    const toRelease = amountUnits !== undefined ? (amountUnits <= rem ? amountUnits : rem) : rem;
+    if (toRelease <= 0n && rem === 0n) {
+      return 0n;
+    }
+
+    let unlocked = 0n;
+    if (releaseToAvailable && toRelease > 0n) {
+      unlocked = this.unlockBalanceUpToLocked(res.userId, res.currency, toRelease);
+    } else {
+      unlocked = toRelease;
+    }
+
+    const newRem = rem - toRelease;
+    res.remainingAmount = newRem.toString();
+    res.releasedAmount = (BigInt(res.releasedAmount || '0') + toRelease).toString();
+    if (newRem === 0n) {
+      res.status = BigInt(res.consumedAmount || '0') > 0n ? 'CONSUMED' : 'RELEASED';
+    } else {
+      res.status = 'PARTIALLY_RELEASED';
+    }
+    res.updatedAt = Date.now();
+    db.balanceReservations.set(res.id, res);
+    return unlocked;
   }
 
   /**
@@ -271,6 +499,7 @@ export class LedgerService {
 
     db.ledgerAccounts.set(userAcc.id, userAcc);
     db.ledgerAccounts.set(hotWalletAcc.id, hotWalletAcc);
+    this.consumeReservation('WITHDRAWAL', referenceId, amountUnits);
 
     const journalId = crypto.randomUUID();
     const journal: JournalTransaction = {
@@ -326,7 +555,14 @@ export class LedgerService {
     if (amountUnits <= 0n) throw new Error('Refund amount must be positive');
     if (db.journalIdempotencyIndex.has(idempotencyKey)) return;
 
-    this.unlockBalanceUpToLocked(userId, currency, amountUnits);
+    this.releaseReservation({
+      sourceType: 'WITHDRAWAL',
+      referenceId,
+      amountUnits,
+      releaseToAvailable: true,
+      fallbackUserId: userId,
+      fallbackCurrency: currency,
+    });
     const now = Date.now();
     const journal: JournalTransaction = {
       id: crypto.randomUUID(),
@@ -421,13 +657,8 @@ export class LedgerService {
             if (makerAvail >= shortfall) {
               makerQuoteAcc.balanceAvailable = (makerAvail - shortfall).toString();
             } else {
-              const remLocked = BigInt(makerQuoteAcc.balanceLocked);
-              if (makerAvail + remLocked >= shortfall) {
-                makerQuoteAcc.balanceAvailable = '0';
-                makerQuoteAcc.balanceLocked = (remLocked - (shortfall - makerAvail)).toString();
-              } else {
-                throw new Error('Maker insufficient quote balance during trade settlement');
-              }
+              // NEVER deduct shortfall from other active orders' balanceLocked!
+              throw new Error('Maker insufficient quote balance during trade settlement');
             }
           }
         } else {
@@ -437,9 +668,10 @@ export class LedgerService {
           makerQuoteAcc.balanceLocked = (makerQuoteLocked - quoteVolumeUnits).toString();
           if (makerFeeUnits > 0n) {
             const makerAvail = BigInt(makerQuoteAcc.balanceAvailable);
-            if (makerAvail >= makerFeeUnits) {
-              makerQuoteAcc.balanceAvailable = (makerAvail - makerFeeUnits).toString();
+            if (makerAvail < makerFeeUnits) {
+              throw new Error('Maker insufficient available quote balance for fee settlement');
             }
+            makerQuoteAcc.balanceAvailable = (makerAvail - makerFeeUnits).toString();
           }
         }
 
@@ -503,13 +735,8 @@ export class LedgerService {
             if (takerQuoteAvail >= shortfall) {
               takerQuoteAcc.balanceAvailable = (takerQuoteAvail - shortfall).toString();
             } else {
-              const remLocked = BigInt(takerQuoteAcc.balanceLocked);
-              if (takerQuoteAvail + remLocked >= shortfall) {
-                takerQuoteAcc.balanceAvailable = '0';
-                takerQuoteAcc.balanceLocked = (remLocked - (shortfall - takerQuoteAvail)).toString();
-              } else {
-                throw new Error('Taker insufficient quote balance during settlement');
-              }
+              // NEVER deduct shortfall from other active orders' balanceLocked!
+              throw new Error('Taker insufficient quote balance during settlement');
             }
           }
         } else {
@@ -536,6 +763,15 @@ export class LedgerService {
         const totalFee = makerFeeUnits + takerFeeUnits;
         if (totalFee > 0n) {
           feeQuoteAcc.balanceAvailable = (BigInt(feeQuoteAcc.balanceAvailable) + totalFee).toString();
+        }
+      }
+
+      // Post-settlement strict non-negativity guard prior to commit
+      for (const snap of snapshots) {
+        const availNow = BigInt(snap.acc.balanceAvailable);
+        const lockedNow = BigInt(snap.acc.balanceLocked);
+        if (lockedNow < 0n || (availNow < 0n && snap.acc.userId !== SYSTEM_HOT_WALLET_ID && snap.acc.userId !== 'sys-treasury-0000-0000-000000000000')) {
+          throw new Error(`Settlement invariant violation on account ${snap.acc.id}: avail=${availNow}, locked=${lockedNow}`);
         }
       }
     } catch (err) {

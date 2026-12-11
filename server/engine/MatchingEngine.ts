@@ -10,10 +10,36 @@
 import crypto from 'crypto';
 import { OrderBook, MatchResult } from './OrderBook.js';
 import { db } from '../db/database.js';
-import { Order, TradingPair, OrderSide, OrderType, TimeInForce } from '../db/types.js';
+import { Order, OrderSide, OrderType, TimeInForce, ReservationSourceType } from '../db/types.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { LedgerService } from '../ledger/LedgerService.js';
 import { engineTelemetry } from './EngineTelemetry.js';
+
+export interface LiveBookOrderEntry {
+  orderId: string;
+  userId: string;
+  pairId: string;
+  side: OrderSide;
+  currency: string;
+  lockedAmount: bigint;
+  isBotOrder: boolean;
+}
+
+export interface LiveBookLockedSummary {
+  totalByCurrency: Record<string, bigint>;
+  spotUserByCurrency: Record<string, bigint>;
+  botByCurrency: Record<string, bigint>;
+  orderCount: number;
+  orderIds: Set<string>;
+  orders: LiveBookOrderEntry[];
+}
+
+export interface BookRecoveryReport {
+  pairsChecked: number;
+  openOrdersInDb: number;
+  ordersInserted: number;
+  orphanBookNodesRemoved: number;
+}
 
 export interface PlaceOrderInput {
   userId: string;
@@ -50,6 +76,100 @@ export class MatchingEngineManager {
 
   public reinitializeBooks() {
     this.initializeBooks();
+  }
+
+  /**
+   * Idempotent startup recovery & book verification:
+   * - Ensures every active pair has an OrderBook
+   * - Inserts any open/partially-filled DB order missing from the in-memory OrderBook
+   * - Evicts any stale/closed node lingering inside the in-memory OrderBook
+   */
+  public recoverAndVerifyBooks(): BookRecoveryReport {
+    let pairsChecked = 0;
+    let ordersInserted = 0;
+    let orphanBookNodesRemoved = 0;
+
+    for (const [pairId, pair] of db.tradingPairs.entries()) {
+      pairsChecked++;
+      if (!this.orderBooks.has(pairId)) {
+        this.orderBooks.set(pairId, new OrderBook(pair));
+      } else {
+        this.orderBooks.get(pairId)!.pairConfig = pair;
+      }
+    }
+
+    for (const orderId of db.openOrderIds) {
+      const order = db.orders.get(orderId);
+      if (!order || (order.status !== 'NEW' && order.status !== 'PARTIALLY_FILLED')) continue;
+      if (order.orderType === 'MARKET' || order.timeInForce === 'IOC') continue;
+      const book = this.orderBooks.get(order.pairId);
+      if (book && !book.hasOrder(order.id)) {
+        book.insertOrderIntoBook(order);
+        ordersInserted++;
+      }
+    }
+
+    for (const book of this.orderBooks.values()) {
+      for (const liveOrder of book.getLiveBookOrders()) {
+        const dbOrder = db.orders.get(liveOrder.id);
+        if (!dbOrder || (dbOrder.status !== 'NEW' && dbOrder.status !== 'PARTIALLY_FILLED')) {
+          if (book.evictOrphanOrderNode(liveOrder.id)) {
+            orphanBookNodesRemoved++;
+          }
+        }
+      }
+    }
+
+    return {
+      pairsChecked,
+      openOrdersInDb: db.openOrderIds.size,
+      ordersInserted,
+      orphanBookNodesRemoved,
+    };
+  }
+
+  public getLiveBookLockedSummary(userId?: string): LiveBookLockedSummary {
+    const totalByCurrency: Record<string, bigint> = {};
+    const spotUserByCurrency: Record<string, bigint> = {};
+    const botByCurrency: Record<string, bigint> = {};
+    const orderIds = new Set<string>();
+    const orders: LiveBookOrderEntry[] = [];
+
+    for (const book of this.orderBooks.values()) {
+      const pair = db.tradingPairs.get(book.pairId) || book.pairConfig;
+      for (const o of book.getLiveBookOrders()) {
+        if (userId && o.userId !== userId) continue;
+        const curr = o.lockedCurrency || (o.side === 'BUY' ? pair.quoteCurrency : pair.baseCurrency);
+        const amt = BigInt(o.lockedAmount || '0');
+        const isBot = db.isBotManagedOrder(o);
+
+        totalByCurrency[curr] = (totalByCurrency[curr] || 0n) + amt;
+        if (isBot) {
+          botByCurrency[curr] = (botByCurrency[curr] || 0n) + amt;
+        } else {
+          spotUserByCurrency[curr] = (spotUserByCurrency[curr] || 0n) + amt;
+        }
+        orderIds.add(o.id);
+        orders.push({
+          orderId: o.id,
+          userId: o.userId,
+          pairId: o.pairId,
+          side: o.side,
+          currency: curr,
+          lockedAmount: amt,
+          isBotOrder: isBot,
+        });
+      }
+    }
+
+    return {
+      totalByCurrency,
+      spotUserByCurrency,
+      botByCurrency,
+      orderCount: orders.length,
+      orderIds,
+      orders,
+    };
   }
 
   public getOpenOrderCount(): number {
@@ -132,11 +252,22 @@ export class MatchingEngineManager {
     } else {
       // MARKET ORDER: O(1) top-of-book price estimate for fund locking
       if (input.side === 'BUY') {
-        const bestAsk = book.bestAskPrice;
-        if (bestAsk === null) {
+        const asks = book.asks;
+        if (asks.length === 0) {
           throw new Error('Tidak ada likuiditas jual (ask) untuk market order beli saat ini');
         }
-        priceUnits = (bestAsk * 101n) / 100n;
+        let remToCover = qtyUnits;
+        let maxLevelPrice = BigInt(asks[0].price);
+        for (const askOrd of asks) {
+          const askPrice = BigInt(askOrd.price);
+          if (askPrice > maxLevelPrice) maxLevelPrice = askPrice;
+          const askRem = BigInt(askOrd.quantity) - BigInt(askOrd.filledQuantity);
+          if (askRem > 0n) {
+            remToCover -= askRem;
+            if (remToCover <= 0n) break;
+          }
+        }
+        priceUnits = (maxLevelPrice * 101n) / 100n;
       } else {
         const bestBid = book.bestBidPrice;
         if (bestBid === null) {
@@ -146,7 +277,14 @@ export class MatchingEngineManager {
       }
     }
 
-    // Pre-lock funds in Ledger before matching
+    const orderId = crypto.randomUUID();
+    const isBotOrder = Boolean(
+      input.clientOrderId &&
+      /^(bot-|mbot:|vx2-|shft-|pf-|dl-)/.test(input.clientOrderId)
+    );
+    const sourceType: ReservationSourceType = isBotOrder ? 'BOT_ORDER' : 'SPOT_ORDER';
+
+    // Pre-lock & create BalanceReservation atomically before matching
     let lockedAmount = 0n;
     let lockedCurrency = '';
 
@@ -155,16 +293,20 @@ export class MatchingEngineManager {
       const estFee = PrecisionMath.calculateFee(quoteVol, pair.takerFeeBps);
       lockedAmount = quoteVol + estFee;
       lockedCurrency = pair.quoteCurrency;
-
-      LedgerService.lockBalance(input.userId, lockedCurrency, lockedAmount);
     } else {
       lockedAmount = qtyUnits;
       lockedCurrency = pair.baseCurrency;
-
-      LedgerService.lockBalance(input.userId, lockedCurrency, lockedAmount);
     }
 
-    const orderId = crypto.randomUUID();
+    LedgerService.reserveBalance({
+      userId: input.userId,
+      currency: lockedCurrency,
+      amountUnits: lockedAmount,
+      sourceType,
+      referenceId: orderId,
+      pairId: input.pairId,
+    });
+
     const order: Order = {
       id: orderId,
       userId: input.userId,
@@ -196,11 +338,16 @@ export class MatchingEngineManager {
         order.lockedAmount = '0';
         order.updatedAt = Date.now();
         db.orders.set(order.id, order);
-        if (remLock > 0n) {
-          try {
-            LedgerService.unlockBalanceUpToLocked(input.userId, lockedCurrency, remLock);
-          } catch {}
-        }
+        try {
+          LedgerService.releaseReservation({
+            sourceType,
+            referenceId: order.id,
+            amountUnits: remLock,
+            releaseToAvailable: true,
+            fallbackUserId: input.userId,
+            fallbackCurrency: lockedCurrency,
+          });
+        } catch {}
       }
       throw err;
     }

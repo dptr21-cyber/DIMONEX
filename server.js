@@ -156,6 +156,7 @@ var init_postgresStore = __esm({
         this.pendingJournals = /* @__PURE__ */ new Map();
         this.pendingAuditLogs = /* @__PURE__ */ new Map();
         this.pendingFuturesPositions = /* @__PURE__ */ new Map();
+        this.pendingBalanceReservations = /* @__PURE__ */ new Map();
         this.totalBatchesCommitted = 0;
         this.totalRowsPersisted = 0;
         this.lastError = null;
@@ -233,7 +234,8 @@ var init_postgresStore = __esm({
             ledgerEntries: this.pendingLedgerEntries.size,
             journals: this.pendingJournals.size,
             auditLogs: this.pendingAuditLogs.size,
-            futuresPositions: this.pendingFuturesPositions.size
+            futuresPositions: this.pendingFuturesPositions.size,
+            balanceReservations: this.pendingBalanceReservations.size
           },
           totalBatchesCommitted: this.totalBatchesCommitted,
           totalRowsPersisted: this.totalRowsPersisted
@@ -383,6 +385,26 @@ var init_postgresStore = __esm({
             updated_at BIGINT NOT NULL
           );
           CREATE INDEX IF NOT EXISTS idx_futures_pos_user_status ON futures_positions (user_id, status);
+
+          CREATE TABLE IF NOT EXISTS balance_reservations (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            reference_id TEXT NOT NULL,
+            bot_id TEXT,
+            pair_id TEXT,
+            initial_amount TEXT NOT NULL,
+            remaining_amount TEXT NOT NULL,
+            consumed_amount TEXT NOT NULL,
+            released_amount TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_balance_res_source_ref ON balance_reservations (source_type, reference_id);
+          CREATE INDEX IF NOT EXISTS idx_balance_res_user_status ON balance_reservations (user_id, status);
         `);
             this.ready = true;
             this.lastError = null;
@@ -434,8 +456,13 @@ var init_postgresStore = __esm({
         this.pendingFuturesPositions.set(position.id, { ...position });
         this.triggerFlushIfHighWatermark();
       }
+      enqueueBalanceReservation(reservation) {
+        if (!this.ready) return;
+        this.pendingBalanceReservations.set(reservation.id, { ...reservation });
+        this.triggerFlushIfHighWatermark();
+      }
       hasPendingBatchItems() {
-        return this.pendingOrders.size > 0 || this.pendingTrades.size > 0 || this.pendingAccounts.size > 0 || this.pendingLedgerEntries.size > 0 || this.pendingJournals.size > 0 || this.pendingAuditLogs.size > 0 || this.pendingFuturesPositions.size > 0;
+        return this.pendingOrders.size > 0 || this.pendingTrades.size > 0 || this.pendingAccounts.size > 0 || this.pendingLedgerEntries.size > 0 || this.pendingJournals.size > 0 || this.pendingAuditLogs.size > 0 || this.pendingFuturesPositions.size > 0 || this.pendingBalanceReservations.size > 0;
       }
       requeueFailedBatch(params) {
         for (const o of params.ordersBatch) {
@@ -466,9 +493,13 @@ var init_postgresStore = __esm({
           const existing = this.pendingFuturesPositions.get(fp.id);
           if (!existing) this.pendingFuturesPositions.set(fp.id, fp);
         }
+        for (const br of params.balanceReservationsBatch) {
+          const existing = this.pendingBalanceReservations.get(br.id);
+          if (!existing) this.pendingBalanceReservations.set(br.id, br);
+        }
       }
       triggerFlushIfHighWatermark() {
-        const totalPending = this.pendingOrders.size + this.pendingTrades.size + this.pendingAccounts.size + this.pendingLedgerEntries.size + this.pendingJournals.size + this.pendingAuditLogs.size + this.pendingFuturesPositions.size;
+        const totalPending = this.pendingOrders.size + this.pendingTrades.size + this.pendingAccounts.size + this.pendingLedgerEntries.size + this.pendingJournals.size + this.pendingAuditLogs.size + this.pendingFuturesPositions.size + this.pendingBalanceReservations.size;
         if (totalPending >= 200 && !this.isFlushingBatch && !this.flushPromise) {
           void this.flushBatchQueue();
         }
@@ -498,6 +529,7 @@ var init_postgresStore = __esm({
           const journalsBatch = Array.from(this.pendingJournals.values());
           const auditLogsBatch = Array.from(this.pendingAuditLogs.values());
           const futuresPositionsBatch = Array.from(this.pendingFuturesPositions.values());
+          const balanceReservationsBatch = Array.from(this.pendingBalanceReservations.values());
           this.pendingOrders.clear();
           this.pendingTrades.clear();
           this.pendingAccounts.clear();
@@ -505,6 +537,7 @@ var init_postgresStore = __esm({
           this.pendingJournals.clear();
           this.pendingAuditLogs.clear();
           this.pendingFuturesPositions.clear();
+          this.pendingBalanceReservations.clear();
           const client = await this.pool.connect().catch(() => null);
           if (!client) {
             this.requeueFailedBatch({
@@ -514,7 +547,8 @@ var init_postgresStore = __esm({
               entriesBatch,
               journalsBatch,
               auditLogsBatch,
-              futuresPositionsBatch
+              futuresPositionsBatch,
+              balanceReservationsBatch
             });
             break;
           }
@@ -617,6 +651,42 @@ var init_postgresStore = __esm({
                 ]
               );
             }
+            if (balanceReservationsBatch.length > 0) {
+              await client.query(
+                `INSERT INTO balance_reservations (
+               id, user_id, account_id, currency, source_type, reference_id, bot_id, pair_id,
+               initial_amount, remaining_amount, consumed_amount, released_amount, status, created_at, updated_at
+             )
+             SELECT * FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[],
+               $9::text[], $10::text[], $11::text[], $12::text[], $13::text[], $14::bigint[], $15::bigint[]
+             )
+             ON CONFLICT (source_type, reference_id) DO UPDATE SET
+               remaining_amount = EXCLUDED.remaining_amount,
+               consumed_amount = EXCLUDED.consumed_amount,
+               released_amount = EXCLUDED.released_amount,
+               status = EXCLUDED.status,
+               updated_at = EXCLUDED.updated_at
+             WHERE balance_reservations.updated_at <= EXCLUDED.updated_at`,
+                [
+                  balanceReservationsBatch.map((r) => r.id),
+                  balanceReservationsBatch.map((r) => r.userId),
+                  balanceReservationsBatch.map((r) => r.accountId),
+                  balanceReservationsBatch.map((r) => r.currency),
+                  balanceReservationsBatch.map((r) => r.sourceType),
+                  balanceReservationsBatch.map((r) => r.referenceId),
+                  balanceReservationsBatch.map((r) => r.botId ?? null),
+                  balanceReservationsBatch.map((r) => r.pairId ?? null),
+                  balanceReservationsBatch.map((r) => String(r.initialAmount || "0")),
+                  balanceReservationsBatch.map((r) => String(r.remainingAmount || "0")),
+                  balanceReservationsBatch.map((r) => String(r.consumedAmount || "0")),
+                  balanceReservationsBatch.map((r) => String(r.releasedAmount || "0")),
+                  balanceReservationsBatch.map((r) => r.status),
+                  balanceReservationsBatch.map((r) => Number(r.createdAt || Date.now())),
+                  balanceReservationsBatch.map((r) => Number(r.updatedAt || Date.now()))
+                ]
+              );
+            }
             if (tradesBatch.length > 0) {
               await client.query(
                 `INSERT INTO trades (
@@ -699,7 +769,7 @@ var init_postgresStore = __esm({
             }
             await client.query("COMMIT");
             this.totalBatchesCommitted += 1;
-            this.totalRowsPersisted += accountsBatch.length + ordersBatch.length + futuresPositionsBatch.length + tradesBatch.length + entriesBatch.length + journalsBatch.length + auditLogsBatch.length;
+            this.totalRowsPersisted += accountsBatch.length + ordersBatch.length + futuresPositionsBatch.length + balanceReservationsBatch.length + tradesBatch.length + entriesBatch.length + journalsBatch.length + auditLogsBatch.length;
           } catch (err) {
             try {
               await client.query("ROLLBACK");
@@ -715,7 +785,8 @@ var init_postgresStore = __esm({
                 entriesBatch,
                 journalsBatch,
                 auditLogsBatch,
-                futuresPositionsBatch
+                futuresPositionsBatch,
+                balanceReservationsBatch
               });
             }
             console.error("[DIMONEX PostgreSQL] Batch commit gagal:", this.lastError);
@@ -811,14 +882,15 @@ var init_postgresStore = __esm({
        */
       async fetchChangesSince(sinceMs) {
         if (!this.pool || !this.ready) {
-          return { orders: [], trades: [], accounts: [], futuresPositions: [] };
+          return { orders: [], trades: [], accounts: [], futuresPositions: [], balanceReservations: [] };
         }
         try {
-          const [ordRes, trdRes, accRes, fpRes] = await Promise.all([
+          const [ordRes, trdRes, accRes, fpRes, brRes] = await Promise.all([
             this.pool.query("SELECT * FROM orders WHERE updated_at > $1 ORDER BY updated_at ASC", [sinceMs]),
             this.pool.query("SELECT * FROM trades WHERE created_at > $1 ORDER BY created_at ASC", [sinceMs]),
             this.pool.query("SELECT * FROM ledger_accounts WHERE updated_at > $1 ORDER BY updated_at ASC", [sinceMs]),
-            this.pool.query("SELECT * FROM futures_positions WHERE updated_at > $1 ORDER BY updated_at ASC", [sinceMs])
+            this.pool.query("SELECT * FROM futures_positions WHERE updated_at > $1 ORDER BY updated_at ASC", [sinceMs]),
+            this.pool.query("SELECT * FROM balance_reservations WHERE updated_at > $1 ORDER BY updated_at ASC", [sinceMs])
           ]);
           const orders = (ordRes.rows || []).map((r) => ({
             id: r.id,
@@ -877,9 +949,26 @@ var init_postgresStore = __esm({
             openedAt: Number(r.opened_at),
             updatedAt: Number(r.updated_at)
           }));
-          return { orders, trades, accounts, futuresPositions };
+          const balanceReservations = (brRes.rows || []).map((r) => ({
+            id: r.id,
+            userId: r.user_id,
+            accountId: r.account_id,
+            currency: r.currency,
+            sourceType: r.source_type,
+            referenceId: r.reference_id,
+            botId: r.bot_id || void 0,
+            pairId: r.pair_id || void 0,
+            initialAmount: r.initial_amount,
+            remainingAmount: r.remaining_amount,
+            consumedAmount: r.consumed_amount,
+            releasedAmount: r.released_amount,
+            status: r.status,
+            createdAt: Number(r.created_at),
+            updatedAt: Number(r.updated_at)
+          }));
+          return { orders, trades, accounts, futuresPositions, balanceReservations };
         } catch {
-          return { orders: [], trades: [], accounts: [], futuresPositions: [] };
+          return { orders: [], trades: [], accounts: [], futuresPositions: [], balanceReservations: [] };
         }
       }
       async seedInitialRows(params) {
@@ -890,6 +979,7 @@ var init_postgresStore = __esm({
         for (const e of params.ledgerEntries || []) this.pendingLedgerEntries.set(e.id, { ...e });
         for (const j of params.journals || []) this.pendingJournals.set(j.id, { ...j });
         for (const l of params.auditLogs || []) this.pendingAuditLogs.set(l.id, { ...l });
+        for (const br of params.balanceReservations || []) this.pendingBalanceReservations.set(br.id, { ...br });
         await this.flushBatchQueue();
         if (params.fiatTransactions && params.fiatTransactions.length > 0) {
           const f = params.fiatTransactions;
@@ -994,6 +1084,17 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 function getExchangeDataDirectory() {
+  const customDir = (process.env.DIMONEX_DATA_DIR || "").trim();
+  if (customDir) {
+    const resolved = path.resolve(customDir);
+    if (!fs.existsSync(resolved)) {
+      try {
+        fs.mkdirSync(resolved, { recursive: true });
+      } catch {
+      }
+    }
+    return resolved;
+  }
   if (process.env.VERCEL === "1") {
     const tmpDir = path.join("/tmp", "dimonex_data");
     if (!fs.existsSync(tmpDir)) {
@@ -1144,6 +1245,10 @@ var init_database = __esm({
         this.priceThresholdTriggers = /* @__PURE__ */ new Map();
         this.priceThresholdEvents = [];
         this.futuresOrders = /* @__PURE__ */ new Map();
+        this.reservationRefIndex = /* @__PURE__ */ new Map();
+        // `${sourceType}:${referenceId}` -> res.id
+        this.activeReservationsByAccount = /* @__PURE__ */ new Map();
+        this.activeReservationsByUser = /* @__PURE__ */ new Map();
         this.mediaAssets = /* @__PURE__ */ new Map();
         this.announcements = /* @__PURE__ */ new Map();
         this.announcementVersions = [];
@@ -1300,10 +1405,66 @@ var init_database = __esm({
             }
           }
         });
+        this.balanceReservations = new TrackedMap({
+          onWrite: (id, res, prev) => {
+            if (prev && (prev.sourceType !== res.sourceType || prev.referenceId !== res.referenceId)) {
+              this.reservationRefIndex.delete(`${prev.sourceType}:${prev.referenceId}`);
+            }
+            this.reservationRefIndex.set(`${res.sourceType}:${res.referenceId}`, id);
+            const isActive = (res.status === "ACTIVE" || res.status === "PARTIALLY_RELEASED") && safeBigInt(res.remainingAmount) > 0n;
+            if (isActive) {
+              let accSet = this.activeReservationsByAccount.get(res.accountId);
+              if (!accSet) {
+                accSet = /* @__PURE__ */ new Set();
+                this.activeReservationsByAccount.set(res.accountId, accSet);
+              }
+              accSet.add(id);
+              let userSet = this.activeReservationsByUser.get(res.userId);
+              if (!userSet) {
+                userSet = /* @__PURE__ */ new Set();
+                this.activeReservationsByUser.set(res.userId, userSet);
+              }
+              userSet.add(id);
+            } else {
+              const accSet = this.activeReservationsByAccount.get(res.accountId);
+              if (accSet) {
+                accSet.delete(id);
+                if (accSet.size === 0) this.activeReservationsByAccount.delete(res.accountId);
+              }
+              const userSet = this.activeReservationsByUser.get(res.userId);
+              if (userSet) {
+                userSet.delete(id);
+                if (userSet.size === 0) this.activeReservationsByUser.delete(res.userId);
+              }
+            }
+            if (!this.isHydrating) {
+              postgresStore.enqueueBalanceReservation(res);
+            }
+          },
+          onRemove: (id, prev) => {
+            this.reservationRefIndex.delete(`${prev.sourceType}:${prev.referenceId}`);
+            const accSet = this.activeReservationsByAccount.get(prev.accountId);
+            if (accSet) {
+              accSet.delete(id);
+              if (accSet.size === 0) this.activeReservationsByAccount.delete(prev.accountId);
+            }
+            const userSet = this.activeReservationsByUser.get(prev.userId);
+            if (userSet) {
+              userSet.delete(id);
+              if (userSet.size === 0) this.activeReservationsByUser.delete(prev.userId);
+            }
+          },
+          onClear: () => {
+            this.reservationRefIndex.clear();
+            this.activeReservationsByAccount.clear();
+            this.activeReservationsByUser.clear();
+          }
+        });
         const loaded = this.loadFromDisk();
         if (!loaded) {
           console.log("[DIMONEX Database] Menginisialisasi data awal (seed bootstrap)...");
           this.seedInitialData();
+          this.reconcileActiveReservationsOnStartup();
           this.ensureInitialListingData();
           this.ensureExternalWsWhitelist();
           this.recalculatePair24hStats();
@@ -1311,6 +1472,7 @@ var init_database = __esm({
         } else {
           this.ensureTradingPairs();
           this.ensureRequiredAccounts();
+          this.reconcileActiveReservationsOnStartup();
           this.ensureInitialListingData();
           this.ensureExternalWsWhitelist();
           this.cleanExpiredSessions();
@@ -1661,10 +1823,16 @@ var init_database = __esm({
           // +3.5M IDR, 3.00 BTC
         ];
         let totalBidsLockedIdr = 0n;
+        const trader1IdrAcc = this.createOrGetAccount(trader1Id, "IDR");
+        const trader2BtcAcc = this.createOrGetAccount(trader2Id, "BTC");
+        const trader2UsdtAcc = this.createOrGetAccount(trader2Id, "USDT");
         bids.forEach((bid, idx) => {
           const orderId = `seed-btc-bid-${idx + 1}`;
-          const lockedIdr = PrecisionMath.calculateQuoteAmount(bid.qty, 8, bid.price);
+          const quoteAmt = PrecisionMath.calculateQuoteAmount(bid.qty, 8, bid.price);
+          const feeAmt = PrecisionMath.calculateFee(quoteAmt, 20);
+          const lockedIdr = quoteAmt + feeAmt;
           totalBidsLockedIdr += lockedIdr;
+          const nowSeed = Date.now() - (10 - idx) * 6e4;
           this.orders.set(orderId, {
             id: orderId,
             userId: trader1Id,
@@ -1678,14 +1846,32 @@ var init_database = __esm({
             status: "NEW",
             lockedAmount: lockedIdr.toString(),
             lockedCurrency: "IDR",
-            createdAt: Date.now() - (10 - idx) * 6e4,
-            updatedAt: Date.now() - (10 - idx) * 6e4
+            createdAt: nowSeed,
+            updatedAt: nowSeed
+          });
+          const resId = crypto.randomUUID();
+          this.balanceReservations.set(resId, {
+            id: resId,
+            userId: trader1Id,
+            accountId: trader1IdrAcc.id,
+            currency: "IDR",
+            sourceType: "SPOT_ORDER",
+            referenceId: orderId,
+            pairId: "BTC-IDR",
+            initialAmount: lockedIdr.toString(),
+            remainingAmount: lockedIdr.toString(),
+            consumedAmount: "0",
+            releasedAmount: "0",
+            status: "ACTIVE",
+            createdAt: nowSeed,
+            updatedAt: nowSeed
           });
         });
         let totalAsksLockedBtc = 0n;
         asks.forEach((ask, idx) => {
           const orderId = `seed-btc-ask-${idx + 1}`;
           totalAsksLockedBtc += ask.qty;
+          const nowSeed = Date.now() - (10 - idx) * 6e4;
           this.orders.set(orderId, {
             id: orderId,
             userId: trader2Id,
@@ -1699,18 +1885,39 @@ var init_database = __esm({
             status: "NEW",
             lockedAmount: ask.qty.toString(),
             lockedCurrency: "BTC",
-            createdAt: Date.now() - (10 - idx) * 6e4,
-            updatedAt: Date.now() - (10 - idx) * 6e4
+            createdAt: nowSeed,
+            updatedAt: nowSeed
+          });
+          const resId = crypto.randomUUID();
+          this.balanceReservations.set(resId, {
+            id: resId,
+            userId: trader2Id,
+            accountId: trader2BtcAcc.id,
+            currency: "BTC",
+            sourceType: "SPOT_ORDER",
+            referenceId: orderId,
+            pairId: "BTC-IDR",
+            initialAmount: ask.qty.toString(),
+            remainingAmount: ask.qty.toString(),
+            consumedAmount: "0",
+            releasedAmount: "0",
+            status: "ACTIVE",
+            createdAt: nowSeed,
+            updatedAt: nowSeed
           });
         });
-        const trader1IdrAcc = this.createOrGetAccount(trader1Id, "IDR");
         const t1Avail = safeBigInt(trader1IdrAcc.balanceAvailable);
         trader1IdrAcc.balanceAvailable = (t1Avail - totalBidsLockedIdr).toString();
-        trader1IdrAcc.balanceLocked = totalBidsLockedIdr.toString();
-        const trader2BtcAcc = this.createOrGetAccount(trader2Id, "BTC");
+        trader1IdrAcc.balanceLocked = (safeBigInt(trader1IdrAcc.balanceLocked) + totalBidsLockedIdr).toString();
+        trader1IdrAcc.version += 1;
+        trader1IdrAcc.updatedAt = Date.now();
+        this.ledgerAccounts.set(trader1IdrAcc.id, trader1IdrAcc);
         const t2Avail = safeBigInt(trader2BtcAcc.balanceAvailable);
         trader2BtcAcc.balanceAvailable = (t2Avail - totalAsksLockedBtc).toString();
-        trader2BtcAcc.balanceLocked = totalAsksLockedBtc.toString();
+        trader2BtcAcc.balanceLocked = (safeBigInt(trader2BtcAcc.balanceLocked) + totalAsksLockedBtc).toString();
+        trader2BtcAcc.version += 1;
+        trader2BtcAcc.updatedAt = Date.now();
+        this.ledgerAccounts.set(trader2BtcAcc.id, trader2BtcAcc);
         const usdtMidQuoteUnits = 1645000n;
         const usdtSpacingUnits = 6000n;
         const usdtDecimals = 6;
@@ -1741,8 +1948,11 @@ var init_database = __esm({
         let totalUsdtBidsLockedIdr = 0n;
         usdtBids.forEach((bid, idx) => {
           const orderId = `seed-usdt-bid-${idx + 1}`;
-          const lockedIdr = PrecisionMath.calculateQuoteAmount(bid.qty, usdtDecimals, bid.price);
+          const quoteAmt = PrecisionMath.calculateQuoteAmount(bid.qty, usdtDecimals, bid.price);
+          const feeAmt = PrecisionMath.calculateFee(quoteAmt, 20);
+          const lockedIdr = quoteAmt + feeAmt;
           totalUsdtBidsLockedIdr += lockedIdr;
+          const nowSeed = Date.now() - (10 - idx) * 6e4;
           this.orders.set(orderId, {
             id: orderId,
             userId: trader1Id,
@@ -1756,14 +1966,32 @@ var init_database = __esm({
             status: "NEW",
             lockedAmount: lockedIdr.toString(),
             lockedCurrency: "IDR",
-            createdAt: Date.now() - (10 - idx) * 6e4,
-            updatedAt: Date.now() - (10 - idx) * 6e4
+            createdAt: nowSeed,
+            updatedAt: nowSeed
+          });
+          const resId = crypto.randomUUID();
+          this.balanceReservations.set(resId, {
+            id: resId,
+            userId: trader1Id,
+            accountId: trader1IdrAcc.id,
+            currency: "IDR",
+            sourceType: "SPOT_ORDER",
+            referenceId: orderId,
+            pairId: "USDT-IDR",
+            initialAmount: lockedIdr.toString(),
+            remainingAmount: lockedIdr.toString(),
+            consumedAmount: "0",
+            releasedAmount: "0",
+            status: "ACTIVE",
+            createdAt: nowSeed,
+            updatedAt: nowSeed
           });
         });
         let totalUsdtAsksLockedUsdt = 0n;
         usdtAsks.forEach((ask, idx) => {
           const orderId = `seed-usdt-ask-${idx + 1}`;
           totalUsdtAsksLockedUsdt += ask.qty;
+          const nowSeed = Date.now() - (10 - idx) * 6e4;
           this.orders.set(orderId, {
             id: orderId,
             userId: trader2Id,
@@ -1777,17 +2005,39 @@ var init_database = __esm({
             status: "NEW",
             lockedAmount: ask.qty.toString(),
             lockedCurrency: "USDT",
-            createdAt: Date.now() - (10 - idx) * 6e4,
-            updatedAt: Date.now() - (10 - idx) * 6e4
+            createdAt: nowSeed,
+            updatedAt: nowSeed
+          });
+          const resId = crypto.randomUUID();
+          this.balanceReservations.set(resId, {
+            id: resId,
+            userId: trader2Id,
+            accountId: trader2UsdtAcc.id,
+            currency: "USDT",
+            sourceType: "SPOT_ORDER",
+            referenceId: orderId,
+            pairId: "USDT-IDR",
+            initialAmount: ask.qty.toString(),
+            remainingAmount: ask.qty.toString(),
+            consumedAmount: "0",
+            releasedAmount: "0",
+            status: "ACTIVE",
+            createdAt: nowSeed,
+            updatedAt: nowSeed
           });
         });
         const t1IdrAvail = safeBigInt(trader1IdrAcc.balanceAvailable);
         trader1IdrAcc.balanceAvailable = (t1IdrAvail - totalUsdtBidsLockedIdr).toString();
         trader1IdrAcc.balanceLocked = (safeBigInt(trader1IdrAcc.balanceLocked) + totalUsdtBidsLockedIdr).toString();
-        const trader2UsdtAcc = this.createOrGetAccount(trader2Id, "USDT");
+        trader1IdrAcc.version += 1;
+        trader1IdrAcc.updatedAt = Date.now();
+        this.ledgerAccounts.set(trader1IdrAcc.id, trader1IdrAcc);
         const t2UsdtAvail = safeBigInt(trader2UsdtAcc.balanceAvailable);
         trader2UsdtAcc.balanceAvailable = (t2UsdtAvail - totalUsdtAsksLockedUsdt).toString();
-        trader2UsdtAcc.balanceLocked = totalUsdtAsksLockedUsdt.toString();
+        trader2UsdtAcc.balanceLocked = (safeBigInt(trader2UsdtAcc.balanceLocked) + totalUsdtAsksLockedUsdt).toString();
+        trader2UsdtAcc.version += 1;
+        trader2UsdtAcc.updatedAt = Date.now();
+        this.ledgerAccounts.set(trader2UsdtAcc.id, trader2UsdtAcc);
         const trade1 = {
           id: crypto.randomUUID(),
           pairId: "BTC-IDR",
@@ -2021,6 +2271,149 @@ var init_database = __esm({
           }
         }
         return list;
+      }
+      isBotManagedOrder(order) {
+        const cid = String(order.clientOrderId || "");
+        if (cid.startsWith("bot-") || cid.startsWith("mbot:") || cid.startsWith("vx2-") || cid.startsWith("shft-") || cid.startsWith("pf-") || cid.startsWith("dl-") || cid.includes("-ord-") || cid.includes("-vol-")) {
+          return true;
+        }
+        if (!order.id) return false;
+        for (const bot of this.botInstances.values()) {
+          if (bot.deployedOrderIds?.includes(order.id)) return true;
+          if (bot.depthLiquidityConfig?.activeOrderIds?.includes(order.id)) return true;
+          if (bot.movementDepthConfig?.activeOrderIds?.includes(order.id)) return true;
+          if (bot.quantHftConfig?.activeOrderIds?.includes(order.id)) return true;
+          if (bot.smartHftConfig?.activeOrderIds?.includes(order.id)) return true;
+          if (bot.advancedMMConfig?.activeOrderIds?.includes(order.id)) return true;
+        }
+        for (const mb of this.modularBots.values()) {
+          if (mb.openOrders?.some((o) => o.orderId === order.id)) return true;
+        }
+        for (const v2 of this.volumeExecutionV2Bots.values()) {
+          if (v2.deployedOrderIds?.includes(order.id)) return true;
+        }
+        return false;
+      }
+      getReservationByReference(sourceType, referenceId) {
+        const id = this.reservationRefIndex.get(`${sourceType}:${referenceId}`);
+        return id ? this.balanceReservations.get(id) : void 0;
+      }
+      getReservationByOrderId(orderId) {
+        return this.getReservationByReference("BOT_ORDER", orderId) || this.getReservationByReference("SPOT_ORDER", orderId);
+      }
+      getActiveReservationsForUser(userId) {
+        const ids = this.activeReservationsByUser.get(userId);
+        if (!ids || ids.size === 0) return [];
+        const out = [];
+        for (const id of ids) {
+          const r = this.balanceReservations.get(id);
+          if (r && (r.status === "ACTIVE" || r.status === "PARTIALLY_RELEASED") && safeBigInt(r.remainingAmount) > 0n) {
+            out.push(r);
+          }
+        }
+        return out;
+      }
+      /**
+       * Startup backward-compatibility reservation synchronization:
+       * Ensures every active Spot/Bot order, Futures order/position, and pending Withdrawal
+       * has a matching BalanceReservation record without ever synthesizing reservations for unbacked balanceLocked.
+       */
+      reconcileActiveReservationsOnStartup() {
+        let createdCount = 0;
+        const now = Date.now();
+        const ensureReservation = (params) => {
+          if (params.remainingUnits <= 0n || !params.currency) return;
+          const existing = this.getReservationByReference(params.sourceType, params.referenceId);
+          if (existing) return;
+          const acc = this.createOrGetAccount(params.userId, params.currency);
+          const id = crypto.randomUUID();
+          const res = {
+            id,
+            userId: params.userId,
+            accountId: acc.id,
+            currency: params.currency,
+            sourceType: params.sourceType,
+            referenceId: params.referenceId,
+            pairId: params.pairId,
+            initialAmount: params.remainingUnits.toString(),
+            remainingAmount: params.remainingUnits.toString(),
+            consumedAmount: "0",
+            releasedAmount: "0",
+            status: "ACTIVE",
+            createdAt: params.createdAt || now,
+            updatedAt: now
+          };
+          this.balanceReservations.set(res.id, res);
+          createdCount++;
+        };
+        for (const orderId of this.openOrderIds) {
+          const order = this.orders.get(orderId);
+          if (!order || order.status !== "NEW" && order.status !== "PARTIALLY_FILLED") continue;
+          const sourceType = this.isBotManagedOrder(order) ? "BOT_ORDER" : "SPOT_ORDER";
+          const altSource = sourceType === "BOT_ORDER" ? "SPOT_ORDER" : "BOT_ORDER";
+          if (this.getReservationByReference(altSource, order.id)) continue;
+          const pair = this.tradingPairs.get(order.pairId);
+          const curr = order.lockedCurrency || (order.side === "BUY" ? pair?.quoteCurrency : pair?.baseCurrency) || "";
+          ensureReservation({
+            sourceType,
+            referenceId: order.id,
+            userId: order.userId,
+            currency: curr,
+            remainingUnits: safeBigInt(order.lockedAmount),
+            pairId: order.pairId,
+            createdAt: order.createdAt
+          });
+        }
+        for (const fo of this.futuresOrders.values()) {
+          if (fo.status !== "OPEN") continue;
+          const needed = safeBigInt(fo.marginRequiredUnits) + safeBigInt(fo.feeReservedUnits);
+          ensureReservation({
+            sourceType: "FUTURES_ORDER",
+            referenceId: fo.id,
+            userId: fo.userId,
+            currency: fo.quoteCurrency || "USDT",
+            remainingUnits: needed,
+            pairId: fo.pairId,
+            createdAt: fo.createdAt
+          });
+        }
+        for (const fp of this.futuresPositions.values()) {
+          if (fp.status !== "OPEN") continue;
+          ensureReservation({
+            sourceType: "FUTURES_POSITION",
+            referenceId: fp.id,
+            userId: fp.userId,
+            currency: fp.quoteCurrency || "USDT",
+            remainingUnits: safeBigInt(fp.marginLockedUnits),
+            pairId: fp.pairId,
+            createdAt: fp.openedAt
+          });
+        }
+        for (const ftx of this.fiatTransactions.values()) {
+          if (ftx.type === "WITHDRAW" && ftx.status === "PENDING") {
+            ensureReservation({
+              sourceType: "WITHDRAWAL",
+              referenceId: ftx.id,
+              userId: ftx.userId,
+              currency: "IDR",
+              remainingUnits: safeBigInt(ftx.amount),
+              createdAt: ftx.createdAt
+            });
+          }
+        }
+        for (const ctx of this.cryptoTransactions.values()) {
+          if (ctx.type === "WITHDRAW" && ctx.status === "PENDING") {
+            ensureReservation({
+              sourceType: "WITHDRAWAL",
+              referenceId: ctx.id,
+              userId: ctx.userId,
+              currency: ctx.currency,
+              remainingUnits: safeBigInt(ctx.amount),
+              createdAt: ctx.createdAt
+            });
+          }
+        }
+        return { createdCount };
       }
       scheduleSave() {
         this.isDirty = true;
@@ -2609,6 +3002,21 @@ var init_database = __esm({
             this.idempotencyRecords.delete(k);
           }
         }
+        if (this.balanceReservations.size > 2500) {
+          const closedRes = [];
+          for (const [id, r] of this.balanceReservations.entries()) {
+            if (r.status !== "ACTIVE" && r.status !== "PARTIALLY_RELEASED") {
+              closedRes.push([id, r]);
+            }
+          }
+          if (closedRes.length > 2e3) {
+            closedRes.sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+            const pruneResCount = closedRes.length - 2e3;
+            for (let i = 0; i < pruneResCount; i++) {
+              this.balanceReservations.delete(closedRes[i][0]);
+            }
+          }
+        }
         const state = {
           version: 1,
           savedAt: Date.now(),
@@ -2642,6 +3050,7 @@ var init_database = __esm({
           priceThresholdEvents: this.priceThresholdEvents.slice(-500),
           futuresOrders: Array.from(this.futuresOrders.entries()),
           futuresPositions: Array.from(this.futuresPositions.entries()),
+          balanceReservations: Array.from(this.balanceReservations.entries()),
           mediaAssets: Array.from(this.mediaAssets.entries()),
           announcements: Array.from(this.announcements.entries()),
           announcementVersions: this.announcementVersions,
@@ -2674,11 +3083,13 @@ var init_database = __esm({
         const jsonStr = this.fastJsonStringify(state);
         const primaryFile = path.join(dir, "exchange_state.json");
         const targetFiles = [primaryFile];
-        const bundledDir = path.resolve(process.cwd(), "server", "data");
-        if (path.resolve(dir) !== path.resolve(bundledDir) && fs.existsSync(bundledDir)) {
-          const mirrorFile = path.join(bundledDir, "exchange_state.json");
-          if (mirrorFile !== primaryFile) {
-            targetFiles.push(mirrorFile);
+        if (!(process.env.DIMONEX_DATA_DIR || "").trim()) {
+          const bundledDir = path.resolve(process.cwd(), "server", "data");
+          if (path.resolve(dir) !== path.resolve(bundledDir) && fs.existsSync(bundledDir)) {
+            const mirrorFile = path.join(bundledDir, "exchange_state.json");
+            if (mirrorFile !== primaryFile) {
+              targetFiles.push(mirrorFile);
+            }
           }
         }
         return { jsonStr, targetFiles };
@@ -2792,14 +3203,21 @@ var init_database = __esm({
           this.journalIdempotencyIndex = new Map(rawIdemp);
           this.ledgerEntries = data.ledgerEntries || [];
           this.tradingPairs = new Map(data.tradingPairs || []);
+          this.auditLogs = (data.auditLogs || []).slice(-1e3);
+          this.balanceReservations.clear();
+          if (data.balanceReservations) {
+            for (const [rId, resObj] of data.balanceReservations) {
+              this.balanceReservations.set(rId, resObj);
+            }
+          }
           const rawOrders = data.orders || [];
           const openOrders = [];
           const closedOrders = [];
+          const expiredIocOrders = [];
           for (const [id, order] of rawOrders) {
             if (order.status === "NEW" || order.status === "PARTIALLY_FILLED") {
-              if (order.status === "PARTIALLY_FILLED" && (order.timeInForce === "IOC" || order.orderType === "MARKET")) {
-                order.status = "CANCELLED";
-                order.lockedAmount = "0";
+              if (order.timeInForce === "IOC" || order.orderType === "MARKET") {
+                expiredIocOrders.push(order);
                 closedOrders.push([id, order]);
               } else {
                 openOrders.push([id, order]);
@@ -2819,11 +3237,50 @@ var init_database = __esm({
           for (const [id, order] of closedOrders) {
             this.orders.set(id, order);
           }
+          for (const ord of expiredIocOrders) {
+            const remLock = safeBigInt(ord.lockedAmount);
+            const pair = this.tradingPairs.get(ord.pairId);
+            const unlockCurrency = ord.lockedCurrency || (ord.side === "BUY" ? pair?.quoteCurrency : pair?.baseCurrency) || "";
+            const existingRes = this.getReservationByOrderId(ord.id);
+            const effectiveUnlock = existingRes && safeBigInt(existingRes.remainingAmount) > remLock ? safeBigInt(existingRes.remainingAmount) : remLock;
+            if (effectiveUnlock > 0n && unlockCurrency) {
+              const acc = this.createOrGetAccount(ord.userId, unlockCurrency);
+              const lockedNow = safeBigInt(acc.balanceLocked);
+              const availNow = safeBigInt(acc.balanceAvailable);
+              const toUnlock = effectiveUnlock > lockedNow ? lockedNow : effectiveUnlock;
+              if (toUnlock > 0n) {
+                acc.balanceAvailable = (availNow + toUnlock).toString();
+                acc.balanceLocked = (lockedNow - toUnlock).toString();
+                acc.version += 1;
+                acc.updatedAt = Date.now();
+                this.ledgerAccounts.set(acc.id, acc);
+              }
+              if (existingRes) {
+                const remRes = safeBigInt(existingRes.remainingAmount);
+                existingRes.remainingAmount = "0";
+                existingRes.releasedAmount = (safeBigInt(existingRes.releasedAmount) + remRes).toString();
+                existingRes.status = safeBigInt(existingRes.consumedAmount) > 0n ? "CONSUMED" : "RELEASED";
+                existingRes.updatedAt = Date.now();
+                this.balanceReservations.set(existingRes.id, existingRes);
+              }
+              this.auditLogs.push({
+                id: crypto.randomUUID(),
+                actorId: "SYSTEM_RECOVERY",
+                action: "HYDRATION_IOC_UNLOCK",
+                resource: `order:${ord.id}`,
+                details: `Unlocked ${toUnlock} ${unlockCurrency} from interrupted ${ord.orderType}/${ord.timeInForce} order ${ord.id} (requested ${effectiveUnlock}).`,
+                createdAt: Date.now()
+              });
+            }
+            ord.status = "CANCELLED";
+            ord.lockedAmount = "0";
+            ord.updatedAt = Date.now();
+            this.orders.set(ord.id, ord);
+          }
           this.trades = (data.trades || []).slice(-2e3);
           this.fiatTransactions = new Map(data.fiatTransactions || []);
           this.cryptoTransactions = new Map(data.cryptoTransactions || []);
           this.apiKeys = new Map(data.apiKeys || []);
-          this.auditLogs = (data.auditLogs || []).slice(-1e3);
           this.sessions = new Map(data.sessions || []);
           this.botInstances = new Map(data.botInstances || []);
           if (data.riskControls) {
@@ -2881,6 +3338,7 @@ var init_database = __esm({
           if (data.modularBots) this.modularBots = new Map(data.modularBots);
           if (data.modularBacktests) this.modularBacktests = data.modularBacktests;
           if (data.fxSettings) this.fxSettings = data.fxSettings;
+          this.reconcileActiveReservationsOnStartup();
           this.lastSavedAt = Number(data.savedAt || Date.now());
           console.log(`[DIMONEX Database] Berhasil memuat snapshot ${sourceLabel}: ${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi, ${this.sessions.size} sesi login aktif.`);
           return true;
@@ -2896,7 +3354,7 @@ var init_database = __esm({
         if (pgSnap && pgSnap.payload && pgSnap.updatedAt >= this.lastSavedAt) {
           this.hydrateFromPersistedState(pgSnap.payload, "PostgreSQL");
           const delta = await postgresStore.fetchChangesSince(pgSnap.updatedAt);
-          if (delta.accounts.length > 0 || delta.orders.length > 0 || delta.trades.length > 0 || delta.futuresPositions.length > 0) {
+          if (delta.accounts.length > 0 || delta.orders.length > 0 || delta.trades.length > 0 || delta.futuresPositions.length > 0 || delta.balanceReservations.length > 0) {
             this.isHydrating = true;
             try {
               for (const acc of delta.accounts) {
@@ -2905,6 +3363,9 @@ var init_database = __esm({
               }
               for (const ord of delta.orders) {
                 this.orders.set(ord.id, ord);
+              }
+              for (const res of delta.balanceReservations) {
+                this.balanceReservations.set(res.id, res);
               }
               for (const fp of delta.futuresPositions) {
                 const existing = this.futuresPositions.get(fp.id);
@@ -2956,11 +3417,12 @@ var init_database = __esm({
               this.isHydrating = false;
             }
             console.log(
-              `[DIMONEX PostgreSQL] Memulihkan delta crash-recovery: ${delta.orders.length} order, ${delta.trades.length} trade, ${delta.accounts.length} akun, ${delta.futuresPositions.length} posisi futures.`
+              `[DIMONEX PostgreSQL] Memulihkan delta crash-recovery: ${delta.orders.length} order, ${delta.trades.length} trade, ${delta.accounts.length} akun, ${delta.futuresPositions.length} posisi futures, ${delta.balanceReservations.length} reservasi.`
             );
           }
           this.ensureTradingPairs();
           this.ensureRequiredAccounts();
+          this.reconcileActiveReservationsOnStartup();
           this.ensureInitialListingData();
           this.ensureExternalWsWhitelist();
           this.cleanExpiredSessions();
@@ -2973,9 +3435,10 @@ var init_database = __esm({
             accounts: Array.from(this.ledgerAccounts.values()),
             orders: Array.from(this.orders.values()),
             trades: this.trades,
-            futuresPositions: Array.from(this.futuresPositions.values())
+            futuresPositions: Array.from(this.futuresPositions.values()),
+            balanceReservations: Array.from(this.balanceReservations.values())
           });
-          console.log(`[DIMONEX PostgreSQL] Migrasi state awal selesai (${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi).`);
+          console.log(`[DIMONEX PostgreSQL] Migrasi state awal selesai (${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi, ${this.balanceReservations.size} reservasi).`);
         }
       }
       loadFromDisk() {
@@ -6143,11 +6606,185 @@ var LedgerService = class {
     if (amountUnits <= 0n) return 0n;
     const userAcc = db.createOrGetAccount(userId, currency);
     const locked = BigInt(userAcc.balanceLocked);
+    if (amountUnits > locked) {
+      db.auditLogs.push({
+        id: crypto2.randomUUID(),
+        actorId: userId,
+        action: "LEDGER_UNDERLOCK_WARNING",
+        resource: `account:${userAcc.id}`,
+        details: `Requested unlock ${amountUnits} ${currency} exceeds balanceLocked ${locked}; unlocked capped at ${locked}.`,
+        createdAt: Date.now()
+      });
+    }
     const toUnlock = amountUnits > locked ? locked : amountUnits;
     if (toUnlock > 0n) {
       this.unlockBalance(userId, currency, toUnlock);
     }
     return toUnlock;
+  }
+  /**
+   * Authoritative Balance Reservation creation (Spot Order, Bot Order, Futures, Withdrawal).
+   * Atomically moves funds Available -> Locked and persists provenance in BalanceReservation.
+   */
+  static reserveBalance(params) {
+    const { userId, currency, amountUnits, sourceType, referenceId, pairId, botId } = params;
+    if (amountUnits <= 0n) {
+      throw new Error(`Reservation amount must be strictly positive: got ${amountUnits}`);
+    }
+    const existing = db.getReservationByReference(sourceType, referenceId);
+    if (existing) {
+      if (existing.status === "ACTIVE" || existing.status === "PARTIALLY_RELEASED") {
+        return existing;
+      }
+      throw new Error(`Reservation reference already finalized (${sourceType}:${referenceId})`);
+    }
+    this.lockBalance(userId, currency, amountUnits);
+    const acc = db.createOrGetAccount(userId, currency);
+    const now = Date.now();
+    const reservation = {
+      id: crypto2.randomUUID(),
+      userId,
+      accountId: acc.id,
+      currency,
+      sourceType,
+      referenceId,
+      botId,
+      pairId,
+      initialAmount: amountUnits.toString(),
+      remainingAmount: amountUnits.toString(),
+      consumedAmount: "0",
+      releasedAmount: "0",
+      status: "ACTIVE",
+      createdAt: now,
+      updatedAt: now
+    };
+    db.balanceReservations.set(reservation.id, reservation);
+    db.scheduleSave();
+    return reservation;
+  }
+  /**
+   * Synchronizes an order's BalanceReservation with order.lockedAmount after partial/full fills.
+   */
+  static syncReservationWithOrderLock(order, sourceType) {
+    const res = (sourceType ? db.getReservationByReference(sourceType, order.id) : void 0) || db.getReservationByOrderId(order.id);
+    if (!res) return null;
+    const prevRem = BigInt(res.remainingAmount || "0");
+    const nextRem = BigInt(order.lockedAmount || "0");
+    if (nextRem < 0n) return res;
+    if (prevRem > nextRem) {
+      const consumedDelta = prevRem - nextRem;
+      res.consumedAmount = (BigInt(res.consumedAmount || "0") + consumedDelta).toString();
+    }
+    res.remainingAmount = nextRem.toString();
+    if (nextRem === 0n) {
+      res.status = BigInt(res.consumedAmount || "0") > 0n ? "CONSUMED" : "RELEASED";
+    } else if (BigInt(res.releasedAmount || "0") > 0n) {
+      res.status = "PARTIALLY_RELEASED";
+    } else {
+      res.status = "ACTIVE";
+    }
+    res.updatedAt = Date.now();
+    db.balanceReservations.set(res.id, res);
+    return res;
+  }
+  /**
+   * Consumes part or all of a BalanceReservation (without touching balanceLocked directly).
+   */
+  static consumeReservation(sourceType, referenceId, amountUnits) {
+    const res = db.getReservationByReference(sourceType, referenceId);
+    if (!res) return null;
+    const rem = BigInt(res.remainingAmount || "0");
+    const toConsume = amountUnits !== void 0 ? amountUnits <= rem ? amountUnits : rem : rem;
+    if (toConsume > 0n) {
+      res.remainingAmount = (rem - toConsume).toString();
+      res.consumedAmount = (BigInt(res.consumedAmount || "0") + toConsume).toString();
+    }
+    const newRem = BigInt(res.remainingAmount || "0");
+    if (newRem === 0n) {
+      res.status = BigInt(res.consumedAmount || "0") > 0n ? "CONSUMED" : "RELEASED";
+    } else if (BigInt(res.releasedAmount || "0") > 0n) {
+      res.status = "PARTIALLY_RELEASED";
+    } else {
+      res.status = "ACTIVE";
+    }
+    res.updatedAt = Date.now();
+    db.balanceReservations.set(res.id, res);
+    return res;
+  }
+  /**
+   * Moves locked margin ownership from a filled Futures Order reservation into a Futures Position reservation.
+   */
+  static reassignFuturesOrderReservationToPosition(params) {
+    this.consumeReservation("FUTURES_ORDER", params.orderId, params.marginUnits);
+    const now = Date.now();
+    const existingPosRes = db.getReservationByReference("FUTURES_POSITION", params.positionId);
+    if (existingPosRes) {
+      existingPosRes.initialAmount = (BigInt(existingPosRes.initialAmount || "0") + params.marginUnits).toString();
+      existingPosRes.remainingAmount = (BigInt(existingPosRes.remainingAmount || "0") + params.marginUnits).toString();
+      existingPosRes.status = "ACTIVE";
+      existingPosRes.updatedAt = now;
+      db.balanceReservations.set(existingPosRes.id, existingPosRes);
+      return existingPosRes;
+    }
+    const acc = db.createOrGetAccount(params.userId, params.currency);
+    const posRes = {
+      id: crypto2.randomUUID(),
+      userId: params.userId,
+      accountId: acc.id,
+      currency: params.currency,
+      sourceType: "FUTURES_POSITION",
+      referenceId: params.positionId,
+      pairId: params.pairId,
+      initialAmount: params.marginUnits.toString(),
+      remainingAmount: params.marginUnits.toString(),
+      consumedAmount: "0",
+      releasedAmount: "0",
+      status: "ACTIVE",
+      createdAt: now,
+      updatedAt: now
+    };
+    db.balanceReservations.set(posRes.id, posRes);
+    return posRes;
+  }
+  /**
+   * Idempotently releases remaining (or partial) reservation back from balanceLocked to balanceAvailable.
+   */
+  static releaseReservation(params) {
+    const { sourceType, referenceId, amountUnits, releaseToAvailable = true, fallbackUserId, fallbackCurrency } = params;
+    let res;
+    if (sourceType) {
+      res = db.getReservationByReference(sourceType, referenceId);
+    } else {
+      res = db.getReservationByOrderId(referenceId) || db.getReservationByReference("FUTURES_ORDER", referenceId) || db.getReservationByReference("FUTURES_POSITION", referenceId) || db.getReservationByReference("WITHDRAWAL", referenceId);
+    }
+    if (!res) {
+      if (releaseToAvailable && fallbackUserId && fallbackCurrency && amountUnits && amountUnits > 0n) {
+        return this.unlockBalanceUpToLocked(fallbackUserId, fallbackCurrency, amountUnits);
+      }
+      return 0n;
+    }
+    const rem = BigInt(res.remainingAmount || "0");
+    const toRelease = amountUnits !== void 0 ? amountUnits <= rem ? amountUnits : rem : rem;
+    if (toRelease <= 0n && rem === 0n) {
+      return 0n;
+    }
+    let unlocked = 0n;
+    if (releaseToAvailable && toRelease > 0n) {
+      unlocked = this.unlockBalanceUpToLocked(res.userId, res.currency, toRelease);
+    } else {
+      unlocked = toRelease;
+    }
+    const newRem = rem - toRelease;
+    res.remainingAmount = newRem.toString();
+    res.releasedAmount = (BigInt(res.releasedAmount || "0") + toRelease).toString();
+    if (newRem === 0n) {
+      res.status = BigInt(res.consumedAmount || "0") > 0n ? "CONSUMED" : "RELEASED";
+    } else {
+      res.status = "PARTIALLY_RELEASED";
+    }
+    res.updatedAt = Date.now();
+    db.balanceReservations.set(res.id, res);
+    return unlocked;
   }
   /**
    * Settle a completed withdrawal by consuming locked funds and crediting external hot wallet clearing.
@@ -6171,6 +6808,7 @@ var LedgerService = class {
     hotWalletAcc.updatedAt = now;
     db.ledgerAccounts.set(userAcc.id, userAcc);
     db.ledgerAccounts.set(hotWalletAcc.id, hotWalletAcc);
+    this.consumeReservation("WITHDRAWAL", referenceId, amountUnits);
     const journalId = crypto2.randomUUID();
     const journal = {
       id: journalId,
@@ -6216,7 +6854,14 @@ var LedgerService = class {
     const { userId, currency, amountUnits, referenceId, idempotencyKey, description } = params;
     if (amountUnits <= 0n) throw new Error("Refund amount must be positive");
     if (db.journalIdempotencyIndex.has(idempotencyKey)) return;
-    this.unlockBalanceUpToLocked(userId, currency, amountUnits);
+    this.releaseReservation({
+      sourceType: "WITHDRAWAL",
+      referenceId,
+      amountUnits,
+      releaseToAvailable: true,
+      fallbackUserId: userId,
+      fallbackCurrency: currency
+    });
     const now = Date.now();
     const journal = {
       id: crypto2.randomUUID(),
@@ -6287,13 +6932,7 @@ var LedgerService = class {
             if (makerAvail >= shortfall) {
               makerQuoteAcc.balanceAvailable = (makerAvail - shortfall).toString();
             } else {
-              const remLocked = BigInt(makerQuoteAcc.balanceLocked);
-              if (makerAvail + remLocked >= shortfall) {
-                makerQuoteAcc.balanceAvailable = "0";
-                makerQuoteAcc.balanceLocked = (remLocked - (shortfall - makerAvail)).toString();
-              } else {
-                throw new Error("Maker insufficient quote balance during trade settlement");
-              }
+              throw new Error("Maker insufficient quote balance during trade settlement");
             }
           }
         } else {
@@ -6303,9 +6942,10 @@ var LedgerService = class {
           makerQuoteAcc.balanceLocked = (makerQuoteLocked - quoteVolumeUnits).toString();
           if (makerFeeUnits > 0n) {
             const makerAvail = BigInt(makerQuoteAcc.balanceAvailable);
-            if (makerAvail >= makerFeeUnits) {
-              makerQuoteAcc.balanceAvailable = (makerAvail - makerFeeUnits).toString();
+            if (makerAvail < makerFeeUnits) {
+              throw new Error("Maker insufficient available quote balance for fee settlement");
             }
+            makerQuoteAcc.balanceAvailable = (makerAvail - makerFeeUnits).toString();
           }
         }
         const takerBaseLocked = BigInt(takerBaseAcc.balanceLocked);
@@ -6352,13 +6992,7 @@ var LedgerService = class {
             if (takerQuoteAvail >= shortfall) {
               takerQuoteAcc.balanceAvailable = (takerQuoteAvail - shortfall).toString();
             } else {
-              const remLocked = BigInt(takerQuoteAcc.balanceLocked);
-              if (takerQuoteAvail + remLocked >= shortfall) {
-                takerQuoteAcc.balanceAvailable = "0";
-                takerQuoteAcc.balanceLocked = (remLocked - (shortfall - takerQuoteAvail)).toString();
-              } else {
-                throw new Error("Taker insufficient quote balance during settlement");
-              }
+              throw new Error("Taker insufficient quote balance during settlement");
             }
           }
         } else {
@@ -6381,6 +7015,13 @@ var LedgerService = class {
         const totalFee = makerFeeUnits + takerFeeUnits;
         if (totalFee > 0n) {
           feeQuoteAcc.balanceAvailable = (BigInt(feeQuoteAcc.balanceAvailable) + totalFee).toString();
+        }
+      }
+      for (const snap of snapshots) {
+        const availNow = BigInt(snap.acc.balanceAvailable);
+        const lockedNow = BigInt(snap.acc.balanceLocked);
+        if (lockedNow < 0n || availNow < 0n && snap.acc.userId !== SYSTEM_HOT_WALLET_ID && snap.acc.userId !== "sys-treasury-0000-0000-000000000000") {
+          throw new Error(`Settlement invariant violation on account ${snap.acc.id}: avail=${availNow}, locked=${lockedNow}`);
         }
       }
     } catch (err) {
@@ -9860,6 +10501,22 @@ var OrderBook = class {
       }
     }
   }
+  hasOrder(orderId) {
+    return this.orderIndex.has(orderId);
+  }
+  getLiveBookOrders() {
+    const out = [];
+    for (const node of this.orderIndex.values()) {
+      out.push(node.order);
+    }
+    return out;
+  }
+  evictOrphanOrderNode(orderId) {
+    const node = this.orderIndex.get(orderId);
+    if (!node) return false;
+    this.removeNode(node);
+    return true;
+  }
   insertPriceSorted(prices, price, desc) {
     let low = 0;
     let high = prices.length;
@@ -10002,23 +10659,24 @@ var OrderBook = class {
     const isPrivilegedRole = (r) => r === "MM" || r === "ADMIN" || r === "SUPERADMIN";
     return isPrivilegedRole(makerRole) && isPrivilegedRole(takerRole);
   }
-  calculateRemainingLockForOrder(order, remainingQty) {
-    const trackedLock = BigInt(order.lockedAmount || "0");
-    if (remainingQty <= 0n) return 0n;
-    if (order.side === "SELL") {
-      return trackedLock > 0n && trackedLock <= remainingQty ? trackedLock : remainingQty;
+  releaseTrackedLockForTermination(order, overridePrevLock) {
+    const trackedLock = BigInt(overridePrevLock ?? order.lockedAmount ?? "0");
+    const unlockCurrency = order.lockedCurrency || (order.side === "BUY" ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency);
+    order.lockedAmount = "0";
+    const existingRes = db.getReservationByOrderId(order.id);
+    const resRem = existingRes ? BigInt(existingRes.remainingAmount || "0") : 0n;
+    const expectedUnlock = resRem > trackedLock ? resRem : trackedLock;
+    if (expectedUnlock > 0n || existingRes) {
+      return LedgerService.releaseReservation({
+        sourceType: existingRes?.sourceType,
+        referenceId: order.id,
+        amountUnits: expectedUnlock,
+        releaseToAvailable: true,
+        fallbackUserId: order.userId,
+        fallbackCurrency: unlockCurrency
+      });
     }
-    if (order.orderType === "LIMIT" && BigInt(order.price) > 0n) {
-      const unlockQuote = PrecisionMath.calculateQuoteAmount(
-        remainingQty,
-        this.pairConfig.baseDecimals,
-        BigInt(order.price)
-      );
-      const unlockFee = PrecisionMath.calculateFee(unlockQuote, this.pairConfig.takerFeeBps);
-      const expectedRem = unlockQuote + unlockFee;
-      return trackedLock > 0n && trackedLock < expectedRem ? trackedLock : expectedRem;
-    }
-    return trackedLock;
+    return 0n;
   }
   consumeOrderLockSlice(order, matchQty, remBefore, remAfter) {
     const currentLocked = BigInt(order.lockedAmount || "0");
@@ -10094,32 +10752,22 @@ var OrderBook = class {
       if (isSelfTrade && !allowMMWash && stpPolicy !== "ALLOW_WASH") {
         if (stpPolicy === "CANCEL_MAKER" || stpPolicy === "REJECT_BOTH") {
           this.removeNode(makerNode, makerRemainingQty);
-          const makerUnlock = this.calculateRemainingLockForOrder(makerOrder, makerRemainingQty);
           makerOrder.status = "CANCELLED";
-          makerOrder.lockedAmount = "0";
           makerOrder.updatedAt = Date.now();
+          this.releaseTrackedLockForTermination(makerOrder);
           db.orders.set(makerOrder.id, makerOrder);
           result.cancelledOrders.push(makerOrder);
           result.events.push(this.recordEvent("ORDER_CANCELLED", { orderId: makerOrder.id, reason: "SELF_TRADE_PREVENTION" }));
-          if (makerUnlock > 0n) {
-            const unlockCurrency = makerOrder.side === "BUY" ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-            LedgerService.unlockBalanceUpToLocked(makerOrder.userId, unlockCurrency, makerUnlock);
-          }
           if (stpPolicy === "CANCEL_MAKER") {
             continue;
           }
         }
-        const takerUnlock = this.calculateRemainingLockForOrder(takerOrder, takerRemainingQty);
         takerOrder.status = "CANCELLED";
-        takerOrder.lockedAmount = "0";
         takerOrder.updatedAt = Date.now();
+        this.releaseTrackedLockForTermination(takerOrder);
         db.orders.set(takerOrder.id, takerOrder);
         result.cancelledOrders.push(takerOrder);
         result.events.push(this.recordEvent("ORDER_CANCELLED", { orderId: takerOrder.id, reason: "SELF_TRADE_PREVENTION" }));
-        if (takerUnlock > 0n) {
-          const unlockCurrency = takerOrder.side === "BUY" ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-          LedgerService.unlockBalanceUpToLocked(takerOrder.userId, unlockCurrency, takerUnlock);
-        }
         takerRemainingQty = 0n;
         break;
       }
@@ -10177,30 +10825,43 @@ var OrderBook = class {
         const msg = String(err?.message || err);
         if (msg.includes("Maker")) {
           console.warn(`[OrderBook] Evicting insolvent resting maker order (${makerOrder.id}) during processOrder:`, msg);
-          const makerUnlock = this.calculateRemainingLockForOrder(makerOrder, makerRemainingQty);
           this.removeNode(makerNode, makerRemainingQty);
           makerOrder.status = "CANCELLED";
-          makerOrder.lockedAmount = "0";
           makerOrder.updatedAt = Date.now();
+          try {
+            this.releaseTrackedLockForTermination(makerOrder, makerPrevLock);
+          } catch {
+          }
           db.orders.set(makerOrder.id, makerOrder);
           result.cancelledOrders.push(makerOrder);
           result.events.push(this.recordEvent("ORDER_CANCELLED", { orderId: makerOrder.id, reason: "SETTLEMENT_INVARIANT_EVICTION" }));
-          if (makerUnlock > 0n) {
-            const unlockCurrency = makerOrder.side === "BUY" ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-            try {
-              LedgerService.unlockBalanceUpToLocked(makerOrder.userId, unlockCurrency, makerUnlock);
-            } catch {
-            }
-          }
           continue;
+        }
+        if (result.trades.length > 0 && msg.includes("Taker")) {
+          console.warn(`[OrderBook] Terminating remaining taker order (${takerOrder.id}) after partial fill due to taker settlement boundary:`, msg);
+          takerOrder.status = "CANCELLED";
+          takerOrder.updatedAt = Date.now();
+          try {
+            this.releaseTrackedLockForTermination(takerOrder, takerPrevLock);
+          } catch {
+          }
+          db.orders.set(takerOrder.id, takerOrder);
+          result.cancelledOrders.push(takerOrder);
+          result.events.push(this.recordEvent("ORDER_CANCELLED", { orderId: takerOrder.id, reason: "PARTIAL_SETTLEMENT_BALANCE_CAP" }));
+          takerRemainingQty = 0n;
+          break;
         }
         throw err;
       }
       const newMakerFilled = BigInt(makerOrder.filledQuantity) + matchQty;
       makerOrder.filledQuantity = newMakerFilled.toString();
       makerOrder.status = newMakerFilled === BigInt(makerOrder.quantity) ? "FILLED" : "PARTIALLY_FILLED";
+      if (makerOrder.status === "FILLED") {
+        makerOrder.lockedAmount = "0";
+      }
       makerOrder.updatedAt = Date.now();
       db.orders.set(makerOrder.id, makerOrder);
+      LedgerService.syncReservationWithOrderLock(makerOrder);
       result.makerOrdersUpdated.push(makerOrder);
       if (makerOrder.status === "FILLED") {
         this.removeNode(makerNode, makerRemainingQty);
@@ -10214,8 +10875,12 @@ var OrderBook = class {
       const newTakerFilled = BigInt(takerOrder.quantity) - takerRemainingQty;
       takerOrder.filledQuantity = newTakerFilled.toString();
       takerOrder.status = takerRemainingQty === 0n ? "FILLED" : "PARTIALLY_FILLED";
+      if (takerOrder.status === "FILLED") {
+        takerOrder.lockedAmount = "0";
+      }
       takerOrder.updatedAt = Date.now();
       db.orders.set(takerOrder.id, takerOrder);
+      LedgerService.syncReservationWithOrderLock(takerOrder);
       db.trades.push(trade);
       postgresStore.enqueueTrade(trade);
       this.updateTickerWithTrade(trade);
@@ -10232,17 +10897,12 @@ var OrderBook = class {
     }
     if (takerRemainingQty > 0n) {
       if (takerOrder.orderType === "MARKET" || takerOrder.timeInForce === "IOC") {
-        const remainingLock = this.calculateRemainingLockForOrder(takerOrder, takerRemainingQty);
         takerOrder.status = "CANCELLED";
-        takerOrder.lockedAmount = "0";
         takerOrder.updatedAt = Date.now();
+        this.releaseTrackedLockForTermination(takerOrder);
         db.orders.set(takerOrder.id, takerOrder);
         result.cancelledOrders.push(takerOrder);
         result.events.push(this.recordEvent("IOC_EXPIRED", { orderId: takerOrder.id, unfilled: takerRemainingQty.toString() }));
-        if (remainingLock > 0n) {
-          const unlockCurrency = takerOrder.side === "BUY" ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-          LedgerService.unlockBalanceUpToLocked(takerOrder.userId, unlockCurrency, remainingLock);
-        }
       } else {
         this.insertOrderIntoBook(takerOrder, result);
       }
@@ -10351,21 +11011,16 @@ var OrderBook = class {
         const evictNode = (node) => {
           const ord = node.order;
           const rem = BigInt(ord.quantity) - BigInt(ord.filledQuantity);
-          const unlockAmt = this.calculateRemainingLockForOrder(ord, rem);
           this.removeNode(node, rem > 0n ? rem : 0n);
           ord.status = "CANCELLED";
-          ord.lockedAmount = "0";
           ord.updatedAt = Date.now();
+          try {
+            this.releaseTrackedLockForTermination(ord);
+          } catch {
+          }
           db.orders.set(ord.id, ord);
           res.cancelledOrders.push(ord);
           res.events.push(this.recordEvent("ORDER_CANCELLED", { orderId: ord.id, reason: "SETTLEMENT_INVARIANT_EVICTION" }));
-          if (unlockAmt > 0n) {
-            const unlockCurr = ord.side === "BUY" ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-            try {
-              LedgerService.unlockBalanceUpToLocked(ord.userId, unlockCurr, unlockAmt);
-            } catch {
-            }
-          }
         };
         if (msg.includes("Taker")) {
           evictNode(takerNode);
@@ -10388,6 +11043,7 @@ var OrderBook = class {
         this.invalidateCache(makerNode.side);
       }
       db.orders.set(makerOrder.id, makerOrder);
+      LedgerService.syncReservationWithOrderLock(makerOrder);
       if (!res.makerOrdersUpdated.some((o) => o.id === makerOrder.id)) {
         res.makerOrdersUpdated.push(makerOrder);
       }
@@ -10405,6 +11061,7 @@ var OrderBook = class {
         this.invalidateCache(takerNode.side);
       }
       db.orders.set(takerOrder.id, takerOrder);
+      LedgerService.syncReservationWithOrderLock(takerOrder);
       if (!res.makerOrdersUpdated.some((o) => o.id === takerOrder.id) && takerOrder.id !== res.takerOrder?.id) {
         res.makerOrdersUpdated.push(takerOrder);
       }
@@ -10454,15 +11111,10 @@ var OrderBook = class {
     if (node) {
       this.removeNode(node, remainingQty > 0n ? remainingQty : 0n);
     }
-    const unlockAmount = this.calculateRemainingLockForOrder(targetOrder, remainingQty);
     targetOrder.status = "CANCELLED";
-    targetOrder.lockedAmount = "0";
     targetOrder.updatedAt = Date.now();
+    this.releaseTrackedLockForTermination(targetOrder);
     db.orders.set(targetOrder.id, targetOrder);
-    if (unlockAmount > 0n) {
-      const unlockCurrency = targetOrder.side === "BUY" ? this.pairConfig.quoteCurrency : this.pairConfig.baseCurrency;
-      LedgerService.unlockBalanceUpToLocked(targetOrder.userId, unlockCurrency, unlockAmount);
-    }
     this.recordEvent("ORDER_CANCELLED", { orderId, userId });
     return targetOrder;
   }
@@ -10918,6 +11570,91 @@ var MatchingEngineManager = class {
   reinitializeBooks() {
     this.initializeBooks();
   }
+  /**
+   * Idempotent startup recovery & book verification:
+   * - Ensures every active pair has an OrderBook
+   * - Inserts any open/partially-filled DB order missing from the in-memory OrderBook
+   * - Evicts any stale/closed node lingering inside the in-memory OrderBook
+   */
+  recoverAndVerifyBooks() {
+    let pairsChecked = 0;
+    let ordersInserted = 0;
+    let orphanBookNodesRemoved = 0;
+    for (const [pairId, pair] of db.tradingPairs.entries()) {
+      pairsChecked++;
+      if (!this.orderBooks.has(pairId)) {
+        this.orderBooks.set(pairId, new OrderBook(pair));
+      } else {
+        this.orderBooks.get(pairId).pairConfig = pair;
+      }
+    }
+    for (const orderId of db.openOrderIds) {
+      const order = db.orders.get(orderId);
+      if (!order || order.status !== "NEW" && order.status !== "PARTIALLY_FILLED") continue;
+      if (order.orderType === "MARKET" || order.timeInForce === "IOC") continue;
+      const book = this.orderBooks.get(order.pairId);
+      if (book && !book.hasOrder(order.id)) {
+        book.insertOrderIntoBook(order);
+        ordersInserted++;
+      }
+    }
+    for (const book of this.orderBooks.values()) {
+      for (const liveOrder of book.getLiveBookOrders()) {
+        const dbOrder = db.orders.get(liveOrder.id);
+        if (!dbOrder || dbOrder.status !== "NEW" && dbOrder.status !== "PARTIALLY_FILLED") {
+          if (book.evictOrphanOrderNode(liveOrder.id)) {
+            orphanBookNodesRemoved++;
+          }
+        }
+      }
+    }
+    return {
+      pairsChecked,
+      openOrdersInDb: db.openOrderIds.size,
+      ordersInserted,
+      orphanBookNodesRemoved
+    };
+  }
+  getLiveBookLockedSummary(userId) {
+    const totalByCurrency = {};
+    const spotUserByCurrency = {};
+    const botByCurrency = {};
+    const orderIds = /* @__PURE__ */ new Set();
+    const orders = [];
+    for (const book of this.orderBooks.values()) {
+      const pair = db.tradingPairs.get(book.pairId) || book.pairConfig;
+      for (const o of book.getLiveBookOrders()) {
+        if (userId && o.userId !== userId) continue;
+        const curr = o.lockedCurrency || (o.side === "BUY" ? pair.quoteCurrency : pair.baseCurrency);
+        const amt = BigInt(o.lockedAmount || "0");
+        const isBot = db.isBotManagedOrder(o);
+        totalByCurrency[curr] = (totalByCurrency[curr] || 0n) + amt;
+        if (isBot) {
+          botByCurrency[curr] = (botByCurrency[curr] || 0n) + amt;
+        } else {
+          spotUserByCurrency[curr] = (spotUserByCurrency[curr] || 0n) + amt;
+        }
+        orderIds.add(o.id);
+        orders.push({
+          orderId: o.id,
+          userId: o.userId,
+          pairId: o.pairId,
+          side: o.side,
+          currency: curr,
+          lockedAmount: amt,
+          isBotOrder: isBot
+        });
+      }
+    }
+    return {
+      totalByCurrency,
+      spotUserByCurrency,
+      botByCurrency,
+      orderCount: orders.length,
+      orderIds,
+      orders
+    };
+  }
   getOpenOrderCount() {
     return db.openOrderIds.size;
   }
@@ -10984,11 +11721,22 @@ var MatchingEngineManager = class {
       priceUnits = BigInt(input.price);
     } else {
       if (input.side === "BUY") {
-        const bestAsk = book.bestAskPrice;
-        if (bestAsk === null) {
+        const asks = book.asks;
+        if (asks.length === 0) {
           throw new Error("Tidak ada likuiditas jual (ask) untuk market order beli saat ini");
         }
-        priceUnits = bestAsk * 101n / 100n;
+        let remToCover = qtyUnits;
+        let maxLevelPrice = BigInt(asks[0].price);
+        for (const askOrd of asks) {
+          const askPrice = BigInt(askOrd.price);
+          if (askPrice > maxLevelPrice) maxLevelPrice = askPrice;
+          const askRem = BigInt(askOrd.quantity) - BigInt(askOrd.filledQuantity);
+          if (askRem > 0n) {
+            remToCover -= askRem;
+            if (remToCover <= 0n) break;
+          }
+        }
+        priceUnits = maxLevelPrice * 101n / 100n;
       } else {
         const bestBid = book.bestBidPrice;
         if (bestBid === null) {
@@ -10997,6 +11745,11 @@ var MatchingEngineManager = class {
         priceUnits = bestBid;
       }
     }
+    const orderId = crypto9.randomUUID();
+    const isBotOrder = Boolean(
+      input.clientOrderId && /^(bot-|mbot:|vx2-|shft-|pf-|dl-)/.test(input.clientOrderId)
+    );
+    const sourceType = isBotOrder ? "BOT_ORDER" : "SPOT_ORDER";
     let lockedAmount = 0n;
     let lockedCurrency = "";
     if (input.side === "BUY") {
@@ -11004,13 +11757,18 @@ var MatchingEngineManager = class {
       const estFee = PrecisionMath.calculateFee(quoteVol, pair.takerFeeBps);
       lockedAmount = quoteVol + estFee;
       lockedCurrency = pair.quoteCurrency;
-      LedgerService.lockBalance(input.userId, lockedCurrency, lockedAmount);
     } else {
       lockedAmount = qtyUnits;
       lockedCurrency = pair.baseCurrency;
-      LedgerService.lockBalance(input.userId, lockedCurrency, lockedAmount);
     }
-    const orderId = crypto9.randomUUID();
+    LedgerService.reserveBalance({
+      userId: input.userId,
+      currency: lockedCurrency,
+      amountUnits: lockedAmount,
+      sourceType,
+      referenceId: orderId,
+      pairId: input.pairId
+    });
     const order = {
       id: orderId,
       userId: input.userId,
@@ -11039,11 +11797,16 @@ var MatchingEngineManager = class {
         order.lockedAmount = "0";
         order.updatedAt = Date.now();
         db.orders.set(order.id, order);
-        if (remLock > 0n) {
-          try {
-            LedgerService.unlockBalanceUpToLocked(input.userId, lockedCurrency, remLock);
-          } catch {
-          }
+        try {
+          LedgerService.releaseReservation({
+            sourceType,
+            referenceId: order.id,
+            amountUnits: remLock,
+            releaseToAvailable: true,
+            fallbackUserId: input.userId,
+            fallbackCurrency: lockedCurrency
+          });
+        } catch {
         }
       }
       throw err;
@@ -13967,7 +14730,14 @@ function executeDelistMarket(pairId, actorId, actorEmail, reason) {
         order.updatedAt = now;
         db.orders.set(order.id, order);
         if (lockedAmt > 0n) {
-          LedgerService.unlockBalanceUpToLocked(order.userId, unlockCurr, lockedAmt);
+          LedgerService.releaseReservation({
+            sourceType: db.isBotManagedOrder(order) ? "BOT_ORDER" : "SPOT_ORDER",
+            referenceId: order.id,
+            amountUnits: lockedAmt,
+            releaseToAvailable: true,
+            fallbackUserId: order.userId,
+            fallbackCurrency: unlockCurr
+          });
         }
         cancelledOrdersCount += 1;
       } catch (fallbackErr) {
@@ -15173,15 +15943,6 @@ var MovementDepthLiquidityBotExecutor = class {
     const defaultBaseUnits = PrecisionMath.parseToUnits("1000000", baseDecimals);
     const quoteAccount = db.createOrGetAccount(bot.accountId, pair.quoteCurrency, defaultQuoteUnits.toString());
     const baseAccount = db.createOrGetAccount(bot.accountId, pair.baseCurrency, defaultBaseUnits.toString());
-    const botOwner = db.users.get(bot.accountId);
-    const ownerRole = (botOwner?.role || "").toUpperCase();
-    const isOperatorAccount = ownerRole === "MM" || ownerRole === "ADMIN" || ownerRole === "SUPERADMIN";
-    if (isOperatorAccount) {
-      const minBaseBuffer = PrecisionMath.parseToUnits("100", baseDecimals);
-      if (BigInt(baseAccount.balanceAvailable) < minBaseBuffer && BigInt(baseAccount.balanceLocked) === 0n) {
-        baseAccount.balanceAvailable = defaultBaseUnits.toString();
-      }
-    }
     let quoteAvailable = BigInt(quoteAccount.balanceAvailable);
     let baseAvailable = BigInt(baseAccount.balanceAvailable);
     if (!cfg.dry_run) {
@@ -19899,7 +20660,7 @@ tradingRouter.delete("/price-alerts/:id", requireAuth, (req, res) => {
 
 // server/routes/wallet.ts
 import { Router as Router4 } from "express";
-import crypto17 from "crypto";
+import crypto18 from "crypto";
 init_database();
 init_PrecisionMath();
 
@@ -20782,6 +21543,1122 @@ var PnLService = class {
 };
 var pnlService = new PnLService();
 
+// server/services/reconciliation/ReconciliationService.ts
+init_database();
+import crypto17 from "crypto";
+init_PrecisionMath();
+var DEFAULT_DISPLAY_CURRENCIES = ["IDR", "BTC", "ETH", "USDT", "SOL"];
+var ReconciliationService = class {
+  static getCurrencyDecimals(currency) {
+    const clean = currency.toUpperCase();
+    if (clean === "IDR") return 2;
+    if (clean === "USDT" || clean === "USDC") return 6;
+    for (const asset of db.assets.values()) {
+      if (asset.symbol.toUpperCase() === clean) return asset.decimals;
+    }
+    for (const pair of db.tradingPairs.values()) {
+      if (pair.baseCurrency.toUpperCase() === clean) return pair.baseDecimals;
+      if (pair.quoteCurrency.toUpperCase() === clean) return pair.quoteDecimals;
+    }
+    return 8;
+  }
+  static resolveExpectedOrderCurrency(pairId, side, fallback) {
+    if (fallback) return fallback;
+    const pair = db.tradingPairs.get(pairId);
+    if (pair) return side === "BUY" ? pair.quoteCurrency : pair.baseCurrency;
+    const parts = pairId.split("-");
+    if (parts.length === 2) return side === "BUY" ? parts[1] : parts[0];
+    return "USDT";
+  }
+  static collectScopedUsers(targetUserId) {
+    if (targetUserId) {
+      return [targetUserId];
+    }
+    const ids = /* @__PURE__ */ new Set();
+    for (const u of db.users.values()) {
+      if (!u.id.startsWith("sys-")) ids.add(u.id);
+    }
+    for (const acc of db.ledgerAccounts.values()) {
+      if (!acc.userId.startsWith("sys-")) ids.add(acc.userId);
+    }
+    for (const oId of db.openOrderIds) {
+      const o = db.orders.get(oId);
+      if (o && !o.userId.startsWith("sys-")) ids.add(o.userId);
+    }
+    for (const res of db.balanceReservations.values()) {
+      if ((res.status === "ACTIVE" || res.status === "PARTIALLY_RELEASED") && !res.userId.startsWith("sys-")) {
+        ids.add(res.userId);
+      }
+    }
+    for (const p of db.futuresPositions.values()) {
+      if (p.status === "OPEN" && !p.userId.startsWith("sys-")) ids.add(p.userId);
+    }
+    for (const fo of db.futuresOrders.values()) {
+      if (fo.status === "OPEN" && !fo.userId.startsWith("sys-")) ids.add(fo.userId);
+    }
+    for (const ftx of db.fiatTransactions.values()) {
+      if (ftx.type === "WITHDRAW" && ftx.status === "PENDING" && !ftx.userId.startsWith("sys-")) ids.add(ftx.userId);
+    }
+    for (const ctx of db.cryptoTransactions.values()) {
+      if (ctx.type === "WITHDRAW" && ctx.status === "PENDING" && !ctx.userId.startsWith("sys-")) ids.add(ctx.userId);
+    }
+    return Array.from(ids);
+  }
+  static auditSingleAccount(userId) {
+    const user = db.users.get(userId);
+    const discrepancies = [];
+    const accounts = db.getUserAccounts(userId);
+    const liveBook = matchingEngine.getLiveBookLockedSummary(userId);
+    const currencies = new Set(DEFAULT_DISPLAY_CURRENCIES);
+    for (const acc of accounts) currencies.add(acc.currency);
+    for (const curr of Object.keys(liveBook.totalByCurrency)) currencies.add(curr);
+    const dbOrdersSpotUserByCurr = {};
+    const dbOrdersBotByCurr = {};
+    const activeDbOrdersMap = /* @__PURE__ */ new Map();
+    const userOrderIds = db.ordersByUser.get(userId);
+    if (userOrderIds) {
+      for (const orderId of userOrderIds) {
+        const order = db.orders.get(orderId);
+        if (!order) continue;
+        const lockedAmt = BigInt(order.lockedAmount || "0");
+        const curr = this.resolveExpectedOrderCurrency(order.pairId, order.side, order.lockedCurrency);
+        currencies.add(curr);
+        if (order.status === "NEW" || order.status === "PARTIALLY_FILLED") {
+          const isBot = db.isBotManagedOrder(order);
+          if (isBot) {
+            dbOrdersBotByCurr[curr] = (dbOrdersBotByCurr[curr] || 0n) + lockedAmt;
+          } else {
+            dbOrdersSpotUserByCurr[curr] = (dbOrdersSpotUserByCurr[curr] || 0n) + lockedAmt;
+          }
+          activeDbOrdersMap.set(order.id, { locked: lockedAmt, currency: curr, isBot, pairId: order.pairId });
+          if (order.orderType !== "MARKET" && order.timeInForce !== "IOC" && !liveBook.orderIds.has(order.id)) {
+            const dec = this.getCurrencyDecimals(curr);
+            discrepancies.push({
+              id: `missing-book-${order.id}`,
+              userId,
+              userEmail: user?.email,
+              currency: curr,
+              category: "MISSING_ENGINE_ORDER",
+              safety: "PROVABLY_SAFE",
+              amountUnits: lockedAmt.toString(),
+              humanAmount: PrecisionMath.formatFromUnits(lockedAmt, dec),
+              referenceId: order.id,
+              sourceType: isBot ? "BOT_ORDER" : "SPOT_ORDER",
+              reason: `Open ${order.side} order ${order.id} (${order.pairId}) is open in DB but missing from in-memory OrderBook.`,
+              proposedAction: `Re-insert open order ${order.id} into ${order.pairId} OrderBook and sync openOrderIds index.`
+            });
+          }
+          const qty = BigInt(order.quantity || "0");
+          const filled = BigInt(order.filledQuantity || "0");
+          if (filled < 0n || filled >= qty) {
+            const dec = this.getCurrencyDecimals(curr);
+            discrepancies.push({
+              id: `partial-invalid-${order.id}`,
+              userId,
+              userEmail: user?.email,
+              currency: curr,
+              category: "PARTIAL_FILL_MISMATCH",
+              safety: "MANUAL_APPROVAL_REQUIRED",
+              amountUnits: lockedAmt.toString(),
+              humanAmount: PrecisionMath.formatFromUnits(lockedAmt, dec),
+              referenceId: order.id,
+              sourceType: isBot ? "BOT_ORDER" : "SPOT_ORDER",
+              reason: `Open order ${order.id} has invalid fill state filled=${filled}, quantity=${qty}, lockedAmount=${lockedAmt}.`,
+              proposedAction: "Inspect trade settlement logs and confirm terminal state manually before unlocking."
+            });
+          } else if (order.side === "SELL") {
+            const expectedRem = qty - filled;
+            if (lockedAmt !== expectedRem) {
+              const diff = lockedAmt > expectedRem ? lockedAmt - expectedRem : expectedRem - lockedAmt;
+              const dec = this.getCurrencyDecimals(curr);
+              discrepancies.push({
+                id: `partial-sell-mismatch-${order.id}`,
+                userId,
+                userEmail: user?.email,
+                currency: curr,
+                category: "PARTIAL_FILL_MISMATCH",
+                safety: "MANUAL_APPROVAL_REQUIRED",
+                amountUnits: diff.toString(),
+                humanAmount: PrecisionMath.formatFromUnits(diff, dec),
+                referenceId: order.id,
+                sourceType: isBot ? "BOT_ORDER" : "SPOT_ORDER",
+                reason: `Open SELL order ${order.id} lockedAmount=${lockedAmt} differs from remainingQty=${expectedRem}.`,
+                proposedAction: "Verify fill settlement records before adjusting SELL locked quantity."
+              });
+            }
+          }
+        } else {
+          const activeOrderRes = db.getReservationByOrderId(order.id);
+          const residualResAmt = activeOrderRes && (activeOrderRes.status === "ACTIVE" || activeOrderRes.status === "PARTIALLY_RELEASED") ? BigInt(activeOrderRes.remainingAmount || "0") : 0n;
+          const staleAmt = lockedAmt > residualResAmt ? lockedAmt : residualResAmt;
+          if (staleAmt > 0n || db.openOrderIds.has(order.id)) {
+            const acc = db.getAccount(userId, curr);
+            const accLocked = acc ? BigInt(acc.balanceLocked || "0") : 0n;
+            const dec = this.getCurrencyDecimals(curr);
+            const isFilledResidual = order.status === "FILLED";
+            const canSafelyRelease = !isFilledResidual && staleAmt > 0n && accLocked >= staleAmt;
+            discrepancies.push({
+              id: `unreleased-term-${order.id}`,
+              userId,
+              userEmail: user?.email,
+              currency: curr,
+              category: "UNRELEASED_CANCELLED_ORDER",
+              safety: staleAmt === 0n ? "PROVABLY_SAFE" : canSafelyRelease ? "PROVABLY_SAFE" : "MANUAL_APPROVAL_REQUIRED",
+              amountUnits: staleAmt.toString(),
+              humanAmount: PrecisionMath.formatFromUnits(staleAmt, dec),
+              referenceId: order.id,
+              sourceType: isBotOrderSafe(order),
+              reason: `Terminal order ${order.id} (status=${order.status}) retains lockedAmount=${lockedAmt}, reservationRem=${residualResAmt}, inOpenIndex=${db.openOrderIds.has(order.id)}.`,
+              proposedAction: staleAmt === 0n ? `Remove stale order ${order.id} from openOrderIds index.` : canSafelyRelease ? `Zero ${order.status} order lockedAmount and release ${PrecisionMath.formatFromUnits(staleAmt, dec)} ${curr} back to available balance.` : `Manual review required before unlocking residual lock on ${order.status} order ${order.id} (accountLocked=${accLocked}).`
+            });
+          }
+        }
+      }
+    }
+    for (const liveOrd of liveBook.orders) {
+      currencies.add(liveOrd.currency);
+      const dbOrd = db.orders.get(liveOrd.orderId);
+      if (!dbOrd || dbOrd.status !== "NEW" && dbOrd.status !== "PARTIALLY_FILLED") {
+        const dec = this.getCurrencyDecimals(liveOrd.currency);
+        discrepancies.push({
+          id: `orphan-book-${liveOrd.orderId}`,
+          userId,
+          userEmail: user?.email,
+          currency: liveOrd.currency,
+          category: "ORPHANED_ENGINE_ORDER",
+          safety: "PROVABLY_SAFE",
+          amountUnits: liveOrd.lockedAmount.toString(),
+          humanAmount: PrecisionMath.formatFromUnits(liveOrd.lockedAmount, dec),
+          referenceId: liveOrd.orderId,
+          sourceType: liveOrd.isBotOrder ? "BOT_ORDER" : "SPOT_ORDER",
+          reason: `In-memory OrderBook ${liveOrd.pairId} still holds closed/missing order ${liveOrd.orderId} (DB status=${dbOrd?.status || "MISSING"}).`,
+          proposedAction: `Evict orphan node ${liveOrd.orderId} from ${liveOrd.pairId} in-memory OrderBook.`
+        });
+      }
+    }
+    const futuresByCurr = {};
+    const withdrawalByCurr = {};
+    const activeObligations = [];
+    for (const pos of db.futuresPositions.values()) {
+      if (pos.userId === userId && pos.status === "OPEN") {
+        const curr = pos.quoteCurrency || "USDT";
+        const amt = BigInt(pos.marginLockedUnits || "0");
+        currencies.add(curr);
+        if (amt > 0n) {
+          futuresByCurr[curr] = (futuresByCurr[curr] || 0n) + amt;
+          activeObligations.push({
+            sourceType: "FUTURES_POSITION",
+            referenceId: pos.id,
+            currency: curr,
+            amount: amt,
+            pairId: pos.pairId
+          });
+        }
+      }
+    }
+    for (const fo of db.futuresOrders.values()) {
+      if (fo.userId === userId && fo.status === "OPEN") {
+        const curr = fo.quoteCurrency || "USDT";
+        const amt = BigInt(fo.marginRequiredUnits || "0") + BigInt(fo.feeReservedUnits || "0");
+        currencies.add(curr);
+        if (amt > 0n) {
+          futuresByCurr[curr] = (futuresByCurr[curr] || 0n) + amt;
+          activeObligations.push({
+            sourceType: "FUTURES_ORDER",
+            referenceId: fo.id,
+            currency: curr,
+            amount: amt,
+            pairId: fo.pairId
+          });
+        }
+      }
+    }
+    for (const ftx of db.fiatTransactions.values()) {
+      if (ftx.userId === userId && ftx.type === "WITHDRAW" && ftx.status === "PENDING") {
+        const amt = BigInt(ftx.amount || "0");
+        currencies.add("IDR");
+        if (amt > 0n) {
+          withdrawalByCurr["IDR"] = (withdrawalByCurr["IDR"] || 0n) + amt;
+          activeObligations.push({
+            sourceType: "WITHDRAWAL",
+            referenceId: ftx.id,
+            currency: "IDR",
+            amount: amt
+          });
+        }
+      }
+    }
+    for (const ctx of db.cryptoTransactions.values()) {
+      if (ctx.userId === userId && ctx.type === "WITHDRAW" && ctx.status === "PENDING") {
+        const amt = BigInt(ctx.amount || "0");
+        currencies.add(ctx.currency);
+        if (amt > 0n) {
+          withdrawalByCurr[ctx.currency] = (withdrawalByCurr[ctx.currency] || 0n) + amt;
+          activeObligations.push({
+            sourceType: "WITHDRAWAL",
+            referenceId: ctx.id,
+            currency: ctx.currency,
+            amount: amt
+          });
+        }
+      }
+    }
+    for (const [orderId, info] of activeDbOrdersMap.entries()) {
+      if (info.locked > 0n) {
+        activeObligations.push({
+          sourceType: info.isBot ? "BOT_ORDER" : "SPOT_ORDER",
+          referenceId: orderId,
+          currency: info.currency,
+          amount: info.locked,
+          pairId: info.pairId
+        });
+      }
+    }
+    const activeReservationsByCurr = {};
+    const seenRefMap = /* @__PURE__ */ new Map();
+    const activeOrderIdsSet = new Set(activeDbOrdersMap.keys());
+    const activeFuturesPosIds = new Set(
+      activeObligations.filter((o) => o.sourceType === "FUTURES_POSITION").map((o) => o.referenceId)
+    );
+    const activeFuturesOrdIds = new Set(
+      activeObligations.filter((o) => o.sourceType === "FUTURES_ORDER").map((o) => o.referenceId)
+    );
+    const activeWithdrawalIds = new Set(
+      activeObligations.filter((o) => o.sourceType === "WITHDRAWAL").map((o) => o.referenceId)
+    );
+    for (const res of db.balanceReservations.values()) {
+      if (res.userId !== userId) continue;
+      if (res.status !== "ACTIVE" && res.status !== "PARTIALLY_RELEASED") continue;
+      const rem = BigInt(res.remainingAmount || "0");
+      currencies.add(res.currency);
+      activeReservationsByCurr[res.currency] = (activeReservationsByCurr[res.currency] || 0n) + rem;
+      const refKey = `${res.sourceType}:${res.referenceId}`;
+      const list = seenRefMap.get(refKey) || [];
+      list.push(res);
+      seenRefMap.set(refKey, list);
+      let stillActive = false;
+      if (res.sourceType === "SPOT_ORDER" || res.sourceType === "BOT_ORDER") {
+        stillActive = activeOrderIdsSet.has(res.referenceId);
+        if (!stillActive && !db.orders.has(res.referenceId)) {
+          const acc = db.getAccount(userId, res.currency);
+          const accLocked = acc ? BigInt(acc.balanceLocked || "0") : 0n;
+          const dec = this.getCurrencyDecimals(res.currency);
+          discrepancies.push({
+            id: `res-missing-src-${res.id}`,
+            userId,
+            userEmail: user?.email,
+            currency: res.currency,
+            category: "RECOVERY_MISMATCH",
+            safety: accLocked >= rem ? "PROVABLY_SAFE" : "MANUAL_APPROVAL_REQUIRED",
+            amountUnits: rem.toString(),
+            humanAmount: PrecisionMath.formatFromUnits(rem, dec),
+            referenceId: res.referenceId,
+            sourceType: res.sourceType,
+            reason: `Active reservation ${res.id} references pruned/missing order ${res.referenceId}.`,
+            proposedAction: accLocked >= rem ? `Release orphaned reservation metadata for missing order ${res.referenceId}.` : "Manual review required (account balanceLocked insufficient)."
+          });
+        }
+      } else if (res.sourceType === "FUTURES_POSITION") {
+        stillActive = activeFuturesPosIds.has(res.referenceId);
+        if (!stillActive) {
+          const dec = this.getCurrencyDecimals(res.currency);
+          const acc = db.getAccount(userId, res.currency);
+          const accLocked = acc ? BigInt(acc.balanceLocked || "0") : 0n;
+          discrepancies.push({
+            id: `res-closed-fpos-${res.id}`,
+            userId,
+            userEmail: user?.email,
+            currency: res.currency,
+            category: "RECOVERY_MISMATCH",
+            safety: accLocked >= rem ? "PROVABLY_SAFE" : "MANUAL_APPROVAL_REQUIRED",
+            amountUnits: rem.toString(),
+            humanAmount: PrecisionMath.formatFromUnits(rem, dec),
+            referenceId: res.referenceId,
+            sourceType: res.sourceType,
+            reason: `Active reservation ${res.id} points to closed futures position ${res.referenceId}.`,
+            proposedAction: `Release stale FUTURES_POSITION reservation ${res.id}.`
+          });
+        }
+      } else if (res.sourceType === "FUTURES_ORDER") {
+        stillActive = activeFuturesOrdIds.has(res.referenceId);
+        if (!stillActive) {
+          const dec = this.getCurrencyDecimals(res.currency);
+          const acc = db.getAccount(userId, res.currency);
+          const accLocked = acc ? BigInt(acc.balanceLocked || "0") : 0n;
+          discrepancies.push({
+            id: `res-closed-ford-${res.id}`,
+            userId,
+            userEmail: user?.email,
+            currency: res.currency,
+            category: "RECOVERY_MISMATCH",
+            safety: accLocked >= rem ? "PROVABLY_SAFE" : "MANUAL_APPROVAL_REQUIRED",
+            amountUnits: rem.toString(),
+            humanAmount: PrecisionMath.formatFromUnits(rem, dec),
+            referenceId: res.referenceId,
+            sourceType: res.sourceType,
+            reason: `Active reservation ${res.id} points to closed futures order ${res.referenceId}.`,
+            proposedAction: `Release stale FUTURES_ORDER reservation ${res.id}.`
+          });
+        }
+      } else if (res.sourceType === "WITHDRAWAL") {
+        stillActive = activeWithdrawalIds.has(res.referenceId);
+        if (!stillActive) {
+          const dec = this.getCurrencyDecimals(res.currency);
+          const acc = db.getAccount(userId, res.currency);
+          const accLocked = acc ? BigInt(acc.balanceLocked || "0") : 0n;
+          discrepancies.push({
+            id: `res-closed-wd-${res.id}`,
+            userId,
+            userEmail: user?.email,
+            currency: res.currency,
+            category: "RECOVERY_MISMATCH",
+            safety: accLocked >= rem ? "PROVABLY_SAFE" : "MANUAL_APPROVAL_REQUIRED",
+            amountUnits: rem.toString(),
+            humanAmount: PrecisionMath.formatFromUnits(rem, dec),
+            referenceId: res.referenceId,
+            sourceType: res.sourceType,
+            reason: `Active reservation ${res.id} points to non-pending withdrawal ${res.referenceId}.`,
+            proposedAction: `Close stale WITHDRAWAL reservation ${res.id}.`
+          });
+        }
+      }
+    }
+    for (const [refKey, group] of seenRefMap.entries()) {
+      if (group.length > 1) {
+        const extraSum = group.slice(1).reduce((s, r) => s + BigInt(r.remainingAmount || "0"), 0n);
+        const first = group[0];
+        const dec = this.getCurrencyDecimals(first.currency);
+        discrepancies.push({
+          id: `dup-res-${refKey}`,
+          userId,
+          userEmail: user?.email,
+          currency: first.currency,
+          category: "DUPLICATE_RESERVATION",
+          safety: "PROVABLY_SAFE",
+          amountUnits: extraSum.toString(),
+          humanAmount: PrecisionMath.formatFromUnits(extraSum, dec),
+          referenceId: first.referenceId,
+          sourceType: first.sourceType,
+          reason: `Found ${group.length} duplicate active reservations for ${refKey}.`,
+          proposedAction: `Deduplicate reservations for ${refKey} keeping primary record ${first.id}.`
+        });
+      }
+    }
+    for (const ob of activeObligations) {
+      const existing = ob.sourceType === "SPOT_ORDER" || ob.sourceType === "BOT_ORDER" ? db.getReservationByOrderId(ob.referenceId) : db.getReservationByReference(ob.sourceType, ob.referenceId);
+      const dec = this.getCurrencyDecimals(ob.currency);
+      const acc = db.getAccount(userId, ob.currency);
+      const accLocked = acc ? BigInt(acc.balanceLocked || "0") : 0n;
+      if (!existing || existing.status !== "ACTIVE" && existing.status !== "PARTIALLY_RELEASED") {
+        discrepancies.push({
+          id: `missing-res-${ob.sourceType}-${ob.referenceId}`,
+          userId,
+          userEmail: user?.email,
+          currency: ob.currency,
+          category: "RECOVERY_MISMATCH",
+          safety: accLocked >= ob.amount ? "PROVABLY_SAFE" : "MANUAL_APPROVAL_REQUIRED",
+          amountUnits: ob.amount.toString(),
+          humanAmount: PrecisionMath.formatFromUnits(ob.amount, dec),
+          referenceId: ob.referenceId,
+          sourceType: ob.sourceType,
+          reason: `Active ${ob.sourceType} ${ob.referenceId} (${PrecisionMath.formatFromUnits(ob.amount, dec)} ${ob.currency}) lacks an active BalanceReservation record.`,
+          proposedAction: accLocked >= ob.amount ? `Create authoritative BalanceReservation for ${ob.sourceType}:${ob.referenceId} matching existing balanceLocked.` : `Critical under-lock: ledger balanceLocked (${accLocked}) < active obligation (${ob.amount}).`
+        });
+      } else if (BigInt(existing.remainingAmount || "0") !== ob.amount) {
+        const diff = BigInt(existing.remainingAmount || "0") > ob.amount ? BigInt(existing.remainingAmount || "0") - ob.amount : ob.amount - BigInt(existing.remainingAmount || "0");
+        discrepancies.push({
+          id: `mismatch-res-${ob.sourceType}-${ob.referenceId}`,
+          userId,
+          userEmail: user?.email,
+          currency: ob.currency,
+          category: "RECOVERY_MISMATCH",
+          safety: accLocked >= ob.amount ? "PROVABLY_SAFE" : "MANUAL_APPROVAL_REQUIRED",
+          amountUnits: diff.toString(),
+          humanAmount: PrecisionMath.formatFromUnits(diff, dec),
+          referenceId: ob.referenceId,
+          sourceType: ob.sourceType,
+          reason: `BalanceReservation ${existing.id} remainingAmount (${existing.remainingAmount}) disagrees with ${ob.sourceType}:${ob.referenceId} (${ob.amount}).`,
+          proposedAction: accLocked >= ob.amount ? `Synchronize BalanceReservation remainingAmount for ${ob.referenceId} to ${ob.amount}.` : `Under-locked account prevents automatic reservation sync.`
+        });
+      }
+    }
+    for (const bot of db.botInstances.values()) {
+      if (bot.accountId !== userId && bot.ownerUserId !== userId) continue;
+      const deployed = [
+        ...bot.deployedOrderIds || [],
+        ...bot.depthLiquidityConfig?.activeOrderIds || [],
+        ...bot.movementDepthConfig?.activeOrderIds || [],
+        ...bot.quantHftConfig?.activeOrderIds || [],
+        ...bot.smartHftConfig?.activeOrderIds || [],
+        ...bot.advancedMMConfig?.activeOrderIds || []
+      ];
+      const staleIds = /* @__PURE__ */ new Set();
+      for (const id of deployed) {
+        const ord = db.orders.get(id);
+        if (!ord || ord.status !== "NEW" && ord.status !== "PARTIALLY_FILLED") {
+          staleIds.add(id);
+        }
+      }
+      if (staleIds.size > 0) {
+        const pair = db.tradingPairs.get(bot.pairId);
+        const quoteCurr = pair?.quoteCurrency || "USDT";
+        discrepancies.push({
+          id: `bot-stale-orders-${bot.id}`,
+          userId,
+          userEmail: user?.email,
+          currency: quoteCurr,
+          category: "BOT_ALLOCATION_MISMATCH",
+          safety: "PROVABLY_SAFE",
+          amountUnits: "0",
+          humanAmount: "0",
+          referenceId: bot.id,
+          sourceType: "BOT_ORDER",
+          reason: `Bot ${bot.name} (${bot.id}) still tracks ${staleIds.size} closed/missing order IDs in active deployment lists.`,
+          proposedAction: `Prune ${staleIds.size} closed order IDs from bot ${bot.id} active tracking arrays.`
+        });
+      }
+    }
+    const sortedCurrencies = Array.from(currencies).sort((a, b) => {
+      const ia = DEFAULT_DISPLAY_CURRENCIES.indexOf(a);
+      const ib = DEFAULT_DISPLAY_CURRENCIES.indexOf(b);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a.localeCompare(b);
+    });
+    const currencyBreakdowns = [];
+    let accountDriftCount = 0;
+    let hasCriticalUnderlock = false;
+    let hasExplainedReserved = false;
+    for (const curr of sortedCurrencies) {
+      const decimals = this.getCurrencyDecimals(curr);
+      const acc = accounts.find((a) => a.currency === curr);
+      const ledgerAvail = acc ? BigInt(acc.balanceAvailable || "0") : 0n;
+      const ledgerLocked = acc ? BigInt(acc.balanceLocked || "0") : 0n;
+      const ledgerTotal = ledgerAvail + ledgerLocked;
+      const orderBookLocked = liveBook.totalByCurrency[curr] || 0n;
+      const spotUserLocked = liveBook.spotUserByCurrency[curr] || 0n;
+      const botLocked = liveBook.botByCurrency[curr] || 0n;
+      const futuresLocked = futuresByCurr[curr] || 0n;
+      const withdrawalLocked = withdrawalByCurr[curr] || 0n;
+      const dbOrdersLocked = (dbOrdersSpotUserByCurr[curr] || 0n) + (dbOrdersBotByCurr[curr] || 0n);
+      const activeReservationRecordTotal = activeReservationsByCurr[curr] || 0n;
+      const orphanBookLock = discrepancies.filter((d) => d.currency === curr && d.category === "ORPHANED_ENGINE_ORDER").reduce((sum, d) => sum + BigInt(d.amountUnits), 0n);
+      const missingBookLock = discrepancies.filter((d) => d.currency === curr && d.category === "MISSING_ENGINE_ORDER").reduce((sum, d) => sum + BigInt(d.amountUnits), 0n);
+      const validBookLocked = orderBookLocked - orphanBookLock + missingBookLock;
+      const expectedReservedTotal = validBookLocked + futuresLocked + withdrawalLocked;
+      const driftVsOrderBook = ledgerLocked - orderBookLocked;
+      const driftVsExpected = ledgerLocked - expectedReservedTotal;
+      const engineVsDbDrift = dbOrdersLocked - orderBookLocked;
+      const accountedUnreleasedCancelled = discrepancies.filter(
+        (d) => d.currency === curr && d.category === "UNRELEASED_CANCELLED_ORDER" && d.safety === "PROVABLY_SAFE"
+      ).reduce((sum, d) => sum + BigInt(d.amountUnits), 0n);
+      const residualUnexplained = driftVsExpected - accountedUnreleasedCancelled;
+      if (ledgerAvail < 0n || ledgerLocked < 0n) {
+        hasCriticalUnderlock = true;
+        const badAmt = ledgerLocked < 0n ? -ledgerLocked : -ledgerAvail;
+        discrepancies.push({
+          id: `neg-balance-${userId}-${curr}`,
+          userId,
+          userEmail: user?.email,
+          currency: curr,
+          category: "LEDGER_JOURNAL_MISMATCH",
+          safety: "MANUAL_APPROVAL_REQUIRED",
+          amountUnits: badAmt.toString(),
+          humanAmount: PrecisionMath.formatFromUnits(badAmt, decimals),
+          reason: `Negative balance invariant violation on ${userId}:${curr} (available=${ledgerAvail}, locked=${ledgerLocked}).`,
+          proposedAction: "Freeze affected withdrawals/trading and perform manual forensic journal recovery."
+        });
+      }
+      if (residualUnexplained > 0n) {
+        discrepancies.push({
+          id: `orphan-ledger-lock-${userId}-${curr}`,
+          userId,
+          userEmail: user?.email,
+          currency: curr,
+          category: "ORPHANED_LEDGER_RESERVATION",
+          safety: "MANUAL_APPROVAL_REQUIRED",
+          amountUnits: residualUnexplained.toString(),
+          humanAmount: PrecisionMath.formatFromUnits(residualUnexplained, decimals),
+          reason: `Account holds ${PrecisionMath.formatFromUnits(residualUnexplained, decimals)} ${curr} in balanceLocked without a matching active Spot/Bot/Futures/Withdrawal or recoverable cancelled order record.`,
+          proposedAction: "Requires explicit human audit sign-off before releasing unbacked locked funds."
+        });
+      } else if (driftVsExpected < 0n) {
+        hasCriticalUnderlock = true;
+        const shortfall = -driftVsExpected;
+        discrepancies.push({
+          id: `underlock-${userId}-${curr}`,
+          userId,
+          userEmail: user?.email,
+          currency: curr,
+          category: "RECOVERY_MISMATCH",
+          safety: "MANUAL_APPROVAL_REQUIRED",
+          amountUnits: shortfall.toString(),
+          humanAmount: PrecisionMath.formatFromUnits(shortfall, decimals),
+          reason: `CRITICAL UNDER-LOCK on ${userId}:${curr}: balanceLocked (${ledgerLocked}) is short by ${shortfall} compared to expected active commitments (${expectedReservedTotal}).`,
+          proposedAction: "Do NOT auto-adjust; inspect historical journal settlement shortfall manually."
+        });
+      }
+      let status = "SYNCHRONIZED";
+      if (ledgerLocked < 0n || ledgerAvail < 0n || driftVsExpected < 0n || ledgerLocked < dbOrdersLocked) {
+        status = "CRITICAL_UNDERLOCK";
+        accountDriftCount++;
+      } else if (driftVsExpected !== 0n || engineVsDbDrift !== 0n) {
+        status = "DRIFT_DETECTED";
+        accountDriftCount++;
+      } else if (driftVsOrderBook !== 0n && (futuresLocked > 0n || withdrawalLocked > 0n)) {
+        status = "EXPLAINED_RESERVED";
+        hasExplainedReserved = true;
+      }
+      const isSynced = status === "SYNCHRONIZED" || status === "EXPLAINED_RESERVED";
+      currencyBreakdowns.push({
+        currency: curr,
+        decimals,
+        status,
+        isSynced,
+        ledgerAvailable: PrecisionMath.formatFromUnits(ledgerAvail, decimals),
+        ledgerLocked: PrecisionMath.formatFromUnits(ledgerLocked, decimals),
+        ledgerTotal: PrecisionMath.formatFromUnits(ledgerTotal, decimals),
+        orderBookLocked: PrecisionMath.formatFromUnits(orderBookLocked, decimals),
+        spotUserLocked: PrecisionMath.formatFromUnits(spotUserLocked, decimals),
+        botLocked: PrecisionMath.formatFromUnits(botLocked, decimals),
+        futuresLocked: PrecisionMath.formatFromUnits(futuresLocked, decimals),
+        withdrawalLocked: PrecisionMath.formatFromUnits(withdrawalLocked, decimals),
+        expectedReservedTotal: PrecisionMath.formatFromUnits(expectedReservedTotal, decimals),
+        activeReservationRecordTotal: PrecisionMath.formatFromUnits(activeReservationRecordTotal, decimals),
+        dbOrdersLocked: PrecisionMath.formatFromUnits(dbOrdersLocked, decimals),
+        engineLocked: PrecisionMath.formatFromUnits(expectedReservedTotal, decimals),
+        drift: PrecisionMath.formatFromUnits(driftVsExpected, decimals),
+        driftVsOrderBook: PrecisionMath.formatFromUnits(driftVsOrderBook, decimals),
+        driftVsExpected: PrecisionMath.formatFromUnits(driftVsExpected, decimals),
+        engineVsDbDrift: PrecisionMath.formatFromUnits(engineVsDbDrift, decimals),
+        rawLedgerAvailable: ledgerAvail.toString(),
+        rawLedgerLocked: ledgerLocked.toString(),
+        rawLedgerTotal: ledgerTotal.toString(),
+        rawOrderBookLocked: orderBookLocked.toString(),
+        rawSpotUserLocked: spotUserLocked.toString(),
+        rawBotLocked: botLocked.toString(),
+        rawFuturesLocked: futuresLocked.toString(),
+        rawWithdrawalLocked: withdrawalLocked.toString(),
+        rawExpectedReservedTotal: expectedReservedTotal.toString(),
+        rawActiveReservationRecordTotal: activeReservationRecordTotal.toString(),
+        rawDbOrdersLocked: dbOrdersLocked.toString(),
+        rawEngineLocked: expectedReservedTotal.toString(),
+        rawDrift: driftVsExpected.toString(),
+        rawDriftVsOrderBook: driftVsOrderBook.toString(),
+        rawDriftVsExpected: driftVsExpected.toString(),
+        rawEngineVsDbDrift: engineVsDbDrift.toString()
+      });
+    }
+    const overallStatus = hasCriticalUnderlock ? "CRITICAL_UNDERLOCK" : accountDriftCount > 0 ? "DRIFT_DETECTED" : hasExplainedReserved ? "EXPLAINED_RESERVED" : "SYNCHRONIZED";
+    return {
+      userId,
+      email: user?.email || userId,
+      role: user?.role || "unknown",
+      status: overallStatus,
+      totalDriftCount: accountDriftCount,
+      currencies: currencyBreakdowns,
+      discrepancies
+    };
+  }
+  static aggregateCurrencies(accounts) {
+    const map = /* @__PURE__ */ new Map();
+    for (const acc of accounts) {
+      for (const c of acc.currencies) {
+        const cur = map.get(c.currency) || {
+          decimals: c.decimals,
+          avail: 0n,
+          locked: 0n,
+          orderBook: 0n,
+          spotUser: 0n,
+          bot: 0n,
+          futures: 0n,
+          withdrawal: 0n,
+          expected: 0n,
+          resTotal: 0n,
+          dbOrders: 0n,
+          hasCritical: false,
+          hasDrift: false,
+          hasExplained: false
+        };
+        cur.avail += BigInt(c.rawLedgerAvailable);
+        cur.locked += BigInt(c.rawLedgerLocked);
+        cur.orderBook += BigInt(c.rawOrderBookLocked);
+        cur.spotUser += BigInt(c.rawSpotUserLocked);
+        cur.bot += BigInt(c.rawBotLocked);
+        cur.futures += BigInt(c.rawFuturesLocked);
+        cur.withdrawal += BigInt(c.rawWithdrawalLocked);
+        cur.expected += BigInt(c.rawExpectedReservedTotal);
+        cur.resTotal += BigInt(c.rawActiveReservationRecordTotal);
+        cur.dbOrders += BigInt(c.rawDbOrdersLocked);
+        if (c.status === "CRITICAL_UNDERLOCK") cur.hasCritical = true;
+        else if (c.status === "DRIFT_DETECTED") cur.hasDrift = true;
+        else if (c.status === "EXPLAINED_RESERVED") cur.hasExplained = true;
+        map.set(c.currency, cur);
+      }
+    }
+    const sorted = Array.from(map.keys()).sort((a, b) => {
+      const ia = DEFAULT_DISPLAY_CURRENCIES.indexOf(a);
+      const ib = DEFAULT_DISPLAY_CURRENCIES.indexOf(b);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a.localeCompare(b);
+    });
+    return sorted.map((curr) => {
+      const s = map.get(curr);
+      const total = s.avail + s.locked;
+      const driftVsOrderBook = s.locked - s.orderBook;
+      const driftVsExpected = s.locked - s.expected;
+      const engineVsDbDrift = s.dbOrders - s.orderBook;
+      const status = s.hasCritical ? "CRITICAL_UNDERLOCK" : s.hasDrift || driftVsExpected !== 0n || engineVsDbDrift !== 0n ? "DRIFT_DETECTED" : s.hasExplained ? "EXPLAINED_RESERVED" : "SYNCHRONIZED";
+      const isSynced = status === "SYNCHRONIZED" || status === "EXPLAINED_RESERVED";
+      const d = s.decimals;
+      return {
+        currency: curr,
+        decimals: d,
+        status,
+        isSynced,
+        ledgerAvailable: PrecisionMath.formatFromUnits(s.avail, d),
+        ledgerLocked: PrecisionMath.formatFromUnits(s.locked, d),
+        ledgerTotal: PrecisionMath.formatFromUnits(total, d),
+        orderBookLocked: PrecisionMath.formatFromUnits(s.orderBook, d),
+        spotUserLocked: PrecisionMath.formatFromUnits(s.spotUser, d),
+        botLocked: PrecisionMath.formatFromUnits(s.bot, d),
+        futuresLocked: PrecisionMath.formatFromUnits(s.futures, d),
+        withdrawalLocked: PrecisionMath.formatFromUnits(s.withdrawal, d),
+        expectedReservedTotal: PrecisionMath.formatFromUnits(s.expected, d),
+        activeReservationRecordTotal: PrecisionMath.formatFromUnits(s.resTotal, d),
+        dbOrdersLocked: PrecisionMath.formatFromUnits(s.dbOrders, d),
+        engineLocked: PrecisionMath.formatFromUnits(s.expected, d),
+        drift: PrecisionMath.formatFromUnits(driftVsExpected, d),
+        driftVsOrderBook: PrecisionMath.formatFromUnits(driftVsOrderBook, d),
+        driftVsExpected: PrecisionMath.formatFromUnits(driftVsExpected, d),
+        engineVsDbDrift: PrecisionMath.formatFromUnits(engineVsDbDrift, d),
+        rawLedgerAvailable: s.avail.toString(),
+        rawLedgerLocked: s.locked.toString(),
+        rawLedgerTotal: total.toString(),
+        rawOrderBookLocked: s.orderBook.toString(),
+        rawSpotUserLocked: s.spotUser.toString(),
+        rawBotLocked: s.bot.toString(),
+        rawFuturesLocked: s.futures.toString(),
+        rawWithdrawalLocked: s.withdrawal.toString(),
+        rawExpectedReservedTotal: s.expected.toString(),
+        rawActiveReservationRecordTotal: s.resTotal.toString(),
+        rawDbOrdersLocked: s.dbOrders.toString(),
+        rawEngineLocked: s.expected.toString(),
+        rawDrift: driftVsExpected.toString(),
+        rawDriftVsOrderBook: driftVsOrderBook.toString(),
+        rawDriftVsExpected: driftVsExpected.toString(),
+        rawEngineVsDbDrift: engineVsDbDrift.toString()
+      };
+    });
+  }
+  static checkGlobalJournalIntegrity(discrepancies) {
+    const byJournal = /* @__PURE__ */ new Map();
+    for (const e of db.ledgerEntries) {
+      const cur = byJournal.get(e.journalId) || { debit: 0n, credit: 0n };
+      const amt = BigInt(e.amount || "0");
+      if (e.entryType === "DEBIT") cur.debit += amt;
+      else cur.credit += amt;
+      byJournal.set(e.journalId, cur);
+    }
+    for (const [jId, sums] of byJournal.entries()) {
+      if (sums.debit !== sums.credit && sums.debit > 0n && sums.credit > 0n) {
+        const diff = sums.debit > sums.credit ? sums.debit - sums.credit : sums.credit - sums.debit;
+        discrepancies.push({
+          id: `journal-imbalance-${jId}`,
+          userId: "SYSTEM",
+          currency: "MULTI",
+          category: "LEDGER_JOURNAL_MISMATCH",
+          safety: "MANUAL_APPROVAL_REQUIRED",
+          amountUnits: diff.toString(),
+          humanAmount: diff.toString(),
+          referenceId: jId,
+          reason: `Journal ${jId} violates double-entry balance: debit=${sums.debit}, credit=${sums.credit}.`,
+          proposedAction: "Manual forensic accounting audit required."
+        });
+      }
+    }
+  }
+  static simulateDryRunCurrencies(baseCurrencies, provablySafeItems) {
+    const adjAvail = /* @__PURE__ */ new Map();
+    const adjLocked = /* @__PURE__ */ new Map();
+    const adjBook = /* @__PURE__ */ new Map();
+    for (const item of provablySafeItems) {
+      const amt = BigInt(item.amountUnits || "0");
+      if (amt <= 0n) continue;
+      if (item.category === "UNRELEASED_CANCELLED_ORDER") {
+        adjAvail.set(item.currency, (adjAvail.get(item.currency) || 0n) + amt);
+        adjLocked.set(item.currency, (adjLocked.get(item.currency) || 0n) - amt);
+      } else if (item.category === "MISSING_ENGINE_ORDER") {
+        adjBook.set(item.currency, (adjBook.get(item.currency) || 0n) + amt);
+      } else if (item.category === "ORPHANED_ENGINE_ORDER") {
+        adjBook.set(item.currency, (adjBook.get(item.currency) || 0n) - amt);
+      }
+    }
+    return baseCurrencies.map((c) => {
+      const avail = BigInt(c.rawLedgerAvailable) + (adjAvail.get(c.currency) || 0n);
+      const locked = BigInt(c.rawLedgerLocked) + (adjLocked.get(c.currency) || 0n);
+      const orderBook = BigInt(c.rawOrderBookLocked) + (adjBook.get(c.currency) || 0n);
+      const futures = BigInt(c.rawFuturesLocked);
+      const withdrawal = BigInt(c.rawWithdrawalLocked);
+      const expected = orderBook + futures + withdrawal;
+      const driftVsExpected = locked - expected;
+      const driftVsOrderBook = locked - orderBook;
+      const engineVsDbDrift = BigInt(c.rawDbOrdersLocked) - orderBook;
+      const total = avail + locked;
+      const d = c.decimals;
+      const status = locked < 0n || avail < 0n || driftVsExpected < 0n ? "CRITICAL_UNDERLOCK" : driftVsExpected !== 0n || engineVsDbDrift !== 0n ? "DRIFT_DETECTED" : driftVsOrderBook !== 0n && (futures > 0n || withdrawal > 0n) ? "EXPLAINED_RESERVED" : "SYNCHRONIZED";
+      return {
+        ...c,
+        status,
+        isSynced: status === "SYNCHRONIZED" || status === "EXPLAINED_RESERVED",
+        ledgerAvailable: PrecisionMath.formatFromUnits(avail, d),
+        ledgerLocked: PrecisionMath.formatFromUnits(locked, d),
+        ledgerTotal: PrecisionMath.formatFromUnits(total, d),
+        orderBookLocked: PrecisionMath.formatFromUnits(orderBook, d),
+        expectedReservedTotal: PrecisionMath.formatFromUnits(expected, d),
+        engineLocked: PrecisionMath.formatFromUnits(expected, d),
+        drift: PrecisionMath.formatFromUnits(driftVsExpected, d),
+        driftVsOrderBook: PrecisionMath.formatFromUnits(driftVsOrderBook, d),
+        driftVsExpected: PrecisionMath.formatFromUnits(driftVsExpected, d),
+        engineVsDbDrift: PrecisionMath.formatFromUnits(engineVsDbDrift, d),
+        rawLedgerAvailable: avail.toString(),
+        rawLedgerLocked: locked.toString(),
+        rawLedgerTotal: total.toString(),
+        rawOrderBookLocked: orderBook.toString(),
+        rawExpectedReservedTotal: expected.toString(),
+        rawEngineLocked: expected.toString(),
+        rawDrift: driftVsExpected.toString(),
+        rawDriftVsOrderBook: driftVsOrderBook.toString(),
+        rawDriftVsExpected: driftVsExpected.toString(),
+        rawEngineVsDbDrift: engineVsDbDrift.toString()
+      };
+    });
+  }
+  static applyProvablySafeRepair(item) {
+    if (item.safety !== "PROVABLY_SAFE") return false;
+    if (item.category === "MISSING_ENGINE_ORDER" && item.referenceId) {
+      const order = db.orders.get(item.referenceId);
+      if (!order || order.status !== "NEW" && order.status !== "PARTIALLY_FILLED") return false;
+      const book = matchingEngine.getOrderBook(order.pairId);
+      if (!book.hasOrder(order.id)) {
+        book.insertOrderIntoBook(order);
+      }
+      db.openOrderIds.add(order.id);
+      return true;
+    }
+    if (item.category === "ORPHANED_ENGINE_ORDER" && item.referenceId) {
+      const order = db.orders.get(item.referenceId);
+      let evicted = false;
+      if (order) {
+        const book = matchingEngine.getOrderBook(order.pairId);
+        evicted = book.evictOrphanOrderNode(order.id);
+      } else {
+        for (const pair of db.tradingPairs.values()) {
+          const book = matchingEngine.getOrderBook(pair.id);
+          if (book.evictOrphanOrderNode(item.referenceId)) evicted = true;
+        }
+      }
+      db.openOrderIds.delete(item.referenceId);
+      return evicted || !order;
+    }
+    if (item.category === "UNRELEASED_CANCELLED_ORDER" && item.referenceId) {
+      const order = db.orders.get(item.referenceId);
+      if (!order || (order.status === "NEW" || order.status === "PARTIALLY_FILLED")) return false;
+      const book = matchingEngine.getOrderBook(order.pairId);
+      book.evictOrphanOrderNode(order.id);
+      db.openOrderIds.delete(order.id);
+      const lockAmt = BigInt(order.lockedAmount || "0");
+      const res = db.getReservationByOrderId(order.id);
+      const resRem = res ? BigInt(res.remainingAmount || "0") : 0n;
+      const toRelease = lockAmt > resRem ? lockAmt : resRem;
+      if (toRelease > 0n && order.status !== "FILLED") {
+        const acc = db.getAccount(order.userId, item.currency);
+        const accLocked = acc ? BigInt(acc.balanceLocked || "0") : 0n;
+        if (accLocked < toRelease) return false;
+        LedgerService.releaseReservation({
+          sourceType: isBotOrderSafe(order),
+          referenceId: order.id,
+          amountUnits: toRelease,
+          releaseToAvailable: true,
+          fallbackUserId: order.userId,
+          fallbackCurrency: item.currency
+        });
+        order.lockedAmount = "0";
+        order.updatedAt = Date.now();
+        db.orders.set(order.id, order);
+        return true;
+      }
+      return true;
+    }
+    if (item.category === "DUPLICATE_RESERVATION" && item.referenceId && item.sourceType) {
+      const dupes = Array.from(db.balanceReservations.values()).filter(
+        (r) => r.userId === item.userId && r.sourceType === item.sourceType && r.referenceId === item.referenceId && (r.status === "ACTIVE" || r.status === "PARTIALLY_RELEASED")
+      );
+      if (dupes.length <= 1) return false;
+      for (const extra of dupes.slice(1)) {
+        extra.remainingAmount = "0";
+        extra.status = "RELEASED";
+        extra.updatedAt = Date.now();
+        db.balanceReservations.set(extra.id, extra);
+      }
+      return true;
+    }
+    if (item.category === "RECOVERY_MISMATCH" && item.referenceId && item.sourceType) {
+      const existing = item.sourceType === "SPOT_ORDER" || item.sourceType === "BOT_ORDER" ? db.getReservationByOrderId(item.referenceId) : db.getReservationByReference(item.sourceType, item.referenceId);
+      if (item.id.startsWith("res-missing-src-") || item.id.startsWith("res-closed-")) {
+        if (!existing) return false;
+        const rem = BigInt(existing.remainingAmount || "0");
+        const acc2 = db.getAccount(item.userId, item.currency);
+        const accLocked = acc2 ? BigInt(acc2.balanceLocked || "0") : 0n;
+        if (rem > 0n && accLocked < rem) return false;
+        LedgerService.releaseReservation({
+          sourceType: existing.sourceType,
+          referenceId: existing.referenceId,
+          amountUnits: rem,
+          releaseToAvailable: true,
+          fallbackUserId: existing.userId,
+          fallbackCurrency: existing.currency
+        });
+        return true;
+      }
+      const acc = db.createOrGetAccount(item.userId, item.currency);
+      const targetAmt = item.sourceType === "SPOT_ORDER" || item.sourceType === "BOT_ORDER" ? BigInt(db.orders.get(item.referenceId)?.lockedAmount || "0") : item.sourceType === "FUTURES_POSITION" ? BigInt(db.futuresPositions.get(item.referenceId)?.marginLockedUnits || "0") : item.sourceType === "FUTURES_ORDER" ? BigInt(db.futuresOrders.get(item.referenceId)?.marginRequiredUnits || "0") + BigInt(db.futuresOrders.get(item.referenceId)?.feeReservedUnits || "0") : BigInt(
+        db.fiatTransactions.get(item.referenceId)?.amount || db.cryptoTransactions.get(item.referenceId)?.amount || "0"
+      );
+      if (BigInt(acc.balanceLocked || "0") < targetAmt || targetAmt <= 0n) return false;
+      const now = Date.now();
+      if (!existing) {
+        const res = {
+          id: crypto17.randomUUID(),
+          userId: item.userId,
+          accountId: acc.id,
+          currency: item.currency,
+          sourceType: item.sourceType,
+          referenceId: item.referenceId,
+          initialAmount: targetAmt.toString(),
+          remainingAmount: targetAmt.toString(),
+          consumedAmount: "0",
+          releasedAmount: "0",
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now
+        };
+        db.balanceReservations.set(res.id, res);
+      } else {
+        existing.remainingAmount = targetAmt.toString();
+        existing.status = "ACTIVE";
+        existing.updatedAt = now;
+        db.balanceReservations.set(existing.id, existing);
+      }
+      return true;
+    }
+    if (item.category === "BOT_ALLOCATION_MISMATCH" && item.referenceId) {
+      const bot = db.botInstances.get(item.referenceId);
+      if (!bot) return false;
+      const isOpen = (id) => {
+        const o = db.orders.get(id);
+        return Boolean(o && (o.status === "NEW" || o.status === "PARTIALLY_FILLED"));
+      };
+      bot.deployedOrderIds = (bot.deployedOrderIds || []).filter(isOpen);
+      if (bot.depthLiquidityConfig?.activeOrderIds) {
+        bot.depthLiquidityConfig.activeOrderIds = bot.depthLiquidityConfig.activeOrderIds.filter(isOpen);
+      }
+      if (bot.movementDepthConfig?.activeOrderIds) {
+        bot.movementDepthConfig.activeOrderIds = bot.movementDepthConfig.activeOrderIds.filter(isOpen);
+      }
+      if (bot.quantHftConfig?.activeOrderIds) {
+        bot.quantHftConfig.activeOrderIds = bot.quantHftConfig.activeOrderIds.filter(isOpen);
+      }
+      if (bot.smartHftConfig?.activeOrderIds) {
+        bot.smartHftConfig.activeOrderIds = bot.smartHftConfig.activeOrderIds.filter(isOpen);
+      }
+      if (bot.advancedMMConfig?.activeOrderIds) {
+        bot.advancedMMConfig.activeOrderIds = bot.advancedMMConfig.activeOrderIds.filter(isOpen);
+      }
+      bot.updatedAt = Date.now();
+      db.botInstances.set(bot.id, bot);
+      return true;
+    }
+    return false;
+  }
+  static runReconciliation(opts) {
+    const mode = opts.mode;
+    if (mode === "AUTHORIZED_REPAIR") {
+      const upperRole = String(opts.requesterRole || "").toUpperCase();
+      if (upperRole !== "ADMIN" && upperRole !== "SUPERADMIN") {
+        const err = new Error("AUTHORIZED_REPAIR requires ADMIN or SUPERADMIN privileges.");
+        err.statusCode = 403;
+        throw err;
+      }
+      if (opts.confirmRepair !== true) {
+        const err = new Error("AUTHORIZED_REPAIR requires explicit confirmRepair=true confirmation.");
+        err.statusCode = 400;
+        throw err;
+      }
+      if (!opts.reason || !String(opts.reason).trim()) {
+        const err = new Error("AUTHORIZED_REPAIR requires a non-empty audit reason.");
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+    const userIds = this.collectScopedUsers(opts.targetUserId);
+    const scope = opts.targetUserId ? "USER" : "GLOBAL";
+    const accountReports = userIds.map((id) => this.auditSingleAccount(id));
+    const currencies = this.aggregateCurrencies(accountReports);
+    const discrepancies = [];
+    for (const acc of accountReports) {
+      discrepancies.push(...acc.discrepancies);
+    }
+    if (!opts.targetUserId) {
+      this.checkGlobalJournalIntegrity(discrepancies);
+    }
+    const liveBookGlobal = matchingEngine.getLiveBookLockedSummary(opts.targetUserId);
+    let openDbOrdersCount = 0;
+    for (const id of db.openOrderIds) {
+      const o = db.orders.get(id);
+      if (o && (!opts.targetUserId || o.userId === opts.targetUserId)) openDbOrdersCount++;
+    }
+    let activeResCount = 0;
+    for (const r of db.balanceReservations.values()) {
+      if ((r.status === "ACTIVE" || r.status === "PARTIALLY_RELEASED") && (!opts.targetUserId || r.userId === opts.targetUserId)) {
+        activeResCount++;
+      }
+    }
+    let openFutOrd = 0;
+    for (const fo of db.futuresOrders.values()) {
+      if (fo.status === "OPEN" && (!opts.targetUserId || fo.userId === opts.targetUserId)) openFutOrd++;
+    }
+    let openFutPos = 0;
+    for (const fp of db.futuresPositions.values()) {
+      if (fp.status === "OPEN" && (!opts.targetUserId || fp.userId === opts.targetUserId)) openFutPos++;
+    }
+    let pendingWd = 0;
+    for (const ftx of db.fiatTransactions.values()) {
+      if (ftx.type === "WITHDRAW" && ftx.status === "PENDING" && (!opts.targetUserId || ftx.userId === opts.targetUserId)) {
+        pendingWd++;
+      }
+    }
+    for (const ctx of db.cryptoTransactions.values()) {
+      if (ctx.type === "WITHDRAW" && ctx.status === "PENDING" && (!opts.targetUserId || ctx.userId === opts.targetUserId)) {
+        pendingWd++;
+      }
+    }
+    const provablySafeItems = discrepancies.filter((d) => d.safety === "PROVABLY_SAFE");
+    const manualItems = discrepancies.filter((d) => d.safety === "MANUAL_APPROVAL_REQUIRED");
+    const totalDriftCount = currencies.filter((c) => !c.isSynced).length;
+    const overallStatus = currencies.some((c) => c.status === "CRITICAL_UNDERLOCK") ? "CRITICAL_UNDERLOCK" : totalDriftCount > 0 || discrepancies.length > 0 ? "DRIFT_DETECTED" : currencies.some((c) => c.status === "EXPLAINED_RESERVED") ? "EXPLAINED_RESERVED" : "SYNCHRONIZED";
+    const report = {
+      timestamp: Date.now(),
+      mode,
+      scope,
+      targetUserId: opts.targetUserId,
+      status: overallStatus,
+      totalDriftCount,
+      totals: {
+        accountsAudited: accountReports.length,
+        openEngineOrders: liveBookGlobal.orderCount,
+        openDbOrders: openDbOrdersCount,
+        activeReservations: activeResCount,
+        openFuturesOrders: openFutOrd,
+        openFuturesPositions: openFutPos,
+        pendingWithdrawals: pendingWd,
+        discrepanciesTotal: discrepancies.length,
+        provablySafeCount: provablySafeItems.length,
+        manualApprovalCount: manualItems.length
+      },
+      currencies,
+      accounts: accountReports,
+      discrepancies
+    };
+    if (mode === "DRY_RUN") {
+      const projectedCurrencies = this.simulateDryRunCurrencies(currencies, provablySafeItems);
+      const postDrift = projectedCurrencies.filter((c) => !c.isSynced).length;
+      const postStatus = projectedCurrencies.some((c) => c.status === "CRITICAL_UNDERLOCK") ? "CRITICAL_UNDERLOCK" : postDrift > 0 || manualItems.length > 0 ? "DRIFT_DETECTED" : projectedCurrencies.some((c) => c.status === "EXPLAINED_RESERVED") ? "EXPLAINED_RESERVED" : "SYNCHRONIZED";
+      report.repairSummary = {
+        executed: false,
+        dryRun: true,
+        actorId: opts.requesterId,
+        reason: opts.reason,
+        appliedCount: provablySafeItems.length,
+        skippedManualCount: manualItems.length,
+        appliedItems: provablySafeItems.map((i) => ({ ...i, applied: false })),
+        skippedManualItems: manualItems.map((i) => ({ ...i, applied: false })),
+        projectedCurrencies,
+        postRepairStatus: postStatus
+      };
+      return report;
+    }
+    if (mode === "AUTHORIZED_REPAIR") {
+      const preSnapId = crypto17.randomUUID();
+      db.auditLogs.push({
+        id: preSnapId,
+        actorId: opts.requesterId,
+        action: "AUTHORIZED_REPAIR_PRE_SNAPSHOT",
+        resource: opts.targetUserId ? `user:${opts.targetUserId}` : "exchange:global",
+        details: JSON.stringify({
+          reason: opts.reason,
+          statusBefore: overallStatus,
+          currenciesBefore: currencies.map((c) => ({
+            currency: c.currency,
+            avail: c.rawLedgerAvailable,
+            locked: c.rawLedgerLocked,
+            expected: c.rawExpectedReservedTotal,
+            drift: c.rawDriftVsExpected
+          }))
+        }),
+        createdAt: Date.now()
+      });
+      const appliedItems = [];
+      for (const item of provablySafeItems) {
+        if (this.applyProvablySafeRepair(item)) {
+          appliedItems.push({ ...item, applied: true });
+        }
+      }
+      const postSnapId = crypto17.randomUUID();
+      const postAccountReports = userIds.map((id) => this.auditSingleAccount(id));
+      const postCurrencies = this.aggregateCurrencies(postAccountReports);
+      const postDriftCount = postCurrencies.filter((c) => !c.isSynced).length;
+      const postStatus = postCurrencies.some((c) => c.status === "CRITICAL_UNDERLOCK") ? "CRITICAL_UNDERLOCK" : postDriftCount > 0 || manualItems.length > 0 ? "DRIFT_DETECTED" : postCurrencies.some((c) => c.status === "EXPLAINED_RESERVED") ? "EXPLAINED_RESERVED" : "SYNCHRONIZED";
+      db.auditLogs.push({
+        id: postSnapId,
+        actorId: opts.requesterId,
+        action: "AUTHORIZED_REPAIR_EXECUTED",
+        resource: opts.targetUserId ? `user:${opts.targetUserId}` : "exchange:global",
+        details: `Reason="${opts.reason}" | Applied=${appliedItems.length} PROVABLY_SAFE fixes | Skipped=${manualItems.length} MANUAL_APPROVAL_REQUIRED | PostStatus=${postStatus}`,
+        createdAt: Date.now()
+      });
+      if (appliedItems.length > 0) {
+        db.scheduleSave();
+      }
+      report.repairSummary = {
+        executed: true,
+        dryRun: false,
+        actorId: opts.requesterId,
+        reason: opts.reason,
+        preRepairAuditLogId: preSnapId,
+        postRepairAuditLogId: postSnapId,
+        appliedCount: appliedItems.length,
+        skippedManualCount: manualItems.length,
+        appliedItems,
+        skippedManualItems: manualItems.map((i) => ({ ...i, applied: false })),
+        projectedCurrencies: postCurrencies,
+        postRepairStatus: postStatus
+      };
+      report.currencies = postCurrencies;
+      report.accounts = postAccountReports;
+      report.totalDriftCount = postDriftCount;
+      report.status = postStatus;
+    }
+    return report;
+  }
+};
+function isBotOrderSafe(order) {
+  return db.isBotManagedOrder(order) ? "BOT_ORDER" : "SPOT_ORDER";
+}
+
 // server/routes/wallet.ts
 var walletRouter = Router4();
 var withdrawRateLimiter = createRateLimiter({
@@ -20794,47 +22671,6 @@ function isSimulatedDepositAllowed() {
   if (process.env.ALLOW_SIMULATED_DEPOSITS === "true") return true;
   if (process.env.ALLOW_SIMULATED_DEPOSITS === "false") return false;
   return process.env.NODE_ENV !== "production";
-}
-function computeAuthoritativeLockedByCurrency(userId) {
-  const locked = {};
-  const add = (curr, amtStr) => {
-    if (!curr || !amtStr) return;
-    const val = BigInt(amtStr || "0");
-    if (val > 0n) {
-      locked[curr] = (locked[curr] || 0n) + val;
-    }
-  };
-  const userOpenIds = db.getOpenOrderIdsByUser(userId);
-  if (userOpenIds) {
-    for (const orderId of userOpenIds) {
-      const o = db.orders.get(orderId);
-      if (o && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")) {
-        add(o.lockedCurrency, o.lockedAmount);
-      }
-    }
-  }
-  for (const pos of db.futuresPositions.values()) {
-    if (pos.userId === userId && pos.status === "OPEN") {
-      add(pos.quoteCurrency || "USDT", pos.marginLockedUnits);
-    }
-  }
-  for (const fo of db.futuresOrders.values()) {
-    if (fo.userId === userId && fo.status === "OPEN") {
-      add(fo.quoteCurrency || "USDT", fo.marginRequiredUnits);
-      add(fo.quoteCurrency || "USDT", fo.feeReservedUnits);
-    }
-  }
-  for (const ftx of db.fiatTransactions.values()) {
-    if (ftx.userId === userId && ftx.type === "WITHDRAW" && ftx.status === "PENDING") {
-      add("IDR", ftx.amount);
-    }
-  }
-  for (const ctx of db.cryptoTransactions.values()) {
-    if (ctx.userId === userId && ctx.type === "WITHDRAW" && ctx.status === "PENDING") {
-      add(ctx.currency, ctx.amount);
-    }
-  }
-  return locked;
 }
 walletRouter.get("/balances", requireAuth, (req, res) => {
   const user = req.user;
@@ -20909,7 +22745,7 @@ walletRouter.post("/idr/simulate-deposit-payment", requireAuth, (req, res) => {
     if (amountUnits <= 0n) {
       return res.status(400).json({ error: "Nominal deposit harus lebih dari 0" });
     }
-    const txId = crypto17.randomUUID();
+    const txId = crypto18.randomUUID();
     const idempotencyKey = `dep-idr-${txId}`;
     LedgerService.deposit(user.id, "IDR", amountUnits, txId, idempotencyKey);
     const fiatTx = {
@@ -20974,9 +22810,15 @@ walletRouter.post("/idr/withdraw", requireAuth, withdrawRateLimiter, async (req,
     if (avail < amountUnits) {
       return res.status(400).json({ error: "Saldo IDR yang tersedia tidak mencukupi" });
     }
-    LedgerService.lockBalance(user.id, "IDR", amountUnits);
-    const txId = crypto17.randomUUID();
+    const txId = crypto18.randomUUID();
     const idempotencyKey = idempHeader || `wd-idr-${txId}`;
+    LedgerService.reserveBalance({
+      userId: user.id,
+      currency: "IDR",
+      amountUnits,
+      sourceType: "WITHDRAWAL",
+      referenceId: txId
+    });
     const isLarge = amountUnits > 1000000000n;
     let fiatTx = {
       id: txId,
@@ -21007,7 +22849,14 @@ walletRouter.post("/idr/withdraw", requireAuth, withdrawRateLimiter, async (req,
       db.scheduleSave();
     } catch (innerErr) {
       db.fiatTransactions.delete(fiatTx.id);
-      LedgerService.unlockBalanceUpToLocked(user.id, "IDR", amountUnits);
+      LedgerService.releaseReservation({
+        sourceType: "WITHDRAWAL",
+        referenceId: txId,
+        amountUnits,
+        releaseToAvailable: true,
+        fallbackUserId: user.id,
+        fallbackCurrency: "IDR"
+      });
       throw innerErr;
     }
     res.json({
@@ -21178,7 +23027,7 @@ function getCurrencyNetworks(currency) {
 }
 function generateDeterministicCryptoAddress(userId, currency, network) {
   const clean = currency.toUpperCase();
-  const userHash = crypto17.createHash("sha256").update(userId + clean + (network || "")).digest("hex");
+  const userHash = crypto18.createHash("sha256").update(userId + clean + (network || "")).digest("hex");
   if (clean === "BTC") {
     return { address: `bc1q${userHash.slice(0, 38)}`, chain: "Bitcoin Native SegWit" };
   }
@@ -21246,8 +23095,8 @@ walletRouter.post("/crypto/simulate-deposit-block", requireAuth, (req, res) => {
     if (amountUnits <= 0n) {
       return res.status(400).json({ error: "Nominal deposit harus lebih dari 0" });
     }
-    const txHash = "0x" + crypto17.randomBytes(32).toString("hex");
-    const txId = crypto17.randomUUID();
+    const txHash = "0x" + crypto18.randomBytes(32).toString("hex");
+    const txId = crypto18.randomUUID();
     LedgerService.deposit(user.id, cleanCurr, amountUnits, txId, `dep-crypto-${txId}`);
     const { address, chain } = generateDeterministicCryptoAddress(user.id, cleanCurr, network);
     const cryptoTx = {
@@ -21305,10 +23154,16 @@ walletRouter.post("/crypto/withdraw", requireAuth, withdrawRateLimiter, async (r
     if (avail < amountUnits) {
       return res.status(400).json({ error: `Saldo ${cleanCurr} tidak mencukupi untuk penarikan ini` });
     }
-    LedgerService.lockBalance(user.id, cleanCurr, amountUnits);
+    const txId = crypto18.randomUUID();
+    LedgerService.reserveBalance({
+      userId: user.id,
+      currency: cleanCurr,
+      amountUnits,
+      sourceType: "WITHDRAWAL",
+      referenceId: txId
+    });
     let cryptoTx;
     try {
-      const txId = crypto17.randomUUID();
       const { chain } = generateDeterministicCryptoAddress(user.id, cleanCurr, network);
       cryptoTx = {
         id: txId,
@@ -21318,7 +23173,7 @@ walletRouter.post("/crypto/withdraw", requireAuth, withdrawRateLimiter, async (r
         chain,
         address,
         amount: amountUnits.toString(),
-        txHash: "0x" + crypto17.randomBytes(32).toString("hex"),
+        txHash: "0x" + crypto18.randomBytes(32).toString("hex"),
         status: "PENDING",
         // Cold wallet approval queue
         confirmations: 0,
@@ -21329,7 +23184,14 @@ walletRouter.post("/crypto/withdraw", requireAuth, withdrawRateLimiter, async (r
       db.cryptoTransactions.set(cryptoTx.id, cryptoTx);
       db.scheduleSave();
     } catch (innerErr) {
-      LedgerService.unlockBalanceUpToLocked(user.id, cleanCurr, amountUnits);
+      LedgerService.releaseReservation({
+        sourceType: "WITHDRAWAL",
+        referenceId: txId,
+        amountUnits,
+        releaseToAvailable: true,
+        fallbackUserId: user.id,
+        fallbackCurrency: cleanCurr
+      });
       throw innerErr;
     }
     res.json({
@@ -21376,39 +23238,25 @@ walletRouter.get("/transactions", requireAuth, (req, res) => {
 walletRouter.get("/diagnostics", requireAuth, (req, res) => {
   try {
     const user = req.user;
-    const currencies = ["IDR", "BTC", "ETH", "USDT", "SOL"];
-    const accounts = db.getUserAccounts(user.id);
-    const userOpenOrders = db.getUserOpenOrders(user.id, false);
-    const userBots = Array.from(db.botInstances.values()).filter(
-      (b) => b.ownerUserId === user.id || b.accountId === user.id
-    );
-    const engineLockedPerCurrency = computeAuthoritativeLockedByCurrency(user.id);
-    let totalDriftCount = 0;
-    const currencyDiagnostics = currencies.map((curr) => {
-      const acc = accounts.find((a) => a.currency === curr) || db.createOrGetAccount(user.id, curr);
-      const ledgerAvail = BigInt(acc.balanceAvailable);
-      const ledgerLocked = BigInt(acc.balanceLocked);
-      const ledgerTotal = ledgerAvail + ledgerLocked;
-      const engineLocked = engineLockedPerCurrency[curr] || 0n;
-      const drift = ledgerLocked - engineLocked;
-      const isSynced = drift === 0n;
-      if (!isSynced) totalDriftCount++;
-      const decimals = curr === "IDR" ? 2 : curr === "USDT" ? 6 : 8;
-      return {
-        currency: curr,
-        ledgerAvailable: PrecisionMath.formatFromUnits(ledgerAvail, decimals),
-        ledgerLocked: PrecisionMath.formatFromUnits(ledgerLocked, decimals),
-        ledgerTotal: PrecisionMath.formatFromUnits(ledgerTotal, decimals),
-        engineLocked: PrecisionMath.formatFromUnits(engineLocked, decimals),
-        drift: PrecisionMath.formatFromUnits(drift, decimals),
-        rawLedgerAvailable: ledgerAvail.toString(),
-        rawLedgerLocked: ledgerLocked.toString(),
-        rawEngineLocked: engineLocked.toString(),
-        rawDrift: drift.toString(),
-        isSynced
-      };
+    const upperRole = String(user.role || "").toUpperCase();
+    const isAdmin = upperRole === "ADMIN" || upperRole === "SUPERADMIN";
+    const requestedScope = String(req.query.scope || "user").toLowerCase();
+    const requestedTargetUser = typeof req.query.userId === "string" && req.query.userId.trim() ? req.query.userId.trim() : void 0;
+    if ((requestedScope === "global" || requestedTargetUser && requestedTargetUser !== user.id) && !isAdmin) {
+      return res.status(403).json({ error: "Akses audit global atau lintas akun hanya diizinkan untuk Administrator." });
+    }
+    const targetUserId = requestedScope === "global" ? void 0 : requestedTargetUser || user.id;
+    const report = ReconciliationService.runReconciliation({
+      mode: "READ_ONLY_AUDIT",
+      requesterId: user.id,
+      requesterRole: user.role,
+      targetUserId
     });
-    const userAuditEntries = db.auditLogs.filter((l) => l.actorId === user.id).slice(-10).map((l) => ({
+    const openOrdersList = targetUserId ? db.getUserOpenOrders(targetUserId, false) : Array.from(db.openOrderIds).map((id) => db.orders.get(id)).filter((o) => Boolean(o && (o.status === "NEW" || o.status === "PARTIALLY_FILLED")));
+    const botsList = Array.from(db.botInstances.values()).filter(
+      (b) => !targetUserId || b.ownerUserId === targetUserId || b.accountId === targetUserId
+    );
+    const auditEntries = (targetUserId ? db.auditLogs.filter((l) => l.actorId === targetUserId) : db.auditLogs).slice(-15).map((l) => ({
       id: l.id,
       action: l.action,
       resource: l.resource,
@@ -21418,11 +23266,9 @@ walletRouter.get("/diagnostics", requireAuth, (req, res) => {
       details: l.details
     }));
     res.json({
-      timestamp: Date.now(),
-      status: totalDriftCount === 0 ? "SYNCHRONIZED" : "DRIFT_DETECTED",
-      totalDriftCount,
-      currencies: currencyDiagnostics,
-      openOrders: userOpenOrders.map((o) => ({
+      ...report,
+      canAuthorizeRepair: isAdmin,
+      openOrders: openOrdersList.slice(0, 200).map((o) => ({
         id: o.id,
         pairId: o.pairId,
         side: o.side,
@@ -21431,65 +23277,86 @@ walletRouter.get("/diagnostics", requireAuth, (req, res) => {
         quantity: o.quantity,
         lockedAmount: o.lockedAmount,
         lockedCurrency: o.lockedCurrency,
+        isBotOrder: db.isBotManagedOrder(o),
         status: o.status,
         createdAt: o.createdAt
       })),
-      activeBots: userBots.map((b) => ({
+      activeBots: botsList.map((b) => ({
         id: b.id,
         name: b.name,
         strategy: b.botType,
         pairId: b.pairId,
         status: b.status,
         allocatedBalance: b.depthLiquidityConfig?.maximum_total_bid_value_idr || "0",
-        activeOrdersCount: b.depthLiquidityConfig?.activeOrderIds?.length || 0,
+        activeOrdersCount: b.depthLiquidityConfig?.activeOrderIds?.length || b.movementDepthConfig?.activeOrderIds?.length || b.deployedOrderIds?.length || 0,
         tradesCount: b.stats?.totalTrades || 0,
         realizedPnl: b.stats?.executedVolume || "0"
       })),
-      recentAuditLogs: userAuditEntries
+      recentAuditLogs: auditEntries
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err?.statusCode || 500).json({ error: err.message });
+  }
+});
+walletRouter.post("/diagnostics/dry-run", requireAuth, (req, res) => {
+  try {
+    const user = req.user;
+    const upperRole = String(user.role || "").toUpperCase();
+    const isAdmin = upperRole === "ADMIN" || upperRole === "SUPERADMIN";
+    const requestedScope = String(req.body?.scope || "user").toLowerCase();
+    const requestedTargetUser = typeof req.body?.targetUserId === "string" && req.body.targetUserId.trim() ? req.body.targetUserId.trim() : void 0;
+    if ((requestedScope === "global" || requestedTargetUser && requestedTargetUser !== user.id) && !isAdmin) {
+      return res.status(403).json({ error: "Simulasi dry-run global atau lintas akun hanya diizinkan untuk Administrator." });
+    }
+    const targetUserId = requestedScope === "global" ? void 0 : requestedTargetUser || user.id;
+    const report = ReconciliationService.runReconciliation({
+      mode: "DRY_RUN",
+      requesterId: user.id,
+      requesterRole: user.role,
+      targetUserId,
+      reason: String(req.body?.reason || "Diagnostic dry-run preview")
+    });
+    res.json({
+      success: true,
+      ...report
+    });
+  } catch (err) {
+    res.status(err?.statusCode || 500).json({ error: err.message });
   }
 });
 walletRouter.post("/diagnostics/reconcile", requireAuth, (req, res) => {
   try {
     const user = req.user;
-    const accounts = db.getUserAccounts(user.id);
-    const trueLockedByCurrency = computeAuthoritativeLockedByCurrency(user.id);
-    let reconciledCount = 0;
-    for (const acc of accounts) {
-      const currentLocked = BigInt(acc.balanceLocked);
-      const currentAvail = BigInt(acc.balanceAvailable);
-      const trueLocked = trueLockedByCurrency[acc.currency] || 0n;
-      if (currentLocked !== trueLocked) {
-        const drift = currentLocked - trueLocked;
-        if (currentAvail + drift < 0n) {
-          continue;
-        }
-        acc.balanceAvailable = (currentAvail + drift).toString();
-        acc.balanceLocked = trueLocked.toString();
-        acc.version += 1;
-        acc.updatedAt = Date.now();
-        db.ledgerAccounts.set(acc.id, acc);
-        db.auditLogs.push({
-          id: crypto17.randomUUID(),
-          actorId: user.id,
-          action: "LEDGER_RECONCILED",
-          resource: `account:${acc.id}`,
-          details: `Reconciled ${acc.currency} locked balance from ${currentLocked} to ${trueLocked} (drift=${drift}).`,
-          createdAt: Date.now()
-        });
-        reconciledCount++;
-      }
+    const requestedMode = String(req.body?.mode || "AUTHORIZED_REPAIR").toUpperCase();
+    const mode = requestedMode === "READ_ONLY_AUDIT" || requestedMode === "DRY_RUN" || requestedMode === "AUTHORIZED_REPAIR" ? requestedMode : "AUTHORIZED_REPAIR";
+    const upperRole = String(user.role || "").toUpperCase();
+    const isAdmin = upperRole === "ADMIN" || upperRole === "SUPERADMIN";
+    const requestedScope = String(req.body?.scope || (isAdmin ? "global" : "user")).toLowerCase();
+    const requestedTargetUser = typeof req.body?.targetUserId === "string" && req.body.targetUserId.trim() ? req.body.targetUserId.trim() : void 0;
+    if ((requestedScope === "global" || requestedTargetUser && requestedTargetUser !== user.id) && !isAdmin) {
+      return res.status(403).json({ error: "Rekonsiliasi global hanya diizinkan untuk Administrator." });
     }
-    db.scheduleSave();
+    const targetUserId = requestedScope === "global" ? void 0 : requestedTargetUser || user.id;
+    const report = ReconciliationService.runReconciliation({
+      mode,
+      requesterId: user.id,
+      requesterRole: user.role,
+      targetUserId,
+      confirmRepair: req.body?.confirmRepair === true,
+      reason: req.body?.reason
+    });
+    const appliedCount = report.repairSummary?.appliedCount ?? 0;
+    const skippedManualCount = report.repairSummary?.skippedManualCount ?? 0;
     res.json({
       success: true,
-      message: reconciledCount > 0 ? `Berhasil merekonsiliasi ${reconciledCount} akun mata uang (Spot + Futures + Pending Withdrawals).` : "Seluruh saldo ledger sudah 100% sinkron dengan posisi aktif bursa.",
-      reconciledCount
+      mode,
+      reconciledCount: appliedCount,
+      skippedManualCount,
+      message: mode === "DRY_RUN" ? `Dry-Run selesai: ${appliedCount} item PROVABLY_SAFE siap diperbaiki, ${skippedManualCount} item memerlukan persetujuan manual.` : appliedCount > 0 ? `Berhasil menerapkan ${appliedCount} perbaikan PROVABLY_SAFE secara atomik (${skippedManualCount} item unbacked ditahan untuk review manual).` : skippedManualCount > 0 ? `Tidak ada perbaikan otomatis yang diterapkan. ${skippedManualCount} diskrepansi tidak memiliki backing order/posisi aktif dan memerlukan approval manual.` : "Seluruh saldo ledger dan in-memory order book sudah 100% sinkron.",
+      report
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err?.statusCode || 500).json({ error: err.message });
   }
 });
 walletRouter.get("/pnl-analytics", requireAuth, (req, res) => {
@@ -21506,16 +23373,16 @@ walletRouter.get("/pnl-analytics", requireAuth, (req, res) => {
 
 // server/routes/apiKeys.ts
 import { Router as Router5 } from "express";
-import crypto18 from "crypto";
+import crypto19 from "crypto";
 init_database();
 var apiKeyRouter = Router5();
 function getApiKeyCipherKey() {
   const master = (process.env.API_KEY_ENCRYPTION_KEY || "").trim() || getSessionSigningKey();
-  return crypto18.createHash("sha256").update(`dimonex-apikey-v1:${master}`).digest();
+  return crypto19.createHash("sha256").update(`dimonex-apikey-v1:${master}`).digest();
 }
 function encryptApiSecret(plaintext) {
-  const iv = crypto18.randomBytes(12);
-  const cipher = crypto18.createCipheriv("aes-256-gcm", getApiKeyCipherKey(), iv);
+  const iv = crypto19.randomBytes(12);
+  const cipher = crypto19.createCipheriv("aes-256-gcm", getApiKeyCipherKey(), iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `enc:v1:${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
@@ -21525,7 +23392,7 @@ function decryptApiSecret(stored) {
   const parts = stored.split(":");
   if (parts.length !== 5) throw new Error("Corrupt encrypted API key");
   const [, , ivHex, tagHex, ctHex] = parts;
-  const decipher = crypto18.createDecipheriv("aes-256-gcm", getApiKeyCipherKey(), Buffer.from(ivHex, "hex"));
+  const decipher = crypto19.createDecipheriv("aes-256-gcm", getApiKeyCipherKey(), Buffer.from(ivHex, "hex"));
   decipher.setAuthTag(Buffer.from(tagHex, "hex"));
   return Buffer.concat([decipher.update(Buffer.from(ctHex, "hex")), decipher.final()]).toString("utf8");
 }
@@ -21567,10 +23434,10 @@ var requireHmacAuth = async (req, res, next) => {
   }
   const rawBody = typeof req.rawBody === "string" ? req.rawBody : req.body && Object.keys(req.body).length > 0 ? JSON.stringify(req.body) : "";
   const message = nonce ? `${req.method}${req.originalUrl}${timestamp}${nonce}${rawBody}` : `${req.method}${req.originalUrl}${timestamp}${rawBody}`;
-  const computedSig = crypto18.createHmac("sha256", secretPlain).update(message).digest("hex");
+  const computedSig = crypto19.createHmac("sha256", secretPlain).update(message).digest("hex");
   const sigBuf = Buffer.from(signature.trim().toLowerCase(), "utf8");
   const expBuf = Buffer.from(computedSig, "utf8");
-  if (sigBuf.length !== expBuf.length || !crypto18.timingSafeEqual(sigBuf, expBuf)) {
+  if (sigBuf.length !== expBuf.length || !crypto19.timingSafeEqual(sigBuf, expBuf)) {
     return res.status(401).json({ error: "Tanda tangan digital HMAC-SHA256 tidak cocok" });
   }
   const replayToken = nonce ? `nonce:${apiKey}:${nonce}` : `sig:${apiKey}:${timestamp}:${computedSig.slice(0, 24)}`;
@@ -21590,10 +23457,10 @@ apiKeyRouter.post("/create", requireAuth, (req, res) => {
   try {
     const user = req.user;
     const { label, permissions, ipWhitelist } = req.body;
-    const keyId = "dmx_live_" + crypto18.randomBytes(16).toString("hex");
-    const secretKey = crypto18.randomBytes(32).toString("hex");
+    const keyId = "dmx_live_" + crypto19.randomBytes(16).toString("hex");
+    const secretKey = crypto19.randomBytes(32).toString("hex");
     const newKey = {
-      id: crypto18.randomUUID(),
+      id: crypto19.randomUUID(),
       userId: user.id,
       keyId,
       secretHash: encryptApiSecret(secretKey),
@@ -21645,14 +23512,14 @@ apiKeyRouter.post("/revoke", requireAuth, (req, res) => {
 
 // server/routes/admin.ts
 import { Router as Router6 } from "express";
-import crypto20 from "crypto";
+import crypto21 from "crypto";
 init_database();
 init_PrecisionMath();
 init_PriceAggregatorService();
 
 // server/services/copy/CopyTradingService.ts
 init_database();
-import crypto19 from "crypto";
+import crypto20 from "crypto";
 init_PrecisionMath();
 var CopyTradingService = class {
   constructor() {
@@ -22057,7 +23924,7 @@ var CopyTradingService = class {
     }
     const followerAcc = db.createOrGetAccount(followerUserId, currency);
     const custodyAcc = db.createOrGetAccount(SYSTEM_COPY_CUSTODY_ID, currency);
-    const relId = `copy-${crypto19.randomUUID().slice(0, 12)}`;
+    const relId = `copy-${crypto20.randomUUID().slice(0, 12)}`;
     LedgerService.executeJournal({
       idempotencyKey: `copy-alloc-${relId}`,
       txType: "COPY_TRADE_ALLOC",
@@ -22091,7 +23958,7 @@ var CopyTradingService = class {
     };
     db.copyRelationships.set(relId, relationship);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: followerUserId,
       action: "COPY_TRADING_FOLLOWED",
       resource: `copy:${relId}`,
@@ -22180,7 +24047,7 @@ var CopyTradingService = class {
       availableUnits += netProceeds;
       realizedPnlUnits += netProceeds - costUnits;
       db.copyMirroredOrders.push({
-        id: `cmo-${crypto19.randomUUID().slice(0, 12)}`,
+        id: `cmo-${crypto20.randomUUID().slice(0, 12)}`,
         relationshipId: rel.id,
         masterId: rel.masterId,
         followerUserId: rel.followerUserId,
@@ -22277,7 +24144,7 @@ var CopyTradingService = class {
     rel.updatedAt = now;
     db.copyRelationships.set(rel.id, rel);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: rel.followerUserId,
       action: "COPY_TRADING_STOPPED",
       resource: `copy:${rel.id}`,
@@ -22340,7 +24207,7 @@ var CopyTradingService = class {
               const minSpend = allocCurr === "IDR" ? 1e3 : 1;
               if (availSleeveNum < minSpend) {
                 db.copyMirroredOrders.push({
-                  id: `cmo-${crypto19.randomUUID().slice(0, 12)}`,
+                  id: `cmo-${crypto20.randomUUID().slice(0, 12)}`,
                   relationshipId: rel.id,
                   masterId: master.id,
                   followerUserId: rel.followerUserId,
@@ -22396,7 +24263,7 @@ var CopyTradingService = class {
               rel.updatedAt = Date.now();
               db.copyRelationships.set(rel.id, rel);
               db.copyMirroredOrders.push({
-                id: `cmo-${crypto19.randomUUID().slice(0, 12)}`,
+                id: `cmo-${crypto20.randomUUID().slice(0, 12)}`,
                 relationshipId: rel.id,
                 masterId: master.id,
                 followerUserId: rel.followerUserId,
@@ -22456,7 +24323,7 @@ var CopyTradingService = class {
               rel.updatedAt = Date.now();
               db.copyRelationships.set(rel.id, rel);
               db.copyMirroredOrders.push({
-                id: `cmo-${crypto19.randomUUID().slice(0, 12)}`,
+                id: `cmo-${crypto20.randomUUID().slice(0, 12)}`,
                 relationshipId: rel.id,
                 masterId: master.id,
                 followerUserId: rel.followerUserId,
@@ -22597,7 +24464,7 @@ var CopyTradingService = class {
     const avatarInitial = words.length >= 2 ? `${words[0][0]}${words[1][0]}`.toUpperCase() : name.slice(0, 2).toUpperCase();
     const now = Date.now();
     const newMaster = {
-      id: `master-${crypto19.randomUUID().slice(0, 10)}`,
+      id: `master-${crypto20.randomUUID().slice(0, 10)}`,
       userId,
       name,
       handle,
@@ -22618,7 +24485,7 @@ var CopyTradingService = class {
     };
     db.copyMasters.set(newMaster.id, newMaster);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: userId,
       action: "COPY_MASTER_APPLIED",
       resource: `master:${newMaster.id}`,
@@ -22660,7 +24527,7 @@ var CopyTradingService = class {
     master.updatedAt = Date.now();
     db.copyMasters.set(master.id, master);
     db.auditLogs.push({
-      id: crypto19.randomUUID(),
+      id: crypto20.randomUUID(),
       actorId: adminId,
       action: "COPY_MASTER_UPDATED",
       resource: `master:${master.id}`,
@@ -22711,7 +24578,7 @@ adminRouter.post("/kyc/review", requireAdmin, (req, res) => {
       kyc.reviewedAt = Date.now();
     }
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: `KYC_${action}`,
       resource: `user:${userId}`,
@@ -22734,7 +24601,7 @@ adminRouter.post("/pairs/toggle-halt", requireAdmin, (req, res) => {
     pair.isHalted = Boolean(isHalted);
     db.tradingPairs.set(pairId, pair);
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: isHalted ? "TRADING_HALTED" : "TRADING_RESUMED",
       resource: `pair:${pairId}`,
@@ -22761,7 +24628,7 @@ adminRouter.post("/pairs/update-fees", requireAdmin, (req, res) => {
     if (takerFeeBps !== void 0) pair.takerFeeBps = Number(takerFeeBps);
     db.tradingPairs.set(pairId, pair);
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: "FEES_UPDATED",
       resource: `pair:${pairId}`,
@@ -22836,7 +24703,7 @@ adminRouter.post("/pairs/update-config", requireAdmin, (req, res) => {
     const humanMin = PrecisionMath.formatFromUnits(BigInt(updatedMin), baseDecimals);
     const humanMax = PrecisionMath.formatFromUnits(BigInt(updatedMax), baseDecimals);
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: "PAIR_CONFIG_UPDATED",
       resource: `pair:${pairId}`,
@@ -22951,7 +24818,7 @@ adminRouter.post("/withdrawals/approve", requireAdmin, async (req, res) => {
       db.cryptoTransactions.set(txId, tx);
     }
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: "WITHDRAWAL_APPROVED",
       resource: `tx:${txId}`,
@@ -23001,7 +24868,7 @@ adminRouter.post("/withdrawals/reject", requireAdmin, async (req, res) => {
       db.cryptoTransactions.set(txId, tx);
     }
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: "WITHDRAWAL_REJECTED",
       resource: `tx:${txId}`,
@@ -23085,7 +24952,7 @@ adminRouter.post("/users/role", requireAdmin, (req, res) => {
     targetUser.updatedAt = Date.now();
     db.users.set(userId, targetUser);
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: "USER_ROLE_CHANGED",
       resource: `user:${userId}`,
@@ -23109,7 +24976,7 @@ adminRouter.post("/users/reset-2fa", requireAdmin, (req, res) => {
     targetUser.updatedAt = Date.now();
     db.users.set(userId, targetUser);
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: "USER_2FA_RESET",
       resource: `user:${userId}`,
@@ -23181,7 +25048,7 @@ adminRouter.post("/pairs/create", requireAdmin, (req, res) => {
     };
     db.tradingPairs.set(pairId, newPair);
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: "PAIR_CREATED",
       resource: `pair:${pairId}`,
@@ -23240,7 +25107,7 @@ adminRouter.post("/bots/emergency-stop", requireAdmin, (req, res) => {
       }
     }
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: "BOTS_EMERGENCY_STOP",
       resource: botId ? `bot:${botId}` : "bots:all",
@@ -23265,7 +25132,7 @@ adminRouter.post("/ledger/adjust-balance", requireAdmin, (req, res) => {
     const cleanCurr = String(currency).toUpperCase();
     const userAcc = db.createOrGetAccount(userId, cleanCurr);
     const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, cleanCurr);
-    const adjRef = String(idempotencyKey || crypto20.randomUUID());
+    const adjRef = String(idempotencyKey || crypto21.randomUUID());
     const entries = direction === "CREDIT" ? [
       { accountId: treasuryAcc.id, entryType: "DEBIT", amount: units },
       { accountId: userAcc.id, entryType: "CREDIT", amount: units }
@@ -23283,7 +25150,7 @@ adminRouter.post("/ledger/adjust-balance", requireAdmin, (req, res) => {
     });
     const updatedUserAcc = db.createOrGetAccount(userId, cleanCurr);
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: "LEDGER_ADJUSTMENT",
       resource: `account:${updatedUserAcc.id}`,
@@ -23566,7 +25433,7 @@ adminRouter.post("/vip-tiers/update", requireAdmin, (req, res) => {
     if (makerFeeBps !== void 0) t.makerFeeBps = Number(makerFeeBps);
     if (takerFeeBps !== void 0) t.takerFeeBps = Number(takerFeeBps);
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser.id,
       action: "VIP_TIER_UPDATED",
       resource: `vip:tier_${tier}`,
@@ -23676,7 +25543,7 @@ adminRouter.post("/external-ws/whitelist/add", requireAdmin, async (req, res) =>
       db.getEnabledExternalWsSymbols("bybit")
     );
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "EXTERNAL_WS_WHITELIST_ADDED",
       resource: `ws_pair:${rawSymbol}`,
@@ -23713,7 +25580,7 @@ adminRouter.post("/external-ws/whitelist/toggle", requireAdmin, (req, res) => {
       db.getEnabledExternalWsSymbols("bybit")
     );
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "EXTERNAL_WS_WHITELIST_TOGGLED",
       resource: `ws_pair:${rawSymbol}`,
@@ -23744,7 +25611,7 @@ adminRouter.post("/external-ws/whitelist/remove", requireAdmin, (req, res) => {
       db.getEnabledExternalWsSymbols("bybit")
     );
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "EXTERNAL_WS_WHITELIST_REMOVED",
       resource: `ws_pair:${rawSymbol}`,
@@ -23858,7 +25725,7 @@ adminRouter.post("/assets", requireAdmin, (req, res) => {
     const contractAddress = String(req.body?.contractAddress || "").trim().slice(0, 160);
     const now = Date.now();
     const newAsset = {
-      id: `ast-${rawSymbol.toLowerCase()}-${crypto20.randomUUID().slice(0, 8)}`,
+      id: `ast-${rawSymbol.toLowerCase()}-${crypto21.randomUUID().slice(0, 8)}`,
       symbol: rawSymbol,
       name: rawName,
       logoUrl,
@@ -23879,7 +25746,7 @@ adminRouter.post("/assets", requireAdmin, (req, res) => {
     db.deletedAssetSymbols.delete(rawSymbol);
     db.assets.set(newAsset.id, newAsset);
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "ASSET_CREATED",
       resource: `asset:${newAsset.symbol}`,
@@ -24028,7 +25895,7 @@ adminRouter.put("/assets/:id", requireAdmin, (req, res) => {
     asset.updatedAt = Date.now();
     db.assets.set(asset.id, asset);
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "ASSET_UPDATED",
       resource: `asset:${asset.symbol}`,
@@ -24139,7 +26006,7 @@ adminRouter.delete("/assets/:id", requireAdmin, (req, res) => {
     db.deletedAssetSymbols.add(sym);
     db.assets.delete(asset.id);
     db.auditLogs.push({
-      id: crypto20.randomUUID(),
+      id: crypto21.randomUUID(),
       actorId: adminUser?.id || "ADMIN",
       action: "ASSET_DELETED",
       resource: `asset:${sym}`,
@@ -24237,6 +26104,40 @@ adminRouter.post("/pairs/relist", requireAdmin, (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
+adminRouter.get("/reconciliation/audit", requireAdmin, (req, res) => {
+  try {
+    const adminUser = req.user;
+    const targetUserId = typeof req.query.userId === "string" && req.query.userId.trim() ? req.query.userId.trim() : void 0;
+    const report = ReconciliationService.runReconciliation({
+      mode: "READ_ONLY_AUDIT",
+      requesterId: adminUser?.id || "ADMIN",
+      requesterRole: adminUser?.role || "ADMIN",
+      targetUserId
+    });
+    res.json(report);
+  } catch (err) {
+    res.status(err?.statusCode || 500).json({ error: err.message });
+  }
+});
+adminRouter.post("/reconciliation/run", requireAdmin, (req, res) => {
+  try {
+    const adminUser = req.user;
+    const rawMode = String(req.body?.mode || "DRY_RUN").toUpperCase();
+    const mode = rawMode === "READ_ONLY_AUDIT" || rawMode === "DRY_RUN" || rawMode === "AUTHORIZED_REPAIR" ? rawMode : "DRY_RUN";
+    const targetUserId = typeof req.body?.targetUserId === "string" && req.body.targetUserId.trim() ? req.body.targetUserId.trim() : void 0;
+    const report = ReconciliationService.runReconciliation({
+      mode,
+      requesterId: adminUser?.id || "ADMIN",
+      requesterRole: adminUser?.role || "ADMIN",
+      targetUserId,
+      confirmRepair: req.body?.confirmRepair === true,
+      reason: req.body?.reason
+    });
+    res.json({ success: true, report });
+  } catch (err) {
+    res.status(err?.statusCode || 500).json({ error: err.message });
+  }
+});
 
 // server/routes/listing.ts
 import { Router as Router7 } from "express";
@@ -24244,7 +26145,7 @@ init_database();
 
 // server/services/listing/ListingService.ts
 init_database();
-import crypto21 from "crypto";
+import crypto22 from "crypto";
 var ListingService = class {
   /**
    * Validate network-specific contract address format
@@ -24293,7 +26194,7 @@ var ListingService = class {
       throw new Error(`Aset bertipe TOKEN pada jaringan ${input.network} wajib menyertakan contractAddress.`);
     }
     this.validateContractAddress(input.network, input.contractAddress);
-    const assetId = crypto21.randomUUID();
+    const assetId = crypto22.randomUUID();
     const now = Date.now();
     const asset = {
       id: assetId,
@@ -24421,7 +26322,7 @@ var ListingService = class {
       throw new Error(`Listing untuk pasangan ${baseAsset.symbol}/${quoteAsset.symbol} sudah ada (Status: ${existingListing.status})`);
     }
     this.validateFinancialParameters({ ...input, quoteSymbol: quoteAsset.symbol });
-    const listingId = crypto21.randomUUID();
+    const listingId = crypto22.randomUUID();
     const now = Date.now();
     const listing = {
       id: listingId,
@@ -24580,7 +26481,7 @@ var ListingService = class {
     if (existingApproval && existingApproval.configVersion === listing.version && existingApproval.decision === "APPROVED") {
       throw new Error(`Listing versi ${listing.version} sudah memiliki persetujuan aktif.`);
     }
-    const approvalId = crypto21.randomUUID();
+    const approvalId = crypto22.randomUUID();
     const approval = {
       id: approvalId,
       listingRequestId: listing.id,
@@ -24634,7 +26535,7 @@ var ListingService = class {
     if (!reason || reason.trim().length < 5) {
       throw new Error("Alasan penolakan (rejection reason) wajib diisi minimal 5 karakter.");
     }
-    const approvalId = crypto21.randomUUID();
+    const approvalId = crypto22.randomUUID();
     const approval = {
       id: approvalId,
       listingRequestId: listing.id,
@@ -24848,7 +26749,7 @@ var ListingService = class {
 
 // server/services/listingService.ts
 init_database();
-import crypto22 from "crypto";
+import crypto23 from "crypto";
 init_PrecisionMath();
 var ListingService2 = class {
   /**
@@ -25041,11 +26942,11 @@ var ListingService2 = class {
       throw new Error("Format simbol token harus 2-12 karakter alfanumerik huruf besar.");
     }
     ListingService.validateContractAddress(input.network, input.contractAddress);
-    const applicationId = `REQ-${Date.now().toString(36).toUpperCase()}-${crypto22.randomBytes(3).toString("hex").toUpperCase()}`;
+    const applicationId = `REQ-${Date.now().toString(36).toUpperCase()}-${crypto23.randomBytes(3).toString("hex").toUpperCase()}`;
     const now = Date.now();
     let asset = Array.from(db.assets.values()).find((a) => a.symbol === symbol);
     if (!asset) {
-      const assetId = crypto22.randomUUID();
+      const assetId = crypto23.randomUUID();
       asset = {
         id: assetId,
         symbol,
@@ -25064,7 +26965,7 @@ var ListingService2 = class {
     }
     const isUsdtQuote = (input.quoteCurrency || "").toUpperCase() === "USDT";
     const quoteAsset = ListingService.getQuoteAsset(isUsdtQuote ? "USDT" : "IDR");
-    const listingId = crypto22.randomUUID();
+    const listingId = crypto23.randomUUID();
     const tickSize = isUsdtQuote ? "10000" : "100";
     const baseLotDefault = asset.decimals >= 2 ? (10n ** BigInt(asset.decimals - 2)).toString() : "1";
     const lotSize = baseLotDefault;
@@ -26009,7 +27910,7 @@ marketsRouter.get("/:symbol", (req, res) => {
 
 // server/routes/risk.ts
 import { Router as Router9 } from "express";
-import crypto23 from "crypto";
+import crypto24 from "crypto";
 init_database();
 var riskRouter = Router9();
 riskRouter.get("/suspicious-activity", requireAdmin, (req, res) => {
@@ -26050,7 +27951,7 @@ riskRouter.post("/account-freeze", requireAdmin, (req, res) => {
     targetUser.updatedAt = Date.now();
     db.users.set(userId, targetUser);
     db.auditLogs.push({
-      id: crypto23.randomUUID(),
+      id: crypto24.randomUUID(),
       actorId: adminUser.id,
       action: freeze ? "ACCOUNT_FROZEN" : "ACCOUNT_UNFROZEN",
       resource: `user:${userId}`,
@@ -26086,7 +27987,7 @@ riskRouter.get("/export-report", requireAdmin, (req, res) => {
 
 // server/routes/bot.ts
 import { Router as Router10 } from "express";
-import crypto24 from "crypto";
+import crypto25 from "crypto";
 import fs3 from "fs";
 import path3 from "path";
 init_database();
@@ -26346,7 +28247,7 @@ botRouter.post("/grid/deploy", requireAuthOrHmac, (req, res) => {
     }
     const priceStep = (upperUnits - lowerUnits) / BigInt(count);
     const budgetPerGridIdr = PrecisionMath.parseToUnits(totalInvestmentIdr, 2) / BigInt(count);
-    const botId = `bot-grid-${crypto24.randomUUID().slice(0, 8)}`;
+    const botId = `bot-grid-${crypto25.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -26493,7 +28394,7 @@ botRouter.post("/layers/deploy", requireAuthOrHmac, (req, res) => {
         });
       }
     }
-    const botId = `bot-layer-${crypto24.randomUUID().slice(0, 8)}`;
+    const botId = `bot-layer-${crypto25.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -26601,7 +28502,7 @@ botRouter.post("/smart-trade/deploy", requireAuthOrHmac, (req, res) => {
         });
       }
     }
-    const botId = `bot-smart-${crypto24.randomUUID().slice(0, 8)}`;
+    const botId = `bot-smart-${crypto25.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -26934,7 +28835,7 @@ botRouter.post("/volume/deploy", requireAuthOrHmac, (req, res) => {
     }
     const rawDelay = parseInt(String(delaySecondAmount || 3), 10);
     const delaySec = Number.isFinite(rawDelay) ? Math.max(1, Math.min(3600, rawDelay)) : 3;
-    const botId = `bot-vol-${crypto24.randomUUID().slice(0, 8)}`;
+    const botId = `bot-vol-${crypto25.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       userId: user.id,
@@ -27076,7 +28977,7 @@ import { Router as Router11 } from "express";
 
 // server/services/bots/VolumeExecutionV2Service.ts
 init_database();
-import crypto25 from "crypto";
+import crypto26 from "crypto";
 init_PrecisionMath();
 var MAX_LOGS_PER_BOT = 120;
 var MAX_TRACKED_TRADE_IDS = 5e3;
@@ -27088,7 +28989,7 @@ function randomBigIntInRange(minUnits, maxUnits) {
   const byteLength = Math.max(1, Math.ceil(bitLength / 8));
   const mask = (1n << BigInt(bitLength)) - 1n;
   for (let attempt = 0; attempt < 64; attempt++) {
-    const bytes2 = crypto25.randomBytes(byteLength);
+    const bytes2 = crypto26.randomBytes(byteLength);
     let candidate = 0n;
     for (let i = 0; i < bytes2.length; i++) {
       candidate = candidate << 8n | BigInt(bytes2[i]);
@@ -27098,7 +28999,7 @@ function randomBigIntInRange(minUnits, maxUnits) {
       return minUnits + candidate;
     }
   }
-  const bytes = crypto25.randomBytes(byteLength);
+  const bytes = crypto26.randomBytes(byteLength);
   let fallback = 0n;
   for (let i = 0; i < bytes.length; i++) {
     fallback = fallback << 8n | BigInt(bytes[i]);
@@ -27687,7 +29588,7 @@ var VolumeExecutionV2Service = class {
       }
     }
     const now = Date.now();
-    const botId = `vx2-${crypto25.randomUUID().slice(0, 12)}`;
+    const botId = `vx2-${crypto26.randomUUID().slice(0, 12)}`;
     const defaultName = `${config.strategy} ${config.side} ${pair.baseCurrency} V2 (${config.mode})`;
     const bot = {
       id: botId,
@@ -28602,14 +30503,14 @@ volumeExecutionV2Router.post("/:botId/reconcile", requireAuthOrHmac, (req, res) 
 import fs4 from "fs";
 import path4 from "path";
 import { Router as Router12 } from "express";
-import crypto27 from "crypto";
+import crypto28 from "crypto";
 init_database();
 init_PriceAggregatorService();
 init_FxConversionService();
 
 // server/services/backtest/HftBacktestEngine.ts
 init_database();
-import crypto26 from "crypto";
+import crypto27 from "crypto";
 init_PrecisionMath();
 var HftBacktestEngine = class {
   static {
@@ -28843,7 +30744,7 @@ var HftBacktestEngine = class {
     if (replayTicks.length === 0) {
       throw new Error(`Tidak ada event harga valid untuk disimulasikan pada ${req.pairId}.`);
     }
-    const hash = crypto26.createHash("sha256");
+    const hash = crypto27.createHash("sha256");
     hash.update(`${req.pairId}:${dataSourceMode}:${replayTicks.length}`);
     for (const tk of replayTicks) {
       hash.update(`|${tk.id}:${tk.journalId || "none"}:${tk.timestamp}:${tk.priceUnits.toString()}:${tk.qtyUnits.toString()}`);
@@ -29168,7 +31069,7 @@ var HftBacktestEngine = class {
       return a.level - b.level;
     });
     const result = {
-      runId: `bt-${Date.now()}-${crypto26.randomBytes(2).toString("hex")}`,
+      runId: `bt-${Date.now()}-${crypto27.randomBytes(2).toString("hex")}`,
       label: req.label?.trim() || `${pattern.replace(/_/g, " ")} (${timeframe}, \xB1${boundPct ?? "custom"}%)`,
       createdAt: Date.now(),
       pairId: pair.id,
@@ -30076,7 +31977,7 @@ mmConsoleRouter.post("/order-bot/create", requireMMOrAdmin, (req, res) => {
       jitter_timing_pct: Number(jitter_timing_pct || 10),
       jitter_price_pct: Number(jitter_price_pct || 2)
     };
-    const botId = `bot-ord-${crypto27.randomUUID().slice(0, 8)}`;
+    const botId = `bot-ord-${crypto28.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -30153,7 +32054,7 @@ mmConsoleRouter.post("/volume-bot/create", requireMMOrAdmin, (req, res) => {
       vol_idr_start_threshold: String(vol_idr_start_threshold || "0"),
       volume_sell_account_id: volume_sell_account_id || void 0
     };
-    const botId = `bot-vol-${crypto27.randomUUID().slice(0, 8)}`;
+    const botId = `bot-vol-${crypto28.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -30245,7 +32146,7 @@ mmConsoleRouter.post("/volume-spread-bot/create", requireMMOrAdmin, (req, res) =
       executedQuoteVolumeUnits: "0",
       spreadSelfTradesCount: 0
     };
-    const botId = `bot-vsp-${crypto27.randomUUID().slice(0, 8)}`;
+    const botId = `bot-vsp-${crypto28.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name: String(name).trim(),
@@ -30294,7 +32195,7 @@ mmConsoleRouter.post("/instance/clone", requireMMOrAdmin, (req, res) => {
     if (!sourceBot) {
       return res.status(404).json({ error: "Source bot tidak ditemukan." });
     }
-    const clonedId = `bot-${sourceBot.botType.toLowerCase().slice(0, 3)}-${crypto27.randomUUID().slice(0, 8)}`;
+    const clonedId = `bot-${sourceBot.botType.toLowerCase().slice(0, 3)}-${crypto28.randomUUID().slice(0, 8)}`;
     const clonedOrderConfig = sourceBot.orderBotConfig ? {
       ...JSON.parse(JSON.stringify(sourceBot.orderBotConfig)),
       ...overrides?.orderBotConfig || {}
@@ -30751,7 +32652,7 @@ mmConsoleRouter.post("/instance/:id/reset-anchor", requireMMOrAdmin, (req, res) 
       });
     }
     db.auditLogs.push({
-      id: crypto27.randomUUID(),
+      id: crypto28.randomUUID(),
       actorId: user.id,
       action: "MOVEMENT_BOT_ANCHOR_RESET",
       resource: `bot:${bot.id}`,
@@ -30910,7 +32811,7 @@ mmConsoleRouter.post("/csv/import-confirm", requireMMOrAdmin, (req, res) => {
     for (const r of rows) {
       const data = r.data || r;
       const bType = data.botType || defaultBotType || "ORDER_BOT";
-      const botId = `bot-${bType.toLowerCase().slice(0, 3)}-${crypto27.randomUUID().slice(0, 8)}`;
+      const botId = `bot-${bType.toLowerCase().slice(0, 3)}-${crypto28.randomUUID().slice(0, 8)}`;
       let orderCfg;
       let volCfg;
       if (bType === "ORDER_BOT") {
@@ -31413,7 +33314,7 @@ mmConsoleRouter.post("/price-follower/create", requireMMOrAdmin, (req, res) => {
       enabled: true,
       dry_run: Boolean(dry_run)
     };
-    const botId = `bot-fol-${crypto27.randomUUID().slice(0, 8)}`;
+    const botId = `bot-fol-${crypto28.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -31538,7 +33439,7 @@ mmConsoleRouter.post("/depth-liquidity/create", requireMMOrAdmin, (req, res) => 
       enabled: true,
       activeOrderIds: []
     };
-    const botId = `bot-dep-${crypto27.randomUUID().slice(0, 8)}`;
+    const botId = `bot-dep-${crypto28.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -31699,7 +33600,7 @@ mmConsoleRouter.post("/movement-depth/create", requireMMOrAdmin, (req, res) => {
       enabled: true,
       activeOrderIds: []
     };
-    const botId = `bot-mov-${crypto27.randomUUID().slice(0, 8)}`;
+    const botId = `bot-mov-${crypto28.randomUUID().slice(0, 8)}`;
     const bot = {
       id: botId,
       name,
@@ -31733,7 +33634,7 @@ mmConsoleRouter.post("/movement-depth/create", requireMMOrAdmin, (req, res) => {
     };
     db.botInstances.set(botId, bot);
     db.auditLogs.push({
-      id: crypto27.randomUUID(),
+      id: crypto28.randomUUID(),
       actorId: user.id,
       action: "MOVEMENT_DEPTH_BOT_CREATED",
       resource: `bot:${botId}`,
@@ -31806,7 +33707,7 @@ mmConsoleRouter.post("/quant-hft/create", requireMMOrAdmin, (req, res) => {
       reprice_interval_ms: Number(reprice_interval_ms || 1500),
       activeOrderIds: []
     };
-    const botId = `bot-qhft-${Date.now()}-${crypto27.randomBytes(2).toString("hex")}`;
+    const botId = `bot-qhft-${Date.now()}-${crypto28.randomBytes(2).toString("hex")}`;
     const bot = {
       id: botId,
       name,
@@ -32035,7 +33936,7 @@ mmConsoleRouter.post("/smart-hft/create", requireMMOrAdmin, (req, res) => {
       totalBars,
       lastRepriceTimestamp: 0
     };
-    const botId = `bot-shft-${Date.now()}-${crypto27.randomBytes(2).toString("hex")}`;
+    const botId = `bot-shft-${Date.now()}-${crypto28.randomBytes(2).toString("hex")}`;
     const bot = {
       id: botId,
       name,
@@ -32245,7 +34146,7 @@ mmConsoleRouter.post("/advanced-bot/create", requireMMOrAdmin, (req, res) => {
       activeOrderIds: [],
       riskWarnings: []
     };
-    const botId = `bot-amm-${Date.now()}-${crypto27.randomBytes(2).toString("hex")}`;
+    const botId = `bot-amm-${Date.now()}-${crypto28.randomBytes(2).toString("hex")}`;
     const bot = {
       id: botId,
       name,
@@ -32698,7 +34599,7 @@ import { Router as Router13 } from "express";
 
 // server/services/FuturesEngine.ts
 init_database();
-import crypto28 from "crypto";
+import crypto29 from "crypto";
 init_PrecisionMath();
 var FuturesEngineService = class {
   constructor() {
@@ -32914,10 +34815,18 @@ var FuturesEngineService = class {
         `Saldo ${pair.quoteCurrency} tidak mencukupi. Butuh ${PrecisionMath.formatFromUnits(totalLockNeeded, quoteDecimals)} ${pair.quoteCurrency} (Margin + Fee), tersedia ${PrecisionMath.formatFromUnits(availQuote, quoteDecimals)} ${pair.quoteCurrency}.`
       );
     }
-    LedgerService.lockBalance(user.id, pair.quoteCurrency, totalLockNeeded);
     const now = Date.now();
+    const orderId = `ford-${crypto29.randomUUID().slice(0, 8)}`;
+    LedgerService.reserveBalance({
+      userId: user.id,
+      currency: pair.quoteCurrency,
+      amountUnits: totalLockNeeded,
+      sourceType: "FUTURES_ORDER",
+      referenceId: orderId,
+      pairId: pair.id
+    });
     const order = {
-      id: `ford-${crypto28.randomUUID().slice(0, 8)}`,
+      id: orderId,
       userId: user.id,
       pairId: pair.id,
       baseCurrency: pair.baseCurrency,
@@ -32939,10 +34848,22 @@ var FuturesEngineService = class {
     const isMarketableLimit = input.orderType === "LIMIT" && (input.side === "LONG" && orderPriceUnits >= liveMarketEntryUnits || input.side === "SHORT" && orderPriceUnits <= liveMarketEntryUnits);
     if (input.orderType === "MARKET" || isMarketableLimit) {
       const execPriceUnits = input.orderType === "MARKET" ? liveMarketEntryUnits : orderPriceUnits;
-      const position = this.fillOrderIntoPosition(order, execPriceUnits, pair);
-      db.futuresOrders.set(order.id, order);
-      db.scheduleSave();
-      return { order, position, executedImmediately: true };
+      try {
+        const position = this.fillOrderIntoPosition(order, execPriceUnits, pair);
+        db.futuresOrders.set(order.id, order);
+        db.scheduleSave();
+        return { order, position, executedImmediately: true };
+      } catch (err) {
+        LedgerService.releaseReservation({
+          sourceType: "FUTURES_ORDER",
+          referenceId: order.id,
+          amountUnits: totalLockNeeded,
+          releaseToAvailable: true,
+          fallbackUserId: user.id,
+          fallbackCurrency: pair.quoteCurrency
+        });
+        throw err;
+      }
     }
     db.futuresOrders.set(order.id, order);
     db.scheduleSave();
@@ -32954,7 +34875,14 @@ var FuturesEngineService = class {
     const marginUnits = BigInt(order.marginRequiredUnits);
     const feeUnits = BigInt(order.feeReservedUnits);
     if (feeUnits > 0n) {
-      const unlockedFee = LedgerService.unlockBalanceUpToLocked(order.userId, order.quoteCurrency, feeUnits);
+      const unlockedFee = LedgerService.releaseReservation({
+        sourceType: "FUTURES_ORDER",
+        referenceId: order.id,
+        amountUnits: feeUnits,
+        releaseToAvailable: true,
+        fallbackUserId: order.userId,
+        fallbackCurrency: order.quoteCurrency
+      });
       if (unlockedFee > 0n) {
         const userQuoteAcc = db.createOrGetAccount(order.userId, order.quoteCurrency);
         const sysFeeAcc = db.createOrGetAccount(SYSTEM_FEE_ID, order.quoteCurrency);
@@ -33009,7 +34937,7 @@ var FuturesEngineService = class {
         order.leverage
       );
       position = {
-        id: `fpos-${crypto28.randomUUID().slice(0, 8)}`,
+        id: `fpos-${crypto29.randomUUID().slice(0, 8)}`,
         userId: order.userId,
         pairId: order.pairId,
         baseCurrency: order.baseCurrency,
@@ -33037,6 +34965,14 @@ var FuturesEngineService = class {
       position.roePct = roePct;
       db.futuresPositions.set(position.id, position);
     }
+    LedgerService.reassignFuturesOrderReservationToPosition({
+      orderId: order.id,
+      positionId: position.id,
+      userId: order.userId,
+      currency: order.quoteCurrency,
+      pairId: order.pairId,
+      marginUnits
+    });
     order.status = "FILLED";
     order.filledAt = now;
     order.positionId = position.id;
@@ -33056,7 +34992,14 @@ var FuturesEngineService = class {
     }
     const lockedTotal = BigInt(order.marginRequiredUnits) + BigInt(order.feeReservedUnits);
     if (lockedTotal > 0n) {
-      LedgerService.unlockBalanceUpToLocked(order.userId, order.quoteCurrency, lockedTotal);
+      LedgerService.releaseReservation({
+        sourceType: "FUTURES_ORDER",
+        referenceId: order.id,
+        amountUnits: lockedTotal,
+        releaseToAvailable: true,
+        fallbackUserId: order.userId,
+        fallbackCurrency: order.quoteCurrency
+      });
     }
     order.status = "CANCELLED";
     order.cancelledAt = Date.now();
@@ -33086,7 +35029,14 @@ var FuturesEngineService = class {
     const sizeUnits = BigInt(pos.sizeUnits);
     const marginUnits = BigInt(pos.marginLockedUnits);
     const { unrealizedPnlUnits: rawPnlUnits } = this.computeUnrealizedPnl(pos, closePriceUnits);
-    LedgerService.unlockBalanceUpToLocked(pos.userId, pos.quoteCurrency, marginUnits);
+    LedgerService.releaseReservation({
+      sourceType: "FUTURES_POSITION",
+      referenceId: pos.id,
+      amountUnits: marginUnits,
+      releaseToAvailable: true,
+      fallbackUserId: pos.userId,
+      fallbackCurrency: pos.quoteCurrency
+    });
     const userQuoteAcc = db.createOrGetAccount(pos.userId, pos.quoteCurrency);
     const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, pos.quoteCurrency);
     const sysFeeAcc = db.createOrGetAccount(SYSTEM_FEE_ID, pos.quoteCurrency);
@@ -33567,7 +35517,7 @@ init_database();
 
 // server/services/cms/NewsCmsService.ts
 init_database();
-import crypto31 from "crypto";
+import crypto32 from "crypto";
 
 // server/services/cms/HtmlSanitizer.ts
 var ALLOWED_TAGS = /* @__PURE__ */ new Set([
@@ -33743,11 +35693,11 @@ function generateSlug(title) {
 
 // server/services/cms/CmsAuditService.ts
 init_database();
-import crypto29 from "crypto";
+import crypto30 from "crypto";
 function recordCmsAudit(input) {
   const prev = db.cmsAuditLogs.length > 0 ? db.cmsAuditLogs[db.cmsAuditLogs.length - 1].currentHash : "0".repeat(64);
   const createdAt = Date.now();
-  const id = crypto29.randomUUID();
+  const id = crypto30.randomUUID();
   const canonical = JSON.stringify({
     id,
     entityType: input.entityType,
@@ -33759,7 +35709,7 @@ function recordCmsAudit(input) {
     previousHash: prev,
     createdAt
   });
-  const currentHash = crypto29.createHash("sha256").update(canonical).digest("hex");
+  const currentHash = crypto30.createHash("sha256").update(canonical).digest("hex");
   const log = {
     id,
     entityType: input.entityType,
@@ -33776,7 +35726,7 @@ function recordCmsAudit(input) {
   };
   db.cmsAuditLogs.push(log);
   db.auditLogs.push({
-    id: crypto29.randomUUID(),
+    id: crypto30.randomUUID(),
     actorId: input.actorId,
     action: `CMS_${input.action}`,
     resource: `${input.entityType}:${input.entityId}`,
@@ -33793,7 +35743,7 @@ function getAuditLogsForEntity(entityType, entityId) {
 
 // server/services/cms/NotificationBroadcastService.ts
 init_database();
-import crypto30 from "crypto";
+import crypto31 from "crypto";
 var NotificationBroadcastService = class {
   constructor() {
     this.workerInterval = null;
@@ -33854,7 +35804,7 @@ var NotificationBroadcastService = class {
         );
         if (!hasActiveJob && campaign.queuedCount > 0) {
           const recoveryJob = {
-            id: crypto30.randomUUID(),
+            id: crypto31.randomUUID(),
             campaignId: campaign.id,
             idempotencyKey: `recover:${campaign.id}:${now}`,
             eventType: "CAMPAIGN_DISPATCH",
@@ -33968,7 +35918,7 @@ var NotificationBroadcastService = class {
     const targetSegment = options.targetSegment || announcement.targetSegment || "ALL_USERS";
     const targetConfig = options.targetConfig || announcement.targetConfig;
     const eligibleUsers = this.resolveEligibleUsers(targetSegment, targetConfig);
-    const campaignId = crypto30.randomUUID();
+    const campaignId = crypto31.randomUUID();
     let queuedDeliveries = 0;
     for (const user of eligibleUsers) {
       for (const channel of requestedChannels) {
@@ -33977,7 +35927,7 @@ var NotificationBroadcastService = class {
         }
         const deliveryKey = `${campaignId}:${user.id}:${channel}`;
         const record = {
-          id: crypto30.randomUUID(),
+          id: crypto31.randomUUID(),
           campaignId,
           userId: user.id,
           channel,
@@ -34019,7 +35969,7 @@ var NotificationBroadcastService = class {
     db.notificationCampaigns.set(campaign.id, campaign);
     if (queuedDeliveries > 0) {
       const outboxJob = {
-        id: crypto30.randomUUID(),
+        id: crypto31.randomUUID(),
         campaignId: campaign.id,
         idempotencyKey: `outbox:${campaignIdempotencyKey}`,
         eventType: "CAMPAIGN_DISPATCH",
@@ -34200,7 +36150,7 @@ var NotificationBroadcastService = class {
         const existing = this.findUserNotificationByIdempotencyKey(delivery.idempotencyKey);
         if (!existing) {
           const notif = {
-            id: crypto30.randomUUID(),
+            id: crypto31.randomUUID(),
             userId: user.id,
             campaignId: campaign.id,
             announcementId: campaign.announcementId,
@@ -34364,7 +36314,7 @@ var NotificationBroadcastService = class {
     campaign.updatedAt = now;
     this.recomputeCampaignMetrics(campaignId);
     const retryJob = {
-      id: crypto30.randomUUID(),
+      id: crypto31.randomUUID(),
       campaignId: campaign.id,
       idempotencyKey: `retry:${campaign.id}:${now}`,
       eventType: "CAMPAIGN_RETRY",
@@ -34570,7 +36520,7 @@ var NewsCmsService = class {
   }
   recordVersionSnapshot(announcement, editedBy, changeSummary) {
     const snapshot = {
-      id: crypto31.randomUUID(),
+      id: crypto32.randomUUID(),
       announcementId: announcement.id,
       version: announcement.version,
       title: announcement.title,
@@ -34612,7 +36562,7 @@ var NewsCmsService = class {
     const authorUser = db.users.get(actor.id);
     const authorKyc = db.kyc.get(actor.id);
     const announcement = {
-      id: crypto31.randomUUID(),
+      id: crypto32.randomUUID(),
       title,
       slug,
       category,
@@ -35125,7 +37075,7 @@ var newsCmsService = new NewsCmsService();
 
 // server/services/cms/MediaValidationService.ts
 init_database();
-import crypto32 from "crypto";
+import crypto33 from "crypto";
 import fs5 from "fs";
 import path5 from "path";
 var MAX_MEDIA_UPLOAD_BYTES = 5 * 1024 * 1024;
@@ -35222,7 +37172,7 @@ function validateImagePayload(base64Data, declaredMimeType) {
   if (containsEmbeddedScriptPayload(buffer)) {
     throw new Error("Security check failed: suspicious script or markup payload detected in image.");
   }
-  const sha256Hash = crypto32.createHash("sha256").update(buffer).digest("hex");
+  const sha256Hash = crypto33.createHash("sha256").update(buffer).digest("hex");
   return {
     buffer,
     mimeType: detectedMime,
@@ -35247,7 +37197,7 @@ function resolveSafeMediaPath(filename) {
 }
 function saveUploadedMedia(input) {
   const validated = validateImagePayload(input.base64Data, input.declaredMimeType);
-  const id = crypto32.randomUUID();
+  const id = crypto33.randomUUID();
   const safeFilename = `${id.replace(/-/g, "")}.${validated.ext}`;
   const resolved = resolveSafeMediaPath(safeFilename);
   if (!resolved) {
@@ -36164,7 +38114,7 @@ var StrategyRegistry = class {
 var strategyRegistry = new StrategyRegistry();
 
 // server/services/modularBot/strategies/BollingerRsiStrategy.ts
-import crypto33 from "crypto";
+import crypto34 from "crypto";
 
 // server/services/modularBot/IndicatorEngine.ts
 var IndicatorEngine = class {
@@ -36723,7 +38673,7 @@ var BollingerRsiStrategy = class {
     const minBars = Math.max(bbPeriod, rsiPeriod) + 2;
     const refPrice = context.marketData.referencePrice;
     const makeHold = (reason, indicatorValues2 = {}) => ({
-      signalId: crypto33.randomUUID(),
+      signalId: crypto34.randomUUID(),
       strategyId: "bollinger_rsi",
       botInstanceId: context.botId,
       tradingPair: context.marketData.pairId,
@@ -36777,7 +38727,7 @@ var BollingerRsiStrategy = class {
       if (bandReached || rsiExit) {
         this.lastSignalAt = now;
         return {
-          signalId: crypto33.randomUUID(),
+          signalId: crypto34.randomUUID(),
           strategyId: "bollinger_rsi",
           botInstanceId: context.botId,
           tradingPair: context.marketData.pairId,
@@ -36810,7 +38760,7 @@ var BollingerRsiStrategy = class {
       const oversoldDepth = Math.max(0, rsiOversold - currRsi);
       const confidence = Math.min(95, Math.round(68 + oversoldDepth * 1.4));
       return {
-        signalId: crypto33.randomUUID(),
+        signalId: crypto34.randomUUID(),
         strategyId: "bollinger_rsi",
         botInstanceId: context.botId,
         tradingPair: context.marketData.pairId,
@@ -36839,7 +38789,7 @@ var BollingerRsiStrategy = class {
 };
 
 // server/services/modularBot/strategies/EmaMacdStrategy.ts
-import crypto34 from "crypto";
+import crypto35 from "crypto";
 var EmaMacdStrategy = class {
   constructor() {
     this.config = null;
@@ -36917,7 +38867,7 @@ var EmaMacdStrategy = class {
     const minBars = Math.max(slowPeriod, macdSlow + macdSignal) + confBars;
     const refPrice = context.marketData.referencePrice;
     const makeHold = (reason, vals = {}) => ({
-      signalId: crypto34.randomUUID(),
+      signalId: crypto35.randomUUID(),
       strategyId: "ema_macd",
       botInstanceId: context.botId,
       tradingPair: context.marketData.pairId,
@@ -36972,7 +38922,7 @@ var EmaMacdStrategy = class {
       if (recentBearCross || fNow < sNow && macdReversed) {
         this.lastSignalAt = now;
         return {
-          signalId: crypto34.randomUUID(),
+          signalId: crypto35.randomUUID(),
           strategyId: "ema_macd",
           botInstanceId: context.botId,
           tradingPair: context.marketData.pairId,
@@ -37000,7 +38950,7 @@ var EmaMacdStrategy = class {
     if (recentBullCross && bullishMomentum || trendAligned && macdFreshCross) {
       this.lastSignalAt = now;
       return {
-        signalId: crypto34.randomUUID(),
+        signalId: crypto35.randomUUID(),
         strategyId: "ema_macd",
         botInstanceId: context.botId,
         tradingPair: context.marketData.pairId,
@@ -37026,7 +38976,7 @@ var EmaMacdStrategy = class {
 };
 
 // server/services/modularBot/strategies/SupertrendStrategy.ts
-import crypto35 from "crypto";
+import crypto36 from "crypto";
 var SupertrendStrategy = class {
   constructor() {
     this.config = null;
@@ -37100,7 +39050,7 @@ var SupertrendStrategy = class {
     const minBars = atrPeriod + Math.max(trendConf, revConf) + 2;
     const refPrice = context.marketData.referencePrice;
     const makeHold = (reason, vals2 = {}) => ({
-      signalId: crypto35.randomUUID(),
+      signalId: crypto36.randomUUID(),
       strategyId: "supertrend",
       botInstanceId: context.botId,
       tradingPair: context.marketData.pairId,
@@ -37144,7 +39094,7 @@ var SupertrendStrategy = class {
       if (consecutiveDown) {
         this.lastSignalAt = now;
         return {
-          signalId: crypto35.randomUUID(),
+          signalId: crypto36.randomUUID(),
           strategyId: "supertrend",
           botInstanceId: context.botId,
           tradingPair: context.marketData.pairId,
@@ -37172,7 +39122,7 @@ var SupertrendStrategy = class {
     if (consecutiveUp && (flippedRecently || close > curr.lowerBand)) {
       this.lastSignalAt = now;
       return {
-        signalId: crypto35.randomUUID(),
+        signalId: crypto36.randomUUID(),
         strategyId: "supertrend",
         botInstanceId: context.botId,
         tradingPair: context.marketData.pairId,
@@ -37198,7 +39148,7 @@ var SupertrendStrategy = class {
 };
 
 // server/services/modularBot/strategies/CustomRuleBuilderStrategy.ts
-import crypto36 from "crypto";
+import crypto37 from "crypto";
 
 // server/services/modularBot/ConfigValidator.ts
 init_PrecisionMath();
@@ -37592,7 +39542,7 @@ var CustomRuleBuilderStrategy = class {
     const minWarmup = Math.max(5, Number(ind.minCandlesRequired ?? 30));
     const refPrice = context.marketData.referencePrice;
     const makeHold = (reason, vals = {}) => ({
-      signalId: crypto36.randomUUID(),
+      signalId: crypto37.randomUUID(),
       strategyId: "custom_rule_builder",
       botInstanceId: context.botId,
       tradingPair: context.marketData.pairId,
@@ -37623,7 +39573,7 @@ var CustomRuleBuilderStrategy = class {
       if (exitEval.matched) {
         this.lastSignalAt = now;
         return {
-          signalId: crypto36.randomUUID(),
+          signalId: crypto37.randomUUID(),
           strategyId: "custom_rule_builder",
           botInstanceId: context.botId,
           tradingPair: context.marketData.pairId,
@@ -37649,7 +39599,7 @@ var CustomRuleBuilderStrategy = class {
     if (entryEval.matched) {
       this.lastSignalAt = now;
       return {
-        signalId: crypto36.randomUUID(),
+        signalId: crypto37.randomUUID(),
         strategyId: "custom_rule_builder",
         botInstanceId: context.botId,
         tradingPair: context.marketData.pairId,
@@ -37676,7 +39626,7 @@ var CustomRuleBuilderStrategy = class {
 
 // server/services/modularBot/strategies/DirectionalMarketMakerStrategy.ts
 init_PrecisionMath();
-import crypto37 from "crypto";
+import crypto38 from "crypto";
 function alignToTick(priceUnits, tickUnits, roundUp) {
   if (tickUnits <= 1n) return priceUnits > 0n ? priceUnits : 1n;
   const rem = priceUnits % tickUnits;
@@ -37808,7 +39758,7 @@ var DirectionalMarketMakerStrategy = class {
     };
     if (refUnits <= 0n) {
       return {
-        signalId: crypto37.randomUUID(),
+        signalId: crypto38.randomUUID(),
         strategyId: "directional_market_making",
         botInstanceId: context.botId,
         tradingPair: mkt.pairId,
@@ -37830,7 +39780,7 @@ var DirectionalMarketMakerStrategy = class {
     }
     if (now - this.lastQuoteTimestamp < minRepriceMs && context.openOrders.length > 0) {
       return {
-        signalId: crypto37.randomUUID(),
+        signalId: crypto38.randomUUID(),
         strategyId: "directional_market_making",
         botInstanceId: context.botId,
         tradingPair: mkt.pairId,
@@ -37934,7 +39884,7 @@ var DirectionalMarketMakerStrategy = class {
     }
     this.lastQuoteTimestamp = now;
     return {
-      signalId: crypto37.randomUUID(),
+      signalId: crypto38.randomUUID(),
       strategyId: "directional_market_making",
       botInstanceId: context.botId,
       tradingPair: mkt.pairId,
@@ -37969,7 +39919,7 @@ var DirectionalMarketMakerStrategy = class {
 
 // server/services/modularBot/strategies/DynamicGridDcaStrategy.ts
 init_PrecisionMath();
-import crypto38 from "crypto";
+import crypto39 from "crypto";
 function alignToTick2(priceUnits, tickUnits) {
   if (tickUnits <= 1n) return priceUnits > 0n ? priceUnits : 1n;
   const rem = priceUnits % tickUnits;
@@ -38075,7 +40025,7 @@ var DynamicGridDcaStrategy = class {
     };
     if (refUnits <= 0n || refPrice <= 0) {
       return {
-        signalId: crypto38.randomUUID(),
+        signalId: crypto39.randomUUID(),
         strategyId: "dynamic_grid_dca",
         botInstanceId: context.botId,
         tradingPair: mkt.pairId,
@@ -38096,7 +40046,7 @@ var DynamicGridDcaStrategy = class {
       const dropPct = (this.anchorPrice - refPrice) / this.anchorPrice * 100;
       if (dropPct >= emergencyDropPct) {
         return {
-          signalId: crypto38.randomUUID(),
+          signalId: crypto39.randomUUID(),
           strategyId: "dynamic_grid_dca",
           botInstanceId: context.botId,
           tradingPair: mkt.pairId,
@@ -38197,7 +40147,7 @@ var DynamicGridDcaStrategy = class {
     const bid0 = quotes.find((q) => q.side === "BUY")?.priceUnits || refUnits.toString();
     const ask0 = quotes.find((q) => q.side === "SELL")?.priceUnits || refUnits.toString();
     return {
-      signalId: crypto38.randomUUID(),
+      signalId: crypto39.randomUUID(),
       strategyId: "dynamic_grid_dca",
       botInstanceId: context.botId,
       tradingPair: mkt.pairId,
@@ -38484,7 +40434,7 @@ var dimonexConnector = new DimonexInternalConnector();
 // server/services/modularBot/ModularBotOrchestrator.ts
 init_database();
 init_PrecisionMath();
-import crypto40 from "crypto";
+import crypto41 from "crypto";
 
 // server/services/modularBot/RiskManager.ts
 init_database();
@@ -39035,7 +40985,7 @@ var RiskManager = class {
 
 // server/services/modularBot/OrderExecutionEngine.ts
 init_database();
-import crypto39 from "crypto";
+import crypto40 from "crypto";
 init_PrecisionMath();
 var OrderExecutionEngine = class {
   /**
@@ -39130,7 +41080,7 @@ var OrderExecutionEngine = class {
           const qVol = BigInt(tr.quoteVolume || "0");
           const feeUnits = PrecisionMath.calculateFee(qVol, feeBps);
           const execRec = this.applyExecutionToPosition(bot, marketData, {
-            executionId: crypto39.randomUUID(),
+            executionId: crypto40.randomUUID(),
             orderId: oo.orderId,
             clientOrderId: oo.clientOrderId,
             botId: bot.id,
@@ -39351,7 +41301,7 @@ var OrderExecutionEngine = class {
       const feeBps = c.takerFeeBps;
       const feeUnits = PrecisionMath.calculateFee(BigInt(tr.quoteVolume || "0"), feeBps);
       const rec = this.applyExecutionToPosition(bot, marketData, {
-        executionId: crypto39.randomUUID(),
+        executionId: crypto40.randomUUID(),
         orderId: takerOrder.id,
         clientOrderId,
         botId: bot.id,
@@ -39448,7 +41398,7 @@ var OrderExecutionEngine = class {
       pw.baseLockedUnits = (BigInt(pw.baseLockedUnits || "0") + lockedAmount).toString();
     }
     const openState = {
-      orderId: `paper-${crypto39.randomUUID()}`,
+      orderId: `paper-${crypto40.randomUUID()}`,
       clientOrderId,
       botId: bot.id,
       pairId: bot.pairId,
@@ -39560,7 +41510,7 @@ var OrderExecutionEngine = class {
       pw.quoteAvailableUnits = (BigInt(pw.quoteAvailableUnits || "0") + netProceeds).toString();
     }
     return this.applyExecutionToPosition(bot, marketData, {
-      executionId: crypto39.randomUUID(),
+      executionId: crypto40.randomUUID(),
       orderId: order.orderId,
       clientOrderId: order.clientOrderId,
       botId: bot.id,
@@ -39729,7 +41679,7 @@ var ModularBotOrchestrator = class {
     if (options?.startImmediately && activeUserBots >= (db.riskControls.maxActiveBots || 50)) {
       throw new Error(`Batas maksimum bot aktif (${db.riskControls.maxActiveBots}) tercapai.`);
     }
-    const botId = `mbot-${crypto40.randomUUID()}`;
+    const botId = `mbot-${crypto41.randomUUID()}`;
     const now = Date.now();
     const clonedConfig = JSON.parse(JSON.stringify(rawConfig));
     clonedConfig.bot.tradingPair = pairId;
@@ -40076,7 +42026,7 @@ var ModularBotOrchestrator = class {
       let activeSignal;
       if (barrier.triggerExit) {
         activeSignal = {
-          signalId: crypto40.randomUUID(),
+          signalId: crypto41.randomUUID(),
           strategyId: bot.config.bot.strategyId,
           botInstanceId: bot.id,
           tradingPair: bot.pairId,
@@ -40217,7 +42167,7 @@ var modularBotOrchestrator = new ModularBotOrchestrator();
 
 // server/services/modularBot/BacktestEngine.ts
 init_database();
-import crypto41 from "crypto";
+import crypto42 from "crypto";
 init_PrecisionMath();
 function getTimeframeDurationMs(tf) {
   switch (tf) {
@@ -40279,7 +42229,7 @@ var BacktestEngine = class {
       optimizationResults = this.runParameterSweep(userId, req, candles, constraints);
     }
     const report = {
-      runId: crypto41.randomUUID(),
+      runId: crypto42.randomUUID(),
       ownerUserId: userId,
       pairId,
       strategyId: req.config.bot.strategyId,
@@ -40349,7 +42299,7 @@ var BacktestEngine = class {
     const slippageBps = Math.max(0, req.slippageBps ?? config.execution.maxSlippageBps ?? 5);
     const partialFillPct = Math.max(0, Math.min(80, req.partialFillPct ?? 0));
     const simBot = {
-      id: `bt-${crypto41.randomUUID()}`,
+      id: `bt-${crypto42.randomUUID()}`,
       botType: "MODULAR_STRATEGY_BOT",
       ownerUserId: userId,
       accountId: `bt-acc-${userId}`,
@@ -40499,7 +42449,7 @@ var BacktestEngine = class {
       const barrier = RiskManager.evaluatePositionBarriers(simBot, marketData, barTimeMs);
       if (barrier.triggerExit) {
         const exitSig = {
-          signalId: crypto41.randomUUID(),
+          signalId: crypto42.randomUUID(),
           strategyId: config.bot.strategyId,
           botInstanceId: simBot.id,
           tradingPair: pairId,
@@ -40854,16 +42804,16 @@ function createCorsMiddleware() {
 
 // server/routes/internalBridge.ts
 init_database();
-import crypto42 from "node:crypto";
+import crypto43 from "node:crypto";
 import { Router as Router23 } from "express";
 function getInternalBridgeSecret() {
   const configured = (process.env.INTERNAL_CORE_SECRET || "").trim();
   if (configured.length >= 24) return configured;
-  return crypto42.createHash("sha256").update(`dimonex-internal-bridge:${getSessionSigningKey()}`).digest("hex");
+  return crypto43.createHash("sha256").update(`dimonex-internal-bridge:${getSessionSigningKey()}`).digest("hex");
 }
 function signInternalBridgeRequest(method, pathWithQuery, rawBody, timestamp, actorUserId) {
   const payload = `${method.toUpperCase()}:${pathWithQuery}:${timestamp}:${actorUserId}:${rawBody}`;
-  return crypto42.createHmac("sha256", getInternalBridgeSecret()).update(payload).digest("hex");
+  return crypto43.createHmac("sha256", getInternalBridgeSecret()).update(payload).digest("hex");
 }
 function verifyInternalBridgeAuth(req, res, next) {
   const sig = req.headers["x-internal-signature"];
@@ -40881,7 +42831,7 @@ function verifyInternalBridgeAuth(req, res, next) {
   const expected = signInternalBridgeRequest(req.method, pathWithQuery, rawBody, tsStr, actorId);
   const sigBuf = Buffer.from(sig.trim().toLowerCase(), "utf8");
   const expBuf = Buffer.from(expected, "utf8");
-  if (sigBuf.length !== expBuf.length || !crypto42.timingSafeEqual(sigBuf, expBuf)) {
+  if (sigBuf.length !== expBuf.length || !crypto43.timingSafeEqual(sigBuf, expBuf)) {
     return res.status(403).json({ error: "Invalid internal bridge signature" });
   }
   if (actorId && actorId !== "system") {
@@ -40922,20 +42872,20 @@ internalBridgeRouter.post("/auth/verify-hmac", (req, res) => {
       return res.status(403).json({ error: "IP not whitelisted" });
     }
   }
-  const cipherKey = crypto42.createHash("sha256").update(`dimonex-apikey-v1:${(process.env.API_KEY_ENCRYPTION_KEY || "").trim() || getSessionSigningKey()}`).digest();
+  const cipherKey = crypto43.createHash("sha256").update(`dimonex-apikey-v1:${(process.env.API_KEY_ENCRYPTION_KEY || "").trim() || getSessionSigningKey()}`).digest();
   let secretPlain = foundKey.secretHash;
   if (typeof secretPlain === "string" && secretPlain.startsWith("enc:v1:")) {
     const parts = secretPlain.split(":");
     const [, , ivHex, tagHex, ctHex] = parts;
-    const decipher = crypto42.createDecipheriv("aes-256-gcm", cipherKey, Buffer.from(ivHex, "hex"));
+    const decipher = crypto43.createDecipheriv("aes-256-gcm", cipherKey, Buffer.from(ivHex, "hex"));
     decipher.setAuthTag(Buffer.from(tagHex, "hex"));
     secretPlain = Buffer.concat([decipher.update(Buffer.from(ctHex, "hex")), decipher.final()]).toString("utf8");
   }
   const msg = nonce ? `${method}${originalUrl}${timestamp}${nonce}${rawBody || ""}` : `${method}${originalUrl}${timestamp}${rawBody || ""}`;
-  const computed = crypto42.createHmac("sha256", secretPlain).update(msg).digest("hex");
+  const computed = crypto43.createHmac("sha256", secretPlain).update(msg).digest("hex");
   const sigBuf = Buffer.from(String(signature).trim().toLowerCase(), "utf8");
   const expBuf = Buffer.from(computed, "utf8");
-  if (sigBuf.length !== expBuf.length || !crypto42.timingSafeEqual(sigBuf, expBuf)) {
+  if (sigBuf.length !== expBuf.length || !crypto43.timingSafeEqual(sigBuf, expBuf)) {
     return res.status(401).json({ error: "Invalid HMAC signature" });
   }
   const dbUser = db.users.get(foundKey.userId);
@@ -41097,7 +43047,7 @@ var MmReadPgClient = class {
 var mmReadPg = new MmReadPgClient();
 
 // server/services/MmCoreClient.ts
-import crypto43 from "node:crypto";
+import crypto44 from "node:crypto";
 function getInternalCoreBaseUrl() {
   const configured = (process.env.CORE_INTERNAL_URL || "").trim();
   if (configured) return configured.replace(/\/+$/, "");
@@ -41107,11 +43057,11 @@ function getInternalCoreBaseUrl() {
 function getInternalSecret() {
   const configured = (process.env.INTERNAL_CORE_SECRET || "").trim();
   if (configured.length >= 24) return configured;
-  return crypto43.createHash("sha256").update(`dimonex-internal-bridge:${getSessionSigningKey()}`).digest("hex");
+  return crypto44.createHash("sha256").update(`dimonex-internal-bridge:${getSessionSigningKey()}`).digest("hex");
 }
 function signRequest(method, fullPathWithQuery, rawBody, timestamp, actorUserId) {
   const payload = `${method.toUpperCase()}:${fullPathWithQuery}:${timestamp}:${actorUserId}:${rawBody}`;
-  return crypto43.createHmac("sha256", getInternalSecret()).update(payload).digest("hex");
+  return crypto44.createHmac("sha256", getInternalSecret()).update(payload).digest("hex");
 }
 async function forwardToCoreBridge(method, mmSubPathWithQuery, body, actorUserId, mountPrefix = "/mm") {
   const normalizedSub = mmSubPathWithQuery.startsWith("/") ? mmSubPathWithQuery : `/${mmSubPathWithQuery}`;
@@ -42166,11 +44116,17 @@ async function startServer() {
     fxConversionService.hydrateFromDatabase();
     await klineService.syncWithPostgres();
     await bootstrapBotsFromPostgres();
-    if (postgresStore.isReady()) {
-      matchingEngine.reinitializeBooks();
-    }
+    matchingEngine.reinitializeBooks();
+    const recovery = matchingEngine.recoverAndVerifyBooks();
+    console.log(
+      `[DIMONEX] Book recovery verified: pairs=${recovery.pairsChecked}, openOrdersInDb=${recovery.openOrdersInDb}, inserted=${recovery.ordersInserted}, orphansEvicted=${recovery.orphanBookNodesRemoved}`
+    );
   } catch (err) {
     console.warn("[DIMONEX] PostgreSQL bootstrap fallback ke disk/memory:", err?.message || err);
+    try {
+      matchingEngine.recoverAndVerifyBooks();
+    } catch {
+    }
   }
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`[DIMONEX] Full-Stack Exchange Engine listening on http://0.0.0.0:${PORT} (Mode: ${distExists ? "PRODUCTION / STATIC" : "DEVELOPMENT / VITE"})`);
@@ -42761,6 +44717,22 @@ export {
  *   without inflating `avgBuyPrice` with trading fees.
  * - Live mark-to-market valuations resolved from real Exchange TradingPairs (-IDR / -USDT)
  *   and live External WS PriceAggregatorService feeds using exact decimal precision.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/services/reconciliation/ReconciliationService.ts
+ * Authoritative 3-Mode Financial Reconciliation Engine for DIMONEX.
+ *
+ * Modes:
+ *   - READ_ONLY_AUDIT   : Zero mutations. Compares Ledger, Reservations, live OrderBook, DB Orders,
+ *                         Bots, Futures, and Pending Withdrawals with exact BigInt math.
+ *   - DRY_RUN           : Zero mutations. Simulates repairs for PROVABLY_SAFE discrepancies and
+ *                         reports exact pre/post projected states plus MANUAL_APPROVAL_REQUIRED items.
+ *   - AUTHORIZED_REPAIR : Fail-closed Admin-only execution requiring explicit confirmation + reason.
+ *                         Captures pre-repair snapshot, applies ONLY PROVABLY_SAFE repairs,
+ *                         never auto-unlocks unbacked/ambiguous ORPHANED_LEDGER_RESERVATION funds.
  */
 /**
  * @license

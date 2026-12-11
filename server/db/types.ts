@@ -621,6 +621,50 @@ export interface LedgerEntry {
   createdAt: number;
 }
 
+export type ReservationSourceType =
+  | 'SPOT_ORDER'
+  | 'BOT_ORDER'
+  | 'FUTURES_ORDER'
+  | 'FUTURES_POSITION'
+  | 'WITHDRAWAL';
+
+export type ReservationStatus =
+  | 'ACTIVE'
+  | 'PARTIALLY_RELEASED'
+  | 'CONSUMED'
+  | 'RELEASED';
+
+export interface BalanceReservation {
+  id: string;
+  userId: string;
+  accountId: string;
+  currency: string;
+  sourceType: ReservationSourceType;
+  referenceId: string;
+  botId?: string;
+  pairId?: string;
+  initialAmount: string;    // BigInt string
+  remainingAmount: string;  // BigInt string (must equal active obligation in balanceLocked)
+  consumedAmount: string;   // BigInt string (settled in fills / payouts)
+  releasedAmount: string;   // BigInt string (unlocked back to available)
+  status: ReservationStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type DiscrepancyCategory =
+  | 'ORPHANED_LEDGER_RESERVATION'
+  | 'MISSING_ENGINE_ORDER'
+  | 'ORPHANED_ENGINE_ORDER'
+  | 'DUPLICATE_RESERVATION'
+  | 'UNRELEASED_CANCELLED_ORDER'
+  | 'PARTIAL_FILL_MISMATCH'
+  | 'BOT_ALLOCATION_MISMATCH'
+  | 'LEDGER_JOURNAL_MISMATCH'
+  | 'RECOVERY_MISMATCH';
+
+export type ReconciliationMode = 'READ_ONLY_AUDIT' | 'DRY_RUN' | 'AUTHORIZED_REPAIR';
+
 export interface TradingPair {
   id: string; // e.g. 'BTC-IDR'
   baseCurrency: string;

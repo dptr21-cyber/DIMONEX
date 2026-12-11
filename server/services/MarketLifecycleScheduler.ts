@@ -195,7 +195,14 @@ export function executeDelistMarket(
         order.updatedAt = now;
         db.orders.set(order.id, order);
         if (lockedAmt > 0n) {
-          LedgerService.unlockBalanceUpToLocked(order.userId, unlockCurr, lockedAmt);
+          LedgerService.releaseReservation({
+            sourceType: db.isBotManagedOrder(order) ? 'BOT_ORDER' : 'SPOT_ORDER',
+            referenceId: order.id,
+            amountUnits: lockedAmt,
+            releaseToAvailable: true,
+            fallbackUserId: order.userId,
+            fallbackCurrency: unlockCurr,
+          });
         }
         cancelledOrdersCount += 1;
       } catch (fallbackErr: any) {

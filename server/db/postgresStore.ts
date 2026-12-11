@@ -15,7 +15,7 @@
  */
 
 import { Pool } from 'pg';
-import type { Order, Trade, LedgerAccount, LedgerEntry, JournalTransaction, AuditLog, FiatTransaction, CryptoTransaction, FuturesPosition } from './types.js';
+import type { Order, Trade, LedgerAccount, LedgerEntry, JournalTransaction, AuditLog, FiatTransaction, CryptoTransaction, FuturesPosition, BalanceReservation } from './types.js';
 
 export interface PostgresSnapshotRow<T = unknown> {
   key: string;
@@ -43,6 +43,7 @@ class PostgresStoreManager {
   private pendingJournals: Map<string, JournalTransaction> = new Map();
   private pendingAuditLogs: Map<string, AuditLog> = new Map();
   private pendingFuturesPositions: Map<string, FuturesPosition> = new Map();
+  private pendingBalanceReservations: Map<string, BalanceReservation> = new Map();
   private totalBatchesCommitted = 0;
   private totalRowsPersisted = 0;
   private lastError: string | null = null;
@@ -132,6 +133,7 @@ class PostgresStoreManager {
         journals: this.pendingJournals.size,
         auditLogs: this.pendingAuditLogs.size,
         futuresPositions: this.pendingFuturesPositions.size,
+        balanceReservations: this.pendingBalanceReservations.size,
       },
       totalBatchesCommitted: this.totalBatchesCommitted,
       totalRowsPersisted: this.totalRowsPersisted,
@@ -284,6 +286,26 @@ class PostgresStoreManager {
             updated_at BIGINT NOT NULL
           );
           CREATE INDEX IF NOT EXISTS idx_futures_pos_user_status ON futures_positions (user_id, status);
+
+          CREATE TABLE IF NOT EXISTS balance_reservations (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            reference_id TEXT NOT NULL,
+            bot_id TEXT,
+            pair_id TEXT,
+            initial_amount TEXT NOT NULL,
+            remaining_amount TEXT NOT NULL,
+            consumed_amount TEXT NOT NULL,
+            released_amount TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_balance_res_source_ref ON balance_reservations (source_type, reference_id);
+          CREATE INDEX IF NOT EXISTS idx_balance_res_user_status ON balance_reservations (user_id, status);
         `);
 
         this.ready = true;
@@ -345,6 +367,12 @@ class PostgresStoreManager {
     this.triggerFlushIfHighWatermark();
   }
 
+  public enqueueBalanceReservation(reservation: BalanceReservation): void {
+    if (!this.ready) return;
+    this.pendingBalanceReservations.set(reservation.id, { ...reservation });
+    this.triggerFlushIfHighWatermark();
+  }
+
   private hasPendingBatchItems(): boolean {
     return (
       this.pendingOrders.size > 0 ||
@@ -353,7 +381,8 @@ class PostgresStoreManager {
       this.pendingLedgerEntries.size > 0 ||
       this.pendingJournals.size > 0 ||
       this.pendingAuditLogs.size > 0 ||
-      this.pendingFuturesPositions.size > 0
+      this.pendingFuturesPositions.size > 0 ||
+      this.pendingBalanceReservations.size > 0
     );
   }
 
@@ -365,6 +394,7 @@ class PostgresStoreManager {
     journalsBatch: JournalTransaction[];
     auditLogsBatch: AuditLog[];
     futuresPositionsBatch: FuturesPosition[];
+    balanceReservationsBatch: BalanceReservation[];
   }): void {
     for (const o of params.ordersBatch) {
       const existing = this.pendingOrders.get(o.id);
@@ -399,6 +429,10 @@ class PostgresStoreManager {
       const existing = this.pendingFuturesPositions.get(fp.id);
       if (!existing) this.pendingFuturesPositions.set(fp.id, fp);
     }
+    for (const br of params.balanceReservationsBatch) {
+      const existing = this.pendingBalanceReservations.get(br.id);
+      if (!existing) this.pendingBalanceReservations.set(br.id, br);
+    }
   }
 
   private triggerFlushIfHighWatermark() {
@@ -409,7 +443,8 @@ class PostgresStoreManager {
       this.pendingLedgerEntries.size +
       this.pendingJournals.size +
       this.pendingAuditLogs.size +
-      this.pendingFuturesPositions.size;
+      this.pendingFuturesPositions.size +
+      this.pendingBalanceReservations.size;
     if (totalPending >= 200 && !this.isFlushingBatch && !this.flushPromise) {
       void this.flushBatchQueue();
     }
@@ -443,6 +478,7 @@ class PostgresStoreManager {
       const journalsBatch = Array.from(this.pendingJournals.values());
       const auditLogsBatch = Array.from(this.pendingAuditLogs.values());
       const futuresPositionsBatch = Array.from(this.pendingFuturesPositions.values());
+      const balanceReservationsBatch = Array.from(this.pendingBalanceReservations.values());
 
       this.pendingOrders.clear();
       this.pendingTrades.clear();
@@ -451,6 +487,7 @@ class PostgresStoreManager {
       this.pendingJournals.clear();
       this.pendingAuditLogs.clear();
       this.pendingFuturesPositions.clear();
+      this.pendingBalanceReservations.clear();
 
       const client = await this.pool.connect().catch(() => null);
       if (!client) {
@@ -462,6 +499,7 @@ class PostgresStoreManager {
           journalsBatch,
           auditLogsBatch,
           futuresPositionsBatch,
+          balanceReservationsBatch,
         });
         break;
       }
@@ -569,6 +607,43 @@ class PostgresStoreManager {
           );
         }
 
+        if (balanceReservationsBatch.length > 0) {
+          await client.query(
+            `INSERT INTO balance_reservations (
+               id, user_id, account_id, currency, source_type, reference_id, bot_id, pair_id,
+               initial_amount, remaining_amount, consumed_amount, released_amount, status, created_at, updated_at
+             )
+             SELECT * FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[],
+               $9::text[], $10::text[], $11::text[], $12::text[], $13::text[], $14::bigint[], $15::bigint[]
+             )
+             ON CONFLICT (source_type, reference_id) DO UPDATE SET
+               remaining_amount = EXCLUDED.remaining_amount,
+               consumed_amount = EXCLUDED.consumed_amount,
+               released_amount = EXCLUDED.released_amount,
+               status = EXCLUDED.status,
+               updated_at = EXCLUDED.updated_at
+             WHERE balance_reservations.updated_at <= EXCLUDED.updated_at`,
+            [
+              balanceReservationsBatch.map(r => r.id),
+              balanceReservationsBatch.map(r => r.userId),
+              balanceReservationsBatch.map(r => r.accountId),
+              balanceReservationsBatch.map(r => r.currency),
+              balanceReservationsBatch.map(r => r.sourceType),
+              balanceReservationsBatch.map(r => r.referenceId),
+              balanceReservationsBatch.map(r => r.botId ?? null),
+              balanceReservationsBatch.map(r => r.pairId ?? null),
+              balanceReservationsBatch.map(r => String(r.initialAmount || '0')),
+              balanceReservationsBatch.map(r => String(r.remainingAmount || '0')),
+              balanceReservationsBatch.map(r => String(r.consumedAmount || '0')),
+              balanceReservationsBatch.map(r => String(r.releasedAmount || '0')),
+              balanceReservationsBatch.map(r => r.status),
+              balanceReservationsBatch.map(r => Number(r.createdAt || Date.now())),
+              balanceReservationsBatch.map(r => Number(r.updatedAt || Date.now())),
+            ]
+          );
+        }
+
         if (tradesBatch.length > 0) {
           await client.query(
             `INSERT INTO trades (
@@ -659,6 +734,7 @@ class PostgresStoreManager {
           accountsBatch.length +
           ordersBatch.length +
           futuresPositionsBatch.length +
+          balanceReservationsBatch.length +
           tradesBatch.length +
           entriesBatch.length +
           journalsBatch.length +
@@ -676,6 +752,7 @@ class PostgresStoreManager {
             journalsBatch,
             auditLogsBatch,
             futuresPositionsBatch,
+            balanceReservationsBatch,
           });
         }
         console.error('[DIMONEX PostgreSQL] Batch commit gagal:', this.lastError);
@@ -811,16 +888,18 @@ class PostgresStoreManager {
       openedAt: number;
       updatedAt: number;
     }>;
+    balanceReservations: BalanceReservation[];
   }> {
     if (!this.pool || !this.ready) {
-      return { orders: [], trades: [], accounts: [], futuresPositions: [] };
+      return { orders: [], trades: [], accounts: [], futuresPositions: [], balanceReservations: [] };
     }
     try {
-      const [ordRes, trdRes, accRes, fpRes] = await Promise.all([
+      const [ordRes, trdRes, accRes, fpRes, brRes] = await Promise.all([
         this.pool.query('SELECT * FROM orders WHERE updated_at > $1 ORDER BY updated_at ASC', [sinceMs]),
         this.pool.query('SELECT * FROM trades WHERE created_at > $1 ORDER BY created_at ASC', [sinceMs]),
         this.pool.query('SELECT * FROM ledger_accounts WHERE updated_at > $1 ORDER BY updated_at ASC', [sinceMs]),
         this.pool.query('SELECT * FROM futures_positions WHERE updated_at > $1 ORDER BY updated_at ASC', [sinceMs]),
+        this.pool.query('SELECT * FROM balance_reservations WHERE updated_at > $1 ORDER BY updated_at ASC', [sinceMs]),
       ]);
 
       const orders: Order[] = (ordRes.rows || []).map((r: any) => ({
@@ -884,9 +963,27 @@ class PostgresStoreManager {
         updatedAt: Number(r.updated_at),
       }));
 
-      return { orders, trades, accounts, futuresPositions };
+      const balanceReservations: BalanceReservation[] = (brRes.rows || []).map((r: any) => ({
+        id: r.id,
+        userId: r.user_id,
+        accountId: r.account_id,
+        currency: r.currency,
+        sourceType: r.source_type,
+        referenceId: r.reference_id,
+        botId: r.bot_id || undefined,
+        pairId: r.pair_id || undefined,
+        initialAmount: r.initial_amount,
+        remainingAmount: r.remaining_amount,
+        consumedAmount: r.consumed_amount,
+        releasedAmount: r.released_amount,
+        status: r.status,
+        createdAt: Number(r.created_at),
+        updatedAt: Number(r.updated_at),
+      }));
+
+      return { orders, trades, accounts, futuresPositions, balanceReservations };
     } catch {
-      return { orders: [], trades: [], accounts: [], futuresPositions: [] };
+      return { orders: [], trades: [], accounts: [], futuresPositions: [], balanceReservations: [] };
     }
   }
 
@@ -900,6 +997,7 @@ class PostgresStoreManager {
     fiatTransactions?: FiatTransaction[];
     cryptoTransactions?: CryptoTransaction[];
     futuresPositions?: FuturesPosition[];
+    balanceReservations?: BalanceReservation[];
   }): Promise<void> {
     if (!this.pool || !this.ready) return;
     for (const a of params.accounts) this.pendingAccounts.set(a.id, { ...a });
@@ -908,6 +1006,7 @@ class PostgresStoreManager {
     for (const e of params.ledgerEntries || []) this.pendingLedgerEntries.set(e.id, { ...e });
     for (const j of params.journals || []) this.pendingJournals.set(j.id, { ...j });
     for (const l of params.auditLogs || []) this.pendingAuditLogs.set(l.id, { ...l });
+    for (const br of params.balanceReservations || []) this.pendingBalanceReservations.set(br.id, { ...br });
     await this.flushBatchQueue();
 
     if (params.fiatTransactions && params.fiatTransactions.length > 0) {

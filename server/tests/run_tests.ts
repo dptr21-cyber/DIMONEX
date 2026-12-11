@@ -146,13 +146,21 @@ async function runAll20MandatoryTests() {
   console.log('\n--- Test 5: Unfilled Order Does Not Alter Volume ---');
   const volBefore = latestCandle.volume;
   const tradesCountBefore = db.trades.length;
+  const bookForUnfilled = matchingEngine.getOrderBook('BTC-IDR');
+  const currentBestAsk = bookForUnfilled.asks.length > 0 ? BigInt(bookForUnfilled.asks[0].price) : 200000000000n;
+  const currentBestBid = bookForUnfilled.bids.length > 0 ? BigInt(bookForUnfilled.bids[0].price) : currentBestAsk;
+  const safeAnchor = currentBestBid < currentBestAsk ? currentBestBid : currentBestAsk;
+  const safeUnfilledPrice = ((safeAnchor / 2n / 100000n) * 100000n > 1000000n
+    ? (safeAnchor / 2n / 100000n) * 100000n
+    : 1000000n
+  ).toString();
   const unfilledBuy = matchingEngine.placeOrder({
     userId: user1Id,
     pairId: 'BTC-IDR',
     side: 'BUY',
     orderType: 'LIMIT',
     timeInForce: 'GTC',
-    price: '100000000000', // Far below any asks -> will not match
+    price: safeUnfilledPrice, // Guaranteed far below any asks -> will not match
     quantity: '20000000'
   });
   const candlesAfterUnfilled = klineService.getCandles('BTC-IDR', '15m', 10);

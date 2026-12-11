@@ -37,6 +37,8 @@ interface VerificationReport {
     totalsByCurrency: Record<string, string>;
     imbalancedJournals: number;
     underLockedAccounts: number;
+    activeReservations?: number;
+    invalidReservations?: number;
   };
   postgresAudit?: {
     snapshotsPresent: string[];
@@ -67,6 +69,7 @@ function auditExchangeState(state: PersistedExchangeState) {
   const futuresOrders = (state.futuresOrders || []).map(([, o]) => o);
   const fiatTxs = (state.fiatTransactions || []).map(([, f]) => f);
   const cryptoTxs = (state.cryptoTransactions || []).map(([, c]) => c);
+  const reservations = (state.balanceReservations || []).map(([, r]) => r);
 
   const failures: string[] = [];
   const warnings: string[] = [];
@@ -158,6 +161,30 @@ function auditExchangeState(state: PersistedExchangeState) {
     }
   }
 
+  let activeReservations = 0;
+  let invalidReservations = 0;
+  const activeResByAcc = new Map<string, bigint>();
+  for (const r of reservations) {
+    const rem = BigInt(r.remainingAmount || '0');
+    if (rem < 0n) {
+      invalidReservations++;
+      failures.push(`Negative BalanceReservation remainingAmount on ${r.id} (${rem})`);
+    }
+    if (r.status === 'ACTIVE' || r.status === 'PARTIALLY_RELEASED') {
+      activeReservations++;
+      const k = `${r.userId}:${r.currency}`;
+      activeResByAcc.set(k, (activeResByAcc.get(k) || 0n) + rem);
+    }
+  }
+  for (const [k, resSum] of activeResByAcc.entries()) {
+    const acc = accounts.find(a => `${a.userId}:${a.currency}` === k);
+    const locked = BigInt(acc?.balanceLocked || '0');
+    if (resSum > locked) {
+      invalidReservations++;
+      warnings.push(`Active BalanceReservation sum (${resSum}) exceeds balanceLocked (${locked}) on ${k}`);
+    }
+  }
+
   return {
     failures,
     warnings,
@@ -172,6 +199,8 @@ function auditExchangeState(state: PersistedExchangeState) {
       ),
       imbalancedJournals,
       underLockedAccounts,
+      activeReservations,
+      invalidReservations,
     },
   };
 }
@@ -229,7 +258,8 @@ async function main() {
             (SELECT COUNT(*)::int FROM fiat_transactions) AS fiat_transactions,
             (SELECT COUNT(*)::int FROM crypto_transactions) AS crypto_transactions,
             (SELECT COUNT(*)::int FROM futures_positions) AS futures_positions,
-            (SELECT COUNT(*)::int FROM audit_logs) AS audit_logs
+            (SELECT COUNT(*)::int FROM audit_logs) AS audit_logs,
+            (SELECT COUNT(*)::int FROM balance_reservations) AS balance_reservations
         `),
         pool.query('SELECT user_id, currency, balance_available, balance_locked FROM ledger_accounts'),
         pool.query(`
@@ -363,6 +393,7 @@ async function main() {
           crypto_transactions: Number(countsRow.crypto_transactions || 0),
           futures_positions: Number(countsRow.futures_positions || 0),
           audit_logs: Number(countsRow.audit_logs || 0),
+          balance_reservations: Number(countsRow.balance_reservations || 0),
         },
         totalsByCurrency: Object.fromEntries(
           Object.entries(pgTotals).map(([k, v]) => [k, v.toString()])

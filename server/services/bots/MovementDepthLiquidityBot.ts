@@ -303,16 +303,6 @@ export class MovementDepthLiquidityBotExecutor {
     const quoteAccount = db.createOrGetAccount(bot.accountId, pair.quoteCurrency, defaultQuoteUnits.toString());
     const baseAccount = db.createOrGetAccount(bot.accountId, pair.baseCurrency, defaultBaseUnits.toString());
 
-    const botOwner = db.users.get(bot.accountId);
-    const ownerRole = (botOwner?.role || '').toUpperCase();
-    const isOperatorAccount = ownerRole === 'MM' || ownerRole === 'ADMIN' || ownerRole === 'SUPERADMIN';
-    if (isOperatorAccount) {
-      const minBaseBuffer = PrecisionMath.parseToUnits('100', baseDecimals);
-      if (BigInt(baseAccount.balanceAvailable) < minBaseBuffer && BigInt(baseAccount.balanceLocked) === 0n) {
-        baseAccount.balanceAvailable = defaultBaseUnits.toString();
-      }
-    }
-
     let quoteAvailable = BigInt(quoteAccount.balanceAvailable);
     let baseAvailable = BigInt(baseAccount.balanceAvailable);
 

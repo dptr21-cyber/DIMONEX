@@ -26,6 +26,8 @@ import {
 import { earnService, EarnVaultConflictError } from '../services/earn/EarnService.js';
 import { copyTradingService } from '../services/copy/CopyTradingService.js';
 import { matchingEngine } from '../engine/MatchingEngine.js';
+import { ReconciliationService } from '../services/reconciliation/ReconciliationService.js';
+import type { ReconciliationMode } from '../db/types.js';
 
 export const adminRouter = Router();
 
@@ -1902,5 +1904,52 @@ adminRouter.post('/pairs/relist', requireAdmin, (req, res) => {
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+// ============================================================================
+// ADMIN GLOBAL LEDGER & ENGINE RECONCILIATION (3-MODE AUDIT / DRY-RUN / REPAIR)
+// ============================================================================
+
+adminRouter.get('/reconciliation/audit', requireAdmin, (req, res) => {
+  try {
+    const adminUser = (req as any).user;
+    const targetUserId = typeof req.query.userId === 'string' && req.query.userId.trim()
+      ? req.query.userId.trim()
+      : undefined;
+    const report = ReconciliationService.runReconciliation({
+      mode: 'READ_ONLY_AUDIT',
+      requesterId: adminUser?.id || 'ADMIN',
+      requesterRole: adminUser?.role || 'ADMIN',
+      targetUserId,
+    });
+    res.json(report);
+  } catch (err: any) {
+    res.status(err?.statusCode || 500).json({ error: err.message });
+  }
+});
+
+adminRouter.post('/reconciliation/run', requireAdmin, (req, res) => {
+  try {
+    const adminUser = (req as any).user;
+    const rawMode = String(req.body?.mode || 'DRY_RUN').toUpperCase();
+    const mode: ReconciliationMode =
+      rawMode === 'READ_ONLY_AUDIT' || rawMode === 'DRY_RUN' || rawMode === 'AUTHORIZED_REPAIR'
+        ? (rawMode as ReconciliationMode)
+        : 'DRY_RUN';
+    const targetUserId = typeof req.body?.targetUserId === 'string' && req.body.targetUserId.trim()
+      ? req.body.targetUserId.trim()
+      : undefined;
+    const report = ReconciliationService.runReconciliation({
+      mode,
+      requesterId: adminUser?.id || 'ADMIN',
+      requesterRole: adminUser?.role || 'ADMIN',
+      targetUserId,
+      confirmRepair: req.body?.confirmRepair === true,
+      reason: req.body?.reason,
+    });
+    res.json({ success: true, report });
+  } catch (err: any) {
+    res.status(err?.statusCode || 500).json({ error: err.message });
   }
 });

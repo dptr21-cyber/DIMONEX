@@ -278,17 +278,21 @@ export async function startServer() {
     console.error('[DIMONEX] HTTP Server error:', err);
   });
 
-  // Hydrate or migrate existing state from/to PostgreSQL before opening traffic
   try {
     await db.bootstrapPostgresPersistence();
     fxConversionService.hydrateFromDatabase();
     await klineService.syncWithPostgres();
     await bootstrapBotsFromPostgres();
-    if (postgresStore.isReady()) {
-      matchingEngine.reinitializeBooks();
-    }
+    matchingEngine.reinitializeBooks();
+    const recovery = matchingEngine.recoverAndVerifyBooks();
+    console.log(
+      `[DIMONEX] Book recovery verified: pairs=${recovery.pairsChecked}, openOrdersInDb=${recovery.openOrdersInDb}, inserted=${recovery.ordersInserted}, orphansEvicted=${recovery.orphanBookNodesRemoved}`
+    );
   } catch (err: any) {
     console.warn('[DIMONEX] PostgreSQL bootstrap fallback ke disk/memory:', err?.message || err);
+    try {
+      matchingEngine.recoverAndVerifyBooks();
+    } catch {}
   }
 
   server.listen(PORT, '0.0.0.0', () => {

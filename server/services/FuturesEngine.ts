@@ -310,12 +310,21 @@ class FuturesEngineService {
       );
     }
 
-    // Lock margin + fee reservation atomically
-    LedgerService.lockBalance(user.id, pair.quoteCurrency, totalLockNeeded);
-
     const now = Date.now();
+    const orderId = `ford-${crypto.randomUUID().slice(0, 8)}`;
+
+    // Lock margin + fee reservation atomically via BalanceReservation
+    LedgerService.reserveBalance({
+      userId: user.id,
+      currency: pair.quoteCurrency,
+      amountUnits: totalLockNeeded,
+      sourceType: 'FUTURES_ORDER',
+      referenceId: orderId,
+      pairId: pair.id,
+    });
+
     const order: FuturesOrder = {
-      id: `ford-${crypto.randomUUID().slice(0, 8)}`,
+      id: orderId,
       userId: user.id,
       pairId: pair.id,
       baseCurrency: pair.baseCurrency,
@@ -342,10 +351,22 @@ class FuturesEngineService {
 
     if (input.orderType === 'MARKET' || isMarketableLimit) {
       const execPriceUnits = input.orderType === 'MARKET' ? liveMarketEntryUnits : orderPriceUnits;
-      const position = this.fillOrderIntoPosition(order, execPriceUnits, pair);
-      db.futuresOrders.set(order.id, order);
-      db.scheduleSave();
-      return { order, position, executedImmediately: true };
+      try {
+        const position = this.fillOrderIntoPosition(order, execPriceUnits, pair);
+        db.futuresOrders.set(order.id, order);
+        db.scheduleSave();
+        return { order, position, executedImmediately: true };
+      } catch (err) {
+        LedgerService.releaseReservation({
+          sourceType: 'FUTURES_ORDER',
+          referenceId: order.id,
+          amountUnits: totalLockNeeded,
+          releaseToAvailable: true,
+          fallbackUserId: user.id,
+          fallbackCurrency: pair.quoteCurrency,
+        });
+        throw err;
+      }
     }
 
     db.futuresOrders.set(order.id, order);
@@ -363,9 +384,16 @@ class FuturesEngineService {
     const marginUnits = BigInt(order.marginRequiredUnits);
     const feeUnits = BigInt(order.feeReservedUnits);
 
-    // Move fee from locked -> available -> fee collector atomically
+    // Move fee from locked reservation -> available -> fee collector atomically
     if (feeUnits > 0n) {
-      const unlockedFee = LedgerService.unlockBalanceUpToLocked(order.userId, order.quoteCurrency, feeUnits);
+      const unlockedFee = LedgerService.releaseReservation({
+        sourceType: 'FUTURES_ORDER',
+        referenceId: order.id,
+        amountUnits: feeUnits,
+        releaseToAvailable: true,
+        fallbackUserId: order.userId,
+        fallbackCurrency: order.quoteCurrency,
+      });
       if (unlockedFee > 0n) {
         const userQuoteAcc = db.createOrGetAccount(order.userId, order.quoteCurrency);
         const sysFeeAcc = db.createOrGetAccount(SYSTEM_FEE_ID, order.quoteCurrency);
@@ -462,6 +490,15 @@ class FuturesEngineService {
       db.futuresPositions.set(position.id, position);
     }
 
+    LedgerService.reassignFuturesOrderReservationToPosition({
+      orderId: order.id,
+      positionId: position.id,
+      userId: order.userId,
+      currency: order.quoteCurrency,
+      pairId: order.pairId,
+      marginUnits,
+    });
+
     order.status = 'FILLED';
     order.filledAt = now;
     order.positionId = position.id;
@@ -484,7 +521,14 @@ class FuturesEngineService {
 
     const lockedTotal = BigInt(order.marginRequiredUnits) + BigInt(order.feeReservedUnits);
     if (lockedTotal > 0n) {
-      LedgerService.unlockBalanceUpToLocked(order.userId, order.quoteCurrency, lockedTotal);
+      LedgerService.releaseReservation({
+        sourceType: 'FUTURES_ORDER',
+        referenceId: order.id,
+        amountUnits: lockedTotal,
+        releaseToAvailable: true,
+        fallbackUserId: order.userId,
+        fallbackCurrency: order.quoteCurrency,
+      });
     }
 
     order.status = 'CANCELLED';
@@ -526,8 +570,15 @@ class FuturesEngineService {
     const marginUnits = BigInt(pos.marginLockedUnits);
     const { unrealizedPnlUnits: rawPnlUnits } = this.computeUnrealizedPnl(pos, closePriceUnits);
 
-    // Unlock locked margin back to available balance first
-    LedgerService.unlockBalanceUpToLocked(pos.userId, pos.quoteCurrency, marginUnits);
+    // Unlock locked margin reservation back to available balance first
+    LedgerService.releaseReservation({
+      sourceType: 'FUTURES_POSITION',
+      referenceId: pos.id,
+      amountUnits: marginUnits,
+      releaseToAvailable: true,
+      fallbackUserId: pos.userId,
+      fallbackCurrency: pos.quoteCurrency,
+    });
 
     const userQuoteAcc = db.createOrGetAccount(pos.userId, pos.quoteCurrency);
     const treasuryAcc = db.createOrGetAccount(SYSTEM_TREASURY_ID, pos.quoteCurrency);

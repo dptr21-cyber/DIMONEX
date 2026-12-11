@@ -20,7 +20,7 @@ import { mmConsoleRouter } from '../routes/mmConsole.js';
 import { walletRouter } from '../routes/wallet.js';
 import { observabilityRouter } from '../routes/observability.js';
 import { marketWsService } from '../websocket/MarketDataWs.js';
-import { FuturesPosition, FiatTransaction } from '../db/types.js';
+import { FuturesPosition, FiatTransaction, Order } from '../db/types.js';
 
 let passed = 0;
 let failed = 0;
@@ -170,9 +170,12 @@ async function runSecurityAndIntegrityTests() {
     assert(simRes.status === 403, '3. Simulated IDR deposit returns 403 when ALLOW_SIMULATED_DEPOSITS=false', `status=${simRes.status}`);
 
     // -------------------------------------------------------------
-    // 4. Reconcile Preserves Futures Margin & Pending Withdrawals
+    // 4. Fail-Closed Reconcile: Admin-Only Safe Repair + Preserves Futures, Withdrawals & Unbacked Locks
     // -------------------------------------------------------------
-    console.log('\n[4] Reconcile Preserves Futures & Pending Withdrawal Locks');
+    console.log('\n[4] Reconcile Fail-Closed RBAC, Futures/Withdrawal Preservation & Unbacked Lock Protection');
+    const adminUser = db.users.get('usr-admin-0000-0000-000000000001') || Array.from(db.users.values()).find(u => u.role.toUpperCase() === 'ADMIN')!;
+    const adminToken = AuthService.issueToken(adminUser, 'test', '127.0.0.1');
+
     const reconUserId = `usr-recon-${Date.now()}`;
     db.users.set(reconUserId, {
       id: reconUserId,
@@ -191,14 +194,18 @@ async function runSecurityAndIntegrityTests() {
     LedgerService.deposit(reconUserId, 'USDT', 1_000_000_000n, `rec-dep-usdt-${Date.now()}`, `rec-dep-usdt-${Date.now()}`);
     LedgerService.deposit(reconUserId, 'IDR', 2_000_000_000n, `rec-dep-idr-${Date.now()}`, `rec-dep-idr-${Date.now()}`);
     LedgerService.deposit(reconUserId, 'BTC', 100_000_000n, `rec-dep-btc-${Date.now()}`, `rec-dep-btc-${Date.now()}`);
+    LedgerService.deposit(reconUserId, 'ETH', 200_000_000n, `rec-dep-eth-${Date.now()}`, `rec-dep-eth-${Date.now()}`);
 
-    // Lock 500 USDT for an open futures position and 15M IDR for a pending withdrawal
-    LedgerService.lockBalance(reconUserId, 'USDT', 500_000_000n);
-    LedgerService.lockBalance(reconUserId, 'IDR', 1_500_000_000n);
-    // Simulate stale unbacked lock on BTC (no open BTC order)
-    LedgerService.lockBalance(reconUserId, 'BTC', 10_000_000n);
-
+    // Valid Futures USDT margin + Valid Pending IDR withdrawal
     const futPosId = `fut-pos-recon-${Date.now()}`;
+    LedgerService.reserveBalance({
+      userId: reconUserId,
+      currency: 'USDT',
+      amountUnits: 500_000_000n,
+      sourceType: 'FUTURES_POSITION',
+      referenceId: futPosId,
+      pairId: 'BTC-USDT-PERP',
+    });
     const futPos: FuturesPosition = {
       id: futPosId,
       userId: reconUserId,
@@ -226,6 +233,13 @@ async function runSecurityAndIntegrityTests() {
     db.futuresPositions.set(futPosId, futPos);
 
     const pendingWdId = `wd-pending-recon-${Date.now()}`;
+    LedgerService.reserveBalance({
+      userId: reconUserId,
+      currency: 'IDR',
+      amountUnits: 1_500_000_000n,
+      sourceType: 'WITHDRAWAL',
+      referenceId: pendingWdId,
+    });
     const pendingWd: FiatTransaction = {
       id: pendingWdId,
       userId: reconUserId,
@@ -240,30 +254,87 @@ async function runSecurityAndIntegrityTests() {
     };
     db.fiatTransactions.set(pendingWdId, pendingWd);
 
-    const reconRes = await fetch(`${baseUrl}/api/wallet/diagnostics/reconcile`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${reconToken}` },
+    // Unbacked excess BTC lock (NO backing order -> must NEVER be auto-unlocked!)
+    LedgerService.lockBalance(reconUserId, 'BTC', 10_000_000n);
+
+    // Provably safe unreleased CANCELLED ETH order (clear provenance -> safe to release)
+    const cancelledEthId = `ord-cancelled-eth-${Date.now()}`;
+    LedgerService.reserveBalance({
+      userId: reconUserId,
+      currency: 'ETH',
+      amountUnits: 50_000_000n,
+      sourceType: 'SPOT_ORDER',
+      referenceId: cancelledEthId,
+      pairId: 'ETH-IDR',
     });
-    const reconJson: any = await reconRes.json();
+    const cancelledEthOrd: Order = {
+      id: cancelledEthId,
+      userId: reconUserId,
+      pairId: 'ETH-IDR',
+      side: 'SELL',
+      orderType: 'LIMIT',
+      timeInForce: 'GTC',
+      price: '5000000000',
+      quantity: '50000000',
+      filledQuantity: '0',
+      status: 'CANCELLED',
+      lockedAmount: '50000000',
+      lockedCurrency: 'ETH',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    db.orders.set(cancelledEthId, cancelledEthOrd);
+
+    // 4a. Non-admin AUTHORIZED_REPAIR rejected (403)
+    const nonAdminRepairRes = await fetch(`${baseUrl}/api/wallet/diagnostics/reconcile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reconToken}` },
+      body: JSON.stringify({ mode: 'AUTHORIZED_REPAIR', confirmRepair: true, reason: 'unauthorized test' }),
+    });
+    // 4b. Admin without confirmRepair=true rejected (400)
+    const missingConfirmRes = await fetch(`${baseUrl}/api/wallet/diagnostics/reconcile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ mode: 'AUTHORIZED_REPAIR', targetUserId: reconUserId, reason: 'missing confirm' }),
+    });
+    // 4c. Admin confirmed AUTHORIZED_REPAIR runs safely
+    const adminRepairRes = await fetch(`${baseUrl}/api/wallet/diagnostics/reconcile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        mode: 'AUTHORIZED_REPAIR',
+        scope: 'user',
+        targetUserId: reconUserId,
+        confirmRepair: true,
+        reason: 'Verified security test repair',
+      }),
+    });
+    const reconJson: any = await adminRepairRes.json();
 
     const usdtAcc = db.createOrGetAccount(reconUserId, 'USDT');
     const idrAcc = db.createOrGetAccount(reconUserId, 'IDR');
     const btcAcc = db.createOrGetAccount(reconUserId, 'BTC');
+    const ethAcc = db.createOrGetAccount(reconUserId, 'ETH');
 
     assert(
-      reconRes.status === 200 &&
+      nonAdminRepairRes.status === 403 &&
+        missingConfirmRes.status === 400 &&
+        adminRepairRes.status === 200 &&
         reconJson.reconciledCount === 1 &&
+        reconJson.skippedManualCount === 1 &&
         usdtAcc.balanceLocked === '500000000' &&
         idrAcc.balanceLocked === '1500000000' &&
-        btcAcc.balanceLocked === '0' &&
-        BigInt(btcAcc.balanceAvailable) === 100_000_000n,
-      '4. Reconcile preserves Futures USDT margin + Pending IDR withdrawal locks while fixing unbacked BTC drift',
-      `usdt=${usdtAcc.balanceLocked}, idr=${idrAcc.balanceLocked}, btcLocked=${btcAcc.balanceLocked}`
+        ethAcc.balanceLocked === '0' &&
+        ethAcc.balanceAvailable === '200000000' &&
+        btcAcc.balanceLocked === '10000000',
+      '4. Reconcile enforces Admin RBAC+confirm, repairs PROVABLY_SAFE ETH order, and preserves Futures USDT, Pending IDR & Unbacked BTC lock',
+      `403=${nonAdminRepairRes.status}, 400=${missingConfirmRes.status}, 200=${adminRepairRes.status}, count=${reconJson.reconciledCount}, skipped=${reconJson.skippedManualCount}, ethLocked=${ethAcc.balanceLocked}, btcLocked=${btcAcc.balanceLocked}`
     );
 
     // Clean up synthetic reconcile objects
     db.futuresPositions.delete(futPosId);
     db.fiatTransactions.delete(pendingWdId);
+    db.orders.delete(cancelledEthId);
 
     // -------------------------------------------------------------
     // 5. Order Cancellation Ownership Enforcement (No clientOrderId Prefix Bypass)

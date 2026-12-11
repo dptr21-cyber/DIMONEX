@@ -25,7 +25,8 @@ import {
   RewardClaimRecord, ReferralRelation, ReferralPayoutRecord,
   VolumeExecutionV2Bot, ChartDrawingRecord,
   EarnVault, EarnPosition, EarnPayoutRecord,
-  CopyMasterTrader, CopyRelationship, CopyMirroredOrder, DailyPnlSnapshot
+  CopyMasterTrader, CopyRelationship, CopyMirroredOrder, DailyPnlSnapshot,
+  BalanceReservation, ReservationSourceType
 } from './types.js';
 import type { ModularBotRecord, BacktestReport } from '../services/modularBot/types.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
@@ -96,6 +97,14 @@ export const DEFAULT_RISK_CONTROLS: RiskControlsConfig = {
 };
 
 export function getExchangeDataDirectory(): string {
+  const customDir = (process.env.DIMONEX_DATA_DIR || '').trim();
+  if (customDir) {
+    const resolved = path.resolve(customDir);
+    if (!fs.existsSync(resolved)) {
+      try { fs.mkdirSync(resolved, { recursive: true }); } catch {}
+    }
+    return resolved;
+  }
   if (process.env.VERCEL === '1') {
     const tmpDir = path.join('/tmp', 'dimonex_data');
     if (!fs.existsSync(tmpDir)) {
@@ -197,6 +206,7 @@ export interface PersistedExchangeState {
       notes?: string;
     };
   };
+  balanceReservations?: [string, BalanceReservation][];
 }
 
 function safeBigInt(val: string | number | bigint | undefined | null): bigint {
@@ -258,6 +268,10 @@ class DatabaseStore {
   priceThresholdEvents: PriceThresholdEvent[] = [];
   futuresOrders: Map<string, FuturesOrder> = new Map();
   futuresPositions: Map<string, FuturesPosition>;
+  balanceReservations: Map<string, BalanceReservation>;
+  reservationRefIndex: Map<string, string> = new Map(); // `${sourceType}:${referenceId}` -> res.id
+  activeReservationsByAccount: Map<string, Set<string>> = new Map();
+  activeReservationsByUser: Map<string, Set<string>> = new Map();
   mediaAssets: Map<string, MediaAsset> = new Map();
   announcements: Map<string, Announcement> = new Map();
   announcementVersions: AnnouncementVersion[] = [];
@@ -419,10 +433,73 @@ class DatabaseStore {
       },
     });
 
+    this.balanceReservations = new TrackedMap<string, BalanceReservation>({
+      onWrite: (id, res, prev) => {
+        if (prev && (prev.sourceType !== res.sourceType || prev.referenceId !== res.referenceId)) {
+          this.reservationRefIndex.delete(`${prev.sourceType}:${prev.referenceId}`);
+        }
+        this.reservationRefIndex.set(`${res.sourceType}:${res.referenceId}`, id);
+
+        const isActive =
+          (res.status === 'ACTIVE' || res.status === 'PARTIALLY_RELEASED') &&
+          safeBigInt(res.remainingAmount) > 0n;
+
+        if (isActive) {
+          let accSet = this.activeReservationsByAccount.get(res.accountId);
+          if (!accSet) {
+            accSet = new Set();
+            this.activeReservationsByAccount.set(res.accountId, accSet);
+          }
+          accSet.add(id);
+
+          let userSet = this.activeReservationsByUser.get(res.userId);
+          if (!userSet) {
+            userSet = new Set();
+            this.activeReservationsByUser.set(res.userId, userSet);
+          }
+          userSet.add(id);
+        } else {
+          const accSet = this.activeReservationsByAccount.get(res.accountId);
+          if (accSet) {
+            accSet.delete(id);
+            if (accSet.size === 0) this.activeReservationsByAccount.delete(res.accountId);
+          }
+          const userSet = this.activeReservationsByUser.get(res.userId);
+          if (userSet) {
+            userSet.delete(id);
+            if (userSet.size === 0) this.activeReservationsByUser.delete(res.userId);
+          }
+        }
+
+        if (!this.isHydrating) {
+          postgresStore.enqueueBalanceReservation(res);
+        }
+      },
+      onRemove: (id, prev) => {
+        this.reservationRefIndex.delete(`${prev.sourceType}:${prev.referenceId}`);
+        const accSet = this.activeReservationsByAccount.get(prev.accountId);
+        if (accSet) {
+          accSet.delete(id);
+          if (accSet.size === 0) this.activeReservationsByAccount.delete(prev.accountId);
+        }
+        const userSet = this.activeReservationsByUser.get(prev.userId);
+        if (userSet) {
+          userSet.delete(id);
+          if (userSet.size === 0) this.activeReservationsByUser.delete(prev.userId);
+        }
+      },
+      onClear: () => {
+        this.reservationRefIndex.clear();
+        this.activeReservationsByAccount.clear();
+        this.activeReservationsByUser.clear();
+      },
+    });
+
     const loaded = this.loadFromDisk();
     if (!loaded) {
       console.log('[DIMONEX Database] Menginisialisasi data awal (seed bootstrap)...');
       this.seedInitialData();
+      this.reconcileActiveReservationsOnStartup();
       this.ensureInitialListingData();
       this.ensureExternalWsWhitelist();
       this.recalculatePair24hStats();
@@ -430,6 +507,7 @@ class DatabaseStore {
     } else {
       this.ensureTradingPairs();
       this.ensureRequiredAccounts();
+      this.reconcileActiveReservationsOnStartup();
       this.ensureInitialListingData();
       this.ensureExternalWsWhitelist();
       this.cleanExpiredSessions();
@@ -790,10 +868,17 @@ class DatabaseStore {
     ];
 
     let totalBidsLockedIdr = 0n;
+    const trader1IdrAcc = this.createOrGetAccount(trader1Id, 'IDR');
+    const trader2BtcAcc = this.createOrGetAccount(trader2Id, 'BTC');
+    const trader2UsdtAcc = this.createOrGetAccount(trader2Id, 'USDT');
+
     bids.forEach((bid, idx) => {
       const orderId = `seed-btc-bid-${idx + 1}`;
-      const lockedIdr = PrecisionMath.calculateQuoteAmount(bid.qty, 8, bid.price);
+      const quoteAmt = PrecisionMath.calculateQuoteAmount(bid.qty, 8, bid.price);
+      const feeAmt = PrecisionMath.calculateFee(quoteAmt, 20);
+      const lockedIdr = quoteAmt + feeAmt;
       totalBidsLockedIdr += lockedIdr;
+      const nowSeed = Date.now() - (10 - idx) * 60000;
       this.orders.set(orderId, {
         id: orderId,
         userId: trader1Id,
@@ -807,8 +892,25 @@ class DatabaseStore {
         status: 'NEW',
         lockedAmount: lockedIdr.toString(),
         lockedCurrency: 'IDR',
-        createdAt: Date.now() - (10 - idx) * 60000,
-        updatedAt: Date.now() - (10 - idx) * 60000
+        createdAt: nowSeed,
+        updatedAt: nowSeed
+      });
+      const resId = crypto.randomUUID();
+      this.balanceReservations.set(resId, {
+        id: resId,
+        userId: trader1Id,
+        accountId: trader1IdrAcc.id,
+        currency: 'IDR',
+        sourceType: 'SPOT_ORDER',
+        referenceId: orderId,
+        pairId: 'BTC-IDR',
+        initialAmount: lockedIdr.toString(),
+        remainingAmount: lockedIdr.toString(),
+        consumedAmount: '0',
+        releasedAmount: '0',
+        status: 'ACTIVE',
+        createdAt: nowSeed,
+        updatedAt: nowSeed,
       });
     });
 
@@ -816,6 +918,7 @@ class DatabaseStore {
     asks.forEach((ask, idx) => {
       const orderId = `seed-btc-ask-${idx + 1}`;
       totalAsksLockedBtc += ask.qty;
+      const nowSeed = Date.now() - (10 - idx) * 60000;
       this.orders.set(orderId, {
         id: orderId,
         userId: trader2Id,
@@ -829,21 +932,42 @@ class DatabaseStore {
         status: 'NEW',
         lockedAmount: ask.qty.toString(),
         lockedCurrency: 'BTC',
-        createdAt: Date.now() - (10 - idx) * 60000,
-        updatedAt: Date.now() - (10 - idx) * 60000
+        createdAt: nowSeed,
+        updatedAt: nowSeed
+      });
+      const resId = crypto.randomUUID();
+      this.balanceReservations.set(resId, {
+        id: resId,
+        userId: trader2Id,
+        accountId: trader2BtcAcc.id,
+        currency: 'BTC',
+        sourceType: 'SPOT_ORDER',
+        referenceId: orderId,
+        pairId: 'BTC-IDR',
+        initialAmount: ask.qty.toString(),
+        remainingAmount: ask.qty.toString(),
+        consumedAmount: '0',
+        releasedAmount: '0',
+        status: 'ACTIVE',
+        createdAt: nowSeed,
+        updatedAt: nowSeed,
       });
     });
 
-    // Update trader1 locked IDR and trader2 locked BTC
-    const trader1IdrAcc = this.createOrGetAccount(trader1Id, 'IDR');
+    // Update trader1 locked IDR and trader2 locked BTC atomically via TrackedMap
     const t1Avail = safeBigInt(trader1IdrAcc.balanceAvailable);
     trader1IdrAcc.balanceAvailable = (t1Avail - totalBidsLockedIdr).toString();
-    trader1IdrAcc.balanceLocked = totalBidsLockedIdr.toString();
+    trader1IdrAcc.balanceLocked = (safeBigInt(trader1IdrAcc.balanceLocked) + totalBidsLockedIdr).toString();
+    trader1IdrAcc.version += 1;
+    trader1IdrAcc.updatedAt = Date.now();
+    this.ledgerAccounts.set(trader1IdrAcc.id, trader1IdrAcc);
 
-    const trader2BtcAcc = this.createOrGetAccount(trader2Id, 'BTC');
     const t2Avail = safeBigInt(trader2BtcAcc.balanceAvailable);
     trader2BtcAcc.balanceAvailable = (t2Avail - totalAsksLockedBtc).toString();
-    trader2BtcAcc.balanceLocked = totalAsksLockedBtc.toString();
+    trader2BtcAcc.balanceLocked = (safeBigInt(trader2BtcAcc.balanceLocked) + totalAsksLockedBtc).toString();
+    trader2BtcAcc.version += 1;
+    trader2BtcAcc.updatedAt = Date.now();
+    this.ledgerAccounts.set(trader2BtcAcc.id, trader2BtcAcc);
 
     // Seed Initial Realistic Order Book depth for USDT-IDR (Exact IDR 60 Ladder Spacing)
     const usdtMidQuoteUnits = 1645000n; // Rp 16,450.00
@@ -869,8 +993,11 @@ class DatabaseStore {
     let totalUsdtBidsLockedIdr = 0n;
     usdtBids.forEach((bid, idx) => {
       const orderId = `seed-usdt-bid-${idx + 1}`;
-      const lockedIdr = PrecisionMath.calculateQuoteAmount(bid.qty, usdtDecimals, bid.price);
+      const quoteAmt = PrecisionMath.calculateQuoteAmount(bid.qty, usdtDecimals, bid.price);
+      const feeAmt = PrecisionMath.calculateFee(quoteAmt, 20);
+      const lockedIdr = quoteAmt + feeAmt;
       totalUsdtBidsLockedIdr += lockedIdr;
+      const nowSeed = Date.now() - (10 - idx) * 60000;
       this.orders.set(orderId, {
         id: orderId,
         userId: trader1Id,
@@ -884,8 +1011,25 @@ class DatabaseStore {
         status: 'NEW',
         lockedAmount: lockedIdr.toString(),
         lockedCurrency: 'IDR',
-        createdAt: Date.now() - (10 - idx) * 60000,
-        updatedAt: Date.now() - (10 - idx) * 60000
+        createdAt: nowSeed,
+        updatedAt: nowSeed
+      });
+      const resId = crypto.randomUUID();
+      this.balanceReservations.set(resId, {
+        id: resId,
+        userId: trader1Id,
+        accountId: trader1IdrAcc.id,
+        currency: 'IDR',
+        sourceType: 'SPOT_ORDER',
+        referenceId: orderId,
+        pairId: 'USDT-IDR',
+        initialAmount: lockedIdr.toString(),
+        remainingAmount: lockedIdr.toString(),
+        consumedAmount: '0',
+        releasedAmount: '0',
+        status: 'ACTIVE',
+        createdAt: nowSeed,
+        updatedAt: nowSeed,
       });
     });
 
@@ -893,6 +1037,7 @@ class DatabaseStore {
     usdtAsks.forEach((ask, idx) => {
       const orderId = `seed-usdt-ask-${idx + 1}`;
       totalUsdtAsksLockedUsdt += ask.qty;
+      const nowSeed = Date.now() - (10 - idx) * 60000;
       this.orders.set(orderId, {
         id: orderId,
         userId: trader2Id,
@@ -906,19 +1051,41 @@ class DatabaseStore {
         status: 'NEW',
         lockedAmount: ask.qty.toString(),
         lockedCurrency: 'USDT',
-        createdAt: Date.now() - (10 - idx) * 60000,
-        updatedAt: Date.now() - (10 - idx) * 60000
+        createdAt: nowSeed,
+        updatedAt: nowSeed
+      });
+      const resId = crypto.randomUUID();
+      this.balanceReservations.set(resId, {
+        id: resId,
+        userId: trader2Id,
+        accountId: trader2UsdtAcc.id,
+        currency: 'USDT',
+        sourceType: 'SPOT_ORDER',
+        referenceId: orderId,
+        pairId: 'USDT-IDR',
+        initialAmount: ask.qty.toString(),
+        remainingAmount: ask.qty.toString(),
+        consumedAmount: '0',
+        releasedAmount: '0',
+        status: 'ACTIVE',
+        createdAt: nowSeed,
+        updatedAt: nowSeed,
       });
     });
 
     const t1IdrAvail = safeBigInt(trader1IdrAcc.balanceAvailable);
     trader1IdrAcc.balanceAvailable = (t1IdrAvail - totalUsdtBidsLockedIdr).toString();
     trader1IdrAcc.balanceLocked = (safeBigInt(trader1IdrAcc.balanceLocked) + totalUsdtBidsLockedIdr).toString();
+    trader1IdrAcc.version += 1;
+    trader1IdrAcc.updatedAt = Date.now();
+    this.ledgerAccounts.set(trader1IdrAcc.id, trader1IdrAcc);
 
-    const trader2UsdtAcc = this.createOrGetAccount(trader2Id, 'USDT');
     const t2UsdtAvail = safeBigInt(trader2UsdtAcc.balanceAvailable);
     trader2UsdtAcc.balanceAvailable = (t2UsdtAvail - totalUsdtAsksLockedUsdt).toString();
-    trader2UsdtAcc.balanceLocked = totalUsdtAsksLockedUsdt.toString();
+    trader2UsdtAcc.balanceLocked = (safeBigInt(trader2UsdtAcc.balanceLocked) + totalUsdtAsksLockedUsdt).toString();
+    trader2UsdtAcc.version += 1;
+    trader2UsdtAcc.updatedAt = Date.now();
+    this.ledgerAccounts.set(trader2UsdtAcc.id, trader2UsdtAcc);
 
     // Seed some initial trade history
     const trade1: Trade = {
@@ -1175,6 +1342,182 @@ class DatabaseStore {
       }
     }
     return list;
+  }
+
+  public isBotManagedOrder(order: Pick<Order, 'clientOrderId'> & { id?: string }): boolean {
+    const cid = String(order.clientOrderId || '');
+    if (
+      cid.startsWith('bot-') ||
+      cid.startsWith('mbot:') ||
+      cid.startsWith('vx2-') ||
+      cid.startsWith('shft-') ||
+      cid.startsWith('pf-') ||
+      cid.startsWith('dl-') ||
+      cid.includes('-ord-') ||
+      cid.includes('-vol-')
+    ) {
+      return true;
+    }
+    if (!order.id) return false;
+    for (const bot of this.botInstances.values()) {
+      if (bot.deployedOrderIds?.includes(order.id)) return true;
+      if (bot.depthLiquidityConfig?.activeOrderIds?.includes(order.id)) return true;
+      if (bot.movementDepthConfig?.activeOrderIds?.includes(order.id)) return true;
+      if (bot.quantHftConfig?.activeOrderIds?.includes(order.id)) return true;
+      if (bot.smartHftConfig?.activeOrderIds?.includes(order.id)) return true;
+      if (bot.advancedMMConfig?.activeOrderIds?.includes(order.id)) return true;
+    }
+    for (const mb of this.modularBots.values()) {
+      if (mb.openOrders?.some((o) => o.orderId === order.id)) return true;
+    }
+    for (const v2 of this.volumeExecutionV2Bots.values()) {
+      if (v2.deployedOrderIds?.includes(order.id)) return true;
+    }
+    return false;
+  }
+
+  public getReservationByReference(sourceType: ReservationSourceType, referenceId: string): BalanceReservation | undefined {
+    const id = this.reservationRefIndex.get(`${sourceType}:${referenceId}`);
+    return id ? this.balanceReservations.get(id) : undefined;
+  }
+
+  public getReservationByOrderId(orderId: string): BalanceReservation | undefined {
+    return (
+      this.getReservationByReference('BOT_ORDER', orderId) ||
+      this.getReservationByReference('SPOT_ORDER', orderId)
+    );
+  }
+
+  public getActiveReservationsForUser(userId: string): BalanceReservation[] {
+    const ids = this.activeReservationsByUser.get(userId);
+    if (!ids || ids.size === 0) return [];
+    const out: BalanceReservation[] = [];
+    for (const id of ids) {
+      const r = this.balanceReservations.get(id);
+      if (r && (r.status === 'ACTIVE' || r.status === 'PARTIALLY_RELEASED') && safeBigInt(r.remainingAmount) > 0n) {
+        out.push(r);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Startup backward-compatibility reservation synchronization:
+   * Ensures every active Spot/Bot order, Futures order/position, and pending Withdrawal
+   * has a matching BalanceReservation record without ever synthesizing reservations for unbacked balanceLocked.
+   */
+  public reconcileActiveReservationsOnStartup(): { createdCount: number } {
+    let createdCount = 0;
+    const now = Date.now();
+
+    const ensureReservation = (params: {
+      sourceType: ReservationSourceType;
+      referenceId: string;
+      userId: string;
+      currency: string;
+      remainingUnits: bigint;
+      pairId?: string;
+      createdAt?: number;
+    }) => {
+      if (params.remainingUnits <= 0n || !params.currency) return;
+      const existing = this.getReservationByReference(params.sourceType, params.referenceId);
+      if (existing) return;
+
+      const acc = this.createOrGetAccount(params.userId, params.currency);
+      const id = crypto.randomUUID();
+      const res: BalanceReservation = {
+        id,
+        userId: params.userId,
+        accountId: acc.id,
+        currency: params.currency,
+        sourceType: params.sourceType,
+        referenceId: params.referenceId,
+        pairId: params.pairId,
+        initialAmount: params.remainingUnits.toString(),
+        remainingAmount: params.remainingUnits.toString(),
+        consumedAmount: '0',
+        releasedAmount: '0',
+        status: 'ACTIVE',
+        createdAt: params.createdAt || now,
+        updatedAt: now,
+      };
+      this.balanceReservations.set(res.id, res);
+      createdCount++;
+    };
+
+    for (const orderId of this.openOrderIds) {
+      const order = this.orders.get(orderId);
+      if (!order || (order.status !== 'NEW' && order.status !== 'PARTIALLY_FILLED')) continue;
+      const sourceType: ReservationSourceType = this.isBotManagedOrder(order) ? 'BOT_ORDER' : 'SPOT_ORDER';
+      const altSource: ReservationSourceType = sourceType === 'BOT_ORDER' ? 'SPOT_ORDER' : 'BOT_ORDER';
+      if (this.getReservationByReference(altSource, order.id)) continue;
+      const pair = this.tradingPairs.get(order.pairId);
+      const curr = order.lockedCurrency || (order.side === 'BUY' ? pair?.quoteCurrency : pair?.baseCurrency) || '';
+      ensureReservation({
+        sourceType,
+        referenceId: order.id,
+        userId: order.userId,
+        currency: curr,
+        remainingUnits: safeBigInt(order.lockedAmount),
+        pairId: order.pairId,
+        createdAt: order.createdAt,
+      });
+    }
+
+    for (const fo of this.futuresOrders.values()) {
+      if (fo.status !== 'OPEN') continue;
+      const needed = safeBigInt(fo.marginRequiredUnits) + safeBigInt(fo.feeReservedUnits);
+      ensureReservation({
+        sourceType: 'FUTURES_ORDER',
+        referenceId: fo.id,
+        userId: fo.userId,
+        currency: fo.quoteCurrency || 'USDT',
+        remainingUnits: needed,
+        pairId: fo.pairId,
+        createdAt: fo.createdAt,
+      });
+    }
+
+    for (const fp of this.futuresPositions.values()) {
+      if (fp.status !== 'OPEN') continue;
+      ensureReservation({
+        sourceType: 'FUTURES_POSITION',
+        referenceId: fp.id,
+        userId: fp.userId,
+        currency: fp.quoteCurrency || 'USDT',
+        remainingUnits: safeBigInt(fp.marginLockedUnits),
+        pairId: fp.pairId,
+        createdAt: fp.openedAt,
+      });
+    }
+
+    for (const ftx of this.fiatTransactions.values()) {
+      if (ftx.type === 'WITHDRAW' && ftx.status === 'PENDING') {
+        ensureReservation({
+          sourceType: 'WITHDRAWAL',
+          referenceId: ftx.id,
+          userId: ftx.userId,
+          currency: 'IDR',
+          remainingUnits: safeBigInt(ftx.amount),
+          createdAt: ftx.createdAt,
+        });
+      }
+    }
+
+    for (const ctx of this.cryptoTransactions.values()) {
+      if (ctx.type === 'WITHDRAW' && ctx.status === 'PENDING') {
+        ensureReservation({
+          sourceType: 'WITHDRAWAL',
+          referenceId: ctx.id,
+          userId: ctx.userId,
+          currency: ctx.currency,
+          remainingUnits: safeBigInt(ctx.amount),
+          createdAt: ctx.createdAt,
+        });
+      }
+    }
+
+    return { createdCount };
   }
 
   public scheduleSave() {
@@ -1853,6 +2196,23 @@ class DatabaseStore {
       }
     }
 
+    // Retain ALL ACTIVE/PARTIALLY_RELEASED balance reservations; prune closed reservations > 2,000 most recent
+    if (this.balanceReservations.size > 2500) {
+      const closedRes: [string, BalanceReservation][] = [];
+      for (const [id, r] of this.balanceReservations.entries()) {
+        if (r.status !== 'ACTIVE' && r.status !== 'PARTIALLY_RELEASED') {
+          closedRes.push([id, r]);
+        }
+      }
+      if (closedRes.length > 2000) {
+        closedRes.sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+        const pruneResCount = closedRes.length - 2000;
+        for (let i = 0; i < pruneResCount; i++) {
+          this.balanceReservations.delete(closedRes[i][0]);
+        }
+      }
+    }
+
     const state: PersistedExchangeState = {
       version: 1,
       savedAt: Date.now(),
@@ -1886,6 +2246,7 @@ class DatabaseStore {
       priceThresholdEvents: this.priceThresholdEvents.slice(-500),
       futuresOrders: Array.from(this.futuresOrders.entries()),
       futuresPositions: Array.from(this.futuresPositions.entries()),
+      balanceReservations: Array.from(this.balanceReservations.entries()),
       mediaAssets: Array.from(this.mediaAssets.entries()),
       announcements: Array.from(this.announcements.entries()),
       announcementVersions: this.announcementVersions,
@@ -1921,11 +2282,13 @@ class DatabaseStore {
     const primaryFile = path.join(dir, 'exchange_state.json');
     const targetFiles = [primaryFile];
 
-    const bundledDir = path.resolve(process.cwd(), 'server', 'data');
-    if (path.resolve(dir) !== path.resolve(bundledDir) && fs.existsSync(bundledDir)) {
-      const mirrorFile = path.join(bundledDir, 'exchange_state.json');
-      if (mirrorFile !== primaryFile) {
-        targetFiles.push(mirrorFile);
+    if (!(process.env.DIMONEX_DATA_DIR || '').trim()) {
+      const bundledDir = path.resolve(process.cwd(), 'server', 'data');
+      if (path.resolve(dir) !== path.resolve(bundledDir) && fs.existsSync(bundledDir)) {
+        const mirrorFile = path.join(bundledDir, 'exchange_state.json');
+        if (mirrorFile !== primaryFile) {
+          targetFiles.push(mirrorFile);
+        }
       }
     }
 
@@ -2045,15 +2408,23 @@ class DatabaseStore {
       this.journalIdempotencyIndex = new Map(rawIdemp);
       this.ledgerEntries = data.ledgerEntries || [];
       this.tradingPairs = new Map(data.tradingPairs || []);
+      this.auditLogs = (data.auditLogs || []).slice(-1000);
+
+      this.balanceReservations.clear();
+      if (data.balanceReservations) {
+        for (const [rId, resObj] of data.balanceReservations) {
+          this.balanceReservations.set(rId, resObj);
+        }
+      }
 
       const rawOrders = data.orders || [];
       const openOrders: [string, Order][] = [];
       const closedOrders: [string, Order][] = [];
+      const expiredIocOrders: Order[] = [];
       for (const [id, order] of rawOrders) {
         if (order.status === 'NEW' || order.status === 'PARTIALLY_FILLED') {
-          if (order.status === 'PARTIALLY_FILLED' && (order.timeInForce === 'IOC' || order.orderType === 'MARKET')) {
-            order.status = 'CANCELLED';
-            order.lockedAmount = '0';
+          if (order.timeInForce === 'IOC' || order.orderType === 'MARKET') {
+            expiredIocOrders.push(order);
             closedOrders.push([id, order]);
           } else {
             openOrders.push([id, order]);
@@ -2074,11 +2445,55 @@ class DatabaseStore {
         this.orders.set(id, order);
       }
 
+      // Atomically unlock any non-resting IOC/MARKET order locks stranded across crash/restart
+      for (const ord of expiredIocOrders) {
+        const remLock = safeBigInt(ord.lockedAmount);
+        const pair = this.tradingPairs.get(ord.pairId);
+        const unlockCurrency = ord.lockedCurrency || (ord.side === 'BUY' ? pair?.quoteCurrency : pair?.baseCurrency) || '';
+        const existingRes = this.getReservationByOrderId(ord.id);
+        const effectiveUnlock = existingRes && safeBigInt(existingRes.remainingAmount) > remLock
+          ? safeBigInt(existingRes.remainingAmount)
+          : remLock;
+
+        if (effectiveUnlock > 0n && unlockCurrency) {
+          const acc = this.createOrGetAccount(ord.userId, unlockCurrency);
+          const lockedNow = safeBigInt(acc.balanceLocked);
+          const availNow = safeBigInt(acc.balanceAvailable);
+          const toUnlock = effectiveUnlock > lockedNow ? lockedNow : effectiveUnlock;
+          if (toUnlock > 0n) {
+            acc.balanceAvailable = (availNow + toUnlock).toString();
+            acc.balanceLocked = (lockedNow - toUnlock).toString();
+            acc.version += 1;
+            acc.updatedAt = Date.now();
+            this.ledgerAccounts.set(acc.id, acc);
+          }
+          if (existingRes) {
+            const remRes = safeBigInt(existingRes.remainingAmount);
+            existingRes.remainingAmount = '0';
+            existingRes.releasedAmount = (safeBigInt(existingRes.releasedAmount) + remRes).toString();
+            existingRes.status = safeBigInt(existingRes.consumedAmount) > 0n ? 'CONSUMED' : 'RELEASED';
+            existingRes.updatedAt = Date.now();
+            this.balanceReservations.set(existingRes.id, existingRes);
+          }
+          this.auditLogs.push({
+            id: crypto.randomUUID(),
+            actorId: 'SYSTEM_RECOVERY',
+            action: 'HYDRATION_IOC_UNLOCK',
+            resource: `order:${ord.id}`,
+            details: `Unlocked ${toUnlock} ${unlockCurrency} from interrupted ${ord.orderType}/${ord.timeInForce} order ${ord.id} (requested ${effectiveUnlock}).`,
+            createdAt: Date.now(),
+          });
+        }
+        ord.status = 'CANCELLED';
+        ord.lockedAmount = '0';
+        ord.updatedAt = Date.now();
+        this.orders.set(ord.id, ord);
+      }
+
       this.trades = (data.trades || []).slice(-2000);
       this.fiatTransactions = new Map(data.fiatTransactions || []);
       this.cryptoTransactions = new Map(data.cryptoTransactions || []);
       this.apiKeys = new Map(data.apiKeys || []);
-      this.auditLogs = (data.auditLogs || []).slice(-1000);
       this.sessions = new Map(data.sessions || []);
       this.botInstances = new Map(data.botInstances || []);
       if (data.riskControls) {
@@ -2137,6 +2552,7 @@ class DatabaseStore {
       if (data.modularBacktests) this.modularBacktests = data.modularBacktests;
       if (data.fxSettings) this.fxSettings = data.fxSettings;
 
+      this.reconcileActiveReservationsOnStartup();
       this.lastSavedAt = Number(data.savedAt || Date.now());
       console.log(`[DIMONEX Database] Berhasil memuat snapshot ${sourceLabel}: ${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi, ${this.sessions.size} sesi login aktif.`);
       return true;
@@ -2158,7 +2574,8 @@ class DatabaseStore {
         delta.accounts.length > 0 ||
         delta.orders.length > 0 ||
         delta.trades.length > 0 ||
-        delta.futuresPositions.length > 0
+        delta.futuresPositions.length > 0 ||
+        delta.balanceReservations.length > 0
       ) {
         this.isHydrating = true;
         try {
@@ -2168,6 +2585,9 @@ class DatabaseStore {
           }
           for (const ord of delta.orders) {
             this.orders.set(ord.id, ord);
+          }
+          for (const res of delta.balanceReservations) {
+            this.balanceReservations.set(res.id, res);
           }
           for (const fp of delta.futuresPositions) {
             const existing = this.futuresPositions.get(fp.id);
@@ -2220,11 +2640,12 @@ class DatabaseStore {
           this.isHydrating = false;
         }
         console.log(
-          `[DIMONEX PostgreSQL] Memulihkan delta crash-recovery: ${delta.orders.length} order, ${delta.trades.length} trade, ${delta.accounts.length} akun, ${delta.futuresPositions.length} posisi futures.`
+          `[DIMONEX PostgreSQL] Memulihkan delta crash-recovery: ${delta.orders.length} order, ${delta.trades.length} trade, ${delta.accounts.length} akun, ${delta.futuresPositions.length} posisi futures, ${delta.balanceReservations.length} reservasi.`
         );
       }
       this.ensureTradingPairs();
       this.ensureRequiredAccounts();
+      this.reconcileActiveReservationsOnStartup();
       this.ensureInitialListingData();
       this.ensureExternalWsWhitelist();
       this.cleanExpiredSessions();
@@ -2238,8 +2659,9 @@ class DatabaseStore {
         orders: Array.from(this.orders.values()),
         trades: this.trades,
         futuresPositions: Array.from(this.futuresPositions.values()),
+        balanceReservations: Array.from(this.balanceReservations.values()),
       });
-      console.log(`[DIMONEX PostgreSQL] Migrasi state awal selesai (${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi).`);
+      console.log(`[DIMONEX PostgreSQL] Migrasi state awal selesai (${this.users.size} pengguna, ${this.orders.size} order, ${this.trades.length} transaksi, ${this.balanceReservations.size} reservasi).`);
     }
   }
 

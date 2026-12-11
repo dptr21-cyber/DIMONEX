@@ -15,8 +15,9 @@ import { redisClient } from '../db/redisClient.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { LedgerService } from '../ledger/LedgerService.js';
-import { FiatTransaction, CryptoTransaction } from '../db/types.js';
+import { FiatTransaction, CryptoTransaction, ReconciliationMode } from '../db/types.js';
 import { pnlService } from '../services/pnl/PnLService.js';
+import { ReconciliationService } from '../services/reconciliation/ReconciliationService.js';
 
 export const walletRouter = Router();
 
@@ -33,54 +34,7 @@ function isSimulatedDepositAllowed(): boolean {
   return process.env.NODE_ENV !== 'production';
 }
 
-function computeAuthoritativeLockedByCurrency(userId: string): Record<string, bigint> {
-  const locked: Record<string, bigint> = {};
-  const add = (curr: string | undefined, amtStr: string | undefined) => {
-    if (!curr || !amtStr) return;
-    const val = BigInt(amtStr || '0');
-    if (val > 0n) {
-      locked[curr] = (locked[curr] || 0n) + val;
-    }
-  };
-
-  // 1. Spot Open Orders (O(user open orders) index lookup)
-  const userOpenIds = db.getOpenOrderIdsByUser(userId);
-  if (userOpenIds) {
-    for (const orderId of userOpenIds) {
-      const o = db.orders.get(orderId);
-      if (o && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')) {
-        add(o.lockedCurrency, o.lockedAmount);
-      }
-    }
-  }
-
-  // 2. Perpetual Futures Open Positions & Resting Orders (quoteCurrency collateral)
-  for (const pos of db.futuresPositions.values()) {
-    if (pos.userId === userId && pos.status === 'OPEN') {
-      add(pos.quoteCurrency || 'USDT', pos.marginLockedUnits);
-    }
-  }
-  for (const fo of db.futuresOrders.values()) {
-    if (fo.userId === userId && fo.status === 'OPEN') {
-      add(fo.quoteCurrency || 'USDT', fo.marginRequiredUnits);
-      add(fo.quoteCurrency || 'USDT', fo.feeReservedUnits);
-    }
-  }
-
-  // 3. Pending Fiat & Crypto Withdrawals
-  for (const ftx of db.fiatTransactions.values()) {
-    if (ftx.userId === userId && ftx.type === 'WITHDRAW' && ftx.status === 'PENDING') {
-      add('IDR', ftx.amount);
-    }
-  }
-  for (const ctx of db.cryptoTransactions.values()) {
-    if (ctx.userId === userId && ctx.type === 'WITHDRAW' && ctx.status === 'PENDING') {
-      add(ctx.currency, ctx.amount);
-    }
-  }
-
-  return locked;
-}
+export { ReconciliationService };
 
 // Get User Balances (All currencies: Available vs Locked)
 walletRouter.get('/balances', requireAuth, (req, res) => {
@@ -258,11 +212,17 @@ walletRouter.post('/idr/withdraw', requireAuth, withdrawRateLimiter, async (req,
       return res.status(400).json({ error: 'Saldo IDR yang tersedia tidak mencukupi' });
     }
 
-    // Lock funds for withdrawal with guaranteed unlock rollback if settlement/persistence throws
-    LedgerService.lockBalance(user.id, 'IDR', amountUnits);
-
     const txId = crypto.randomUUID();
     const idempotencyKey = idempHeader || `wd-idr-${txId}`;
+
+    // Lock funds via BalanceReservation with guaranteed rollback if settlement/persistence throws
+    LedgerService.reserveBalance({
+      userId: user.id,
+      currency: 'IDR',
+      amountUnits,
+      sourceType: 'WITHDRAWAL',
+      referenceId: txId,
+    });
 
     // Large withdrawals (> IDR 10,000,000) go to PENDING approval queue
     const isLarge = amountUnits > 1000000000n; // > Rp 10,000,000.00
@@ -299,7 +259,14 @@ walletRouter.post('/idr/withdraw', requireAuth, withdrawRateLimiter, async (req,
       db.scheduleSave();
     } catch (innerErr) {
       db.fiatTransactions.delete(fiatTx.id);
-      LedgerService.unlockBalanceUpToLocked(user.id, 'IDR', amountUnits);
+      LedgerService.releaseReservation({
+        sourceType: 'WITHDRAWAL',
+        referenceId: txId,
+        amountUnits,
+        releaseToAvailable: true,
+        fallbackUserId: user.id,
+        fallbackCurrency: 'IDR',
+      });
       throw innerErr;
     }
 
@@ -640,12 +607,19 @@ walletRouter.post('/crypto/withdraw', requireAuth, withdrawRateLimiter, async (r
       return res.status(400).json({ error: `Saldo ${cleanCurr} tidak mencukupi untuk penarikan ini` });
     }
 
-    // Lock funds with rollback guard if post-lock persistence fails
-    LedgerService.lockBalance(user.id, cleanCurr, amountUnits);
+    const txId = crypto.randomUUID();
+
+    // Lock funds via BalanceReservation with rollback guard if post-lock persistence fails
+    LedgerService.reserveBalance({
+      userId: user.id,
+      currency: cleanCurr,
+      amountUnits,
+      sourceType: 'WITHDRAWAL',
+      referenceId: txId,
+    });
 
     let cryptoTx: CryptoTransaction;
     try {
-      const txId = crypto.randomUUID();
       const { chain } = generateDeterministicCryptoAddress(user.id, cleanCurr, network);
 
       cryptoTx = {
@@ -666,7 +640,14 @@ walletRouter.post('/crypto/withdraw', requireAuth, withdrawRateLimiter, async (r
       db.cryptoTransactions.set(cryptoTx.id, cryptoTx);
       db.scheduleSave();
     } catch (innerErr) {
-      LedgerService.unlockBalanceUpToLocked(user.id, cleanCurr, amountUnits);
+      LedgerService.releaseReservation({
+        sourceType: 'WITHDRAWAL',
+        referenceId: txId,
+        amountUnits,
+        releaseToAvailable: true,
+        fallbackUserId: user.id,
+        fallbackCurrency: cleanCurr,
+      });
       throw innerErr;
     }
 
@@ -716,59 +697,41 @@ walletRouter.get('/transactions', requireAuth, (req, res) => {
   res.json(formattedTxs);
 });
 
-// Balance & Trading Engine Synchronization Diagnostics
+// Balance & Trading Engine Synchronization Diagnostics (Read-Only Authoritative Audit)
 walletRouter.get('/diagnostics', requireAuth, (req, res) => {
   try {
     const user = (req as any).user;
-    const currencies = ['IDR', 'BTC', 'ETH', 'USDT', 'SOL'];
+    const upperRole = String(user.role || '').toUpperCase();
+    const isAdmin = upperRole === 'ADMIN' || upperRole === 'SUPERADMIN';
+    const requestedScope = String(req.query.scope || 'user').toLowerCase();
+    const requestedTargetUser = typeof req.query.userId === 'string' && req.query.userId.trim() ? req.query.userId.trim() : undefined;
 
-    // 1. Ledger Accounts State
-    const accounts = db.getUserAccounts(user.id);
+    if ((requestedScope === 'global' || (requestedTargetUser && requestedTargetUser !== user.id)) && !isAdmin) {
+      return res.status(403).json({ error: 'Akses audit global atau lintas akun hanya diizinkan untuk Administrator.' });
+    }
 
-    // 2. Open Orders on Matching Engine for this User
-    const userOpenOrders = db.getUserOpenOrders(user.id, false);
-
-    // 3. Active Bots for this User
-    const userBots = Array.from(db.botInstances.values()).filter(
-      b => b.ownerUserId === user.id || b.accountId === user.id
-    );
-
-    // Calculate authoritative locked sums across Spot Orders, Futures Margins/Orders, and Pending Withdrawals
-    const engineLockedPerCurrency = computeAuthoritativeLockedByCurrency(user.id);
-
-    let totalDriftCount = 0;
-    const currencyDiagnostics = currencies.map(curr => {
-      const acc = accounts.find(a => a.currency === curr) || db.createOrGetAccount(user.id, curr);
-      const ledgerAvail = BigInt(acc.balanceAvailable);
-      const ledgerLocked = BigInt(acc.balanceLocked);
-      const ledgerTotal = ledgerAvail + ledgerLocked;
-      const engineLocked = engineLockedPerCurrency[curr] || 0n;
-
-      const drift = ledgerLocked - engineLocked;
-      const isSynced = drift === 0n;
-      if (!isSynced) totalDriftCount++;
-
-      const decimals = curr === 'IDR' ? 2 : (curr === 'USDT' ? 6 : 8);
-
-      return {
-        currency: curr,
-        ledgerAvailable: PrecisionMath.formatFromUnits(ledgerAvail, decimals),
-        ledgerLocked: PrecisionMath.formatFromUnits(ledgerLocked, decimals),
-        ledgerTotal: PrecisionMath.formatFromUnits(ledgerTotal, decimals),
-        engineLocked: PrecisionMath.formatFromUnits(engineLocked, decimals),
-        drift: PrecisionMath.formatFromUnits(drift, decimals),
-        rawLedgerAvailable: ledgerAvail.toString(),
-        rawLedgerLocked: ledgerLocked.toString(),
-        rawEngineLocked: engineLocked.toString(),
-        rawDrift: drift.toString(),
-        isSynced
-      };
+    const targetUserId = requestedScope === 'global' ? undefined : (requestedTargetUser || user.id);
+    const report = ReconciliationService.runReconciliation({
+      mode: 'READ_ONLY_AUDIT',
+      requesterId: user.id,
+      requesterRole: user.role,
+      targetUserId,
     });
 
-    // 4. Audit Log Entries related to this user
-    const userAuditEntries = db.auditLogs
-      .filter(l => l.actorId === user.id)
-      .slice(-10)
+    const openOrdersList = targetUserId
+      ? db.getUserOpenOrders(targetUserId, false)
+      : Array.from(db.openOrderIds)
+          .map(id => db.orders.get(id))
+          .filter((o): o is NonNullable<typeof o> => Boolean(o && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED')));
+
+    const botsList = Array.from(db.botInstances.values()).filter(
+      b => !targetUserId || b.ownerUserId === targetUserId || b.accountId === targetUserId
+    );
+
+    const auditEntries = (
+      targetUserId ? db.auditLogs.filter(l => l.actorId === targetUserId) : db.auditLogs
+    )
+      .slice(-15)
       .map(l => ({
         id: l.id,
         action: l.action,
@@ -780,11 +743,9 @@ walletRouter.get('/diagnostics', requireAuth, (req, res) => {
       }));
 
     res.json({
-      timestamp: Date.now(),
-      status: totalDriftCount === 0 ? 'SYNCHRONIZED' : 'DRIFT_DETECTED',
-      totalDriftCount,
-      currencies: currencyDiagnostics,
-      openOrders: userOpenOrders.map(o => ({
+      ...report,
+      canAuthorizeRepair: isAdmin,
+      openOrders: openOrdersList.slice(0, 200).map(o => ({
         id: o.id,
         pairId: o.pairId,
         side: o.side,
@@ -793,74 +754,113 @@ walletRouter.get('/diagnostics', requireAuth, (req, res) => {
         quantity: o.quantity,
         lockedAmount: o.lockedAmount,
         lockedCurrency: o.lockedCurrency,
+        isBotOrder: db.isBotManagedOrder(o),
         status: o.status,
         createdAt: o.createdAt
       })),
-      activeBots: userBots.map(b => ({
+      activeBots: botsList.map(b => ({
         id: b.id,
         name: b.name,
         strategy: b.botType,
         pairId: b.pairId,
         status: b.status,
         allocatedBalance: b.depthLiquidityConfig?.maximum_total_bid_value_idr || '0',
-        activeOrdersCount: b.depthLiquidityConfig?.activeOrderIds?.length || 0,
+        activeOrdersCount: b.depthLiquidityConfig?.activeOrderIds?.length || b.movementDepthConfig?.activeOrderIds?.length || b.deployedOrderIds?.length || 0,
         tradesCount: b.stats?.totalTrades || 0,
         realizedPnl: b.stats?.executedVolume || '0'
       })),
-      recentAuditLogs: userAuditEntries
+      recentAuditLogs: auditEntries
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(err?.statusCode || 500).json({ error: err.message });
   }
 });
 
-// Auto-Reconcile Balance Discrepancy Endpoint (Audits Spot + Futures + Pending Withdrawals)
-walletRouter.post('/diagnostics/reconcile', requireAuth, (req, res) => {
+// Dry-Run Reconciliation Simulation (Zero Mutations)
+walletRouter.post('/diagnostics/dry-run', requireAuth, (req, res) => {
   try {
     const user = (req as any).user;
-    const accounts = db.getUserAccounts(user.id);
-    const trueLockedByCurrency = computeAuthoritativeLockedByCurrency(user.id);
+    const upperRole = String(user.role || '').toUpperCase();
+    const isAdmin = upperRole === 'ADMIN' || upperRole === 'SUPERADMIN';
+    const requestedScope = String(req.body?.scope || 'user').toLowerCase();
+    const requestedTargetUser = typeof req.body?.targetUserId === 'string' && req.body.targetUserId.trim()
+      ? req.body.targetUserId.trim()
+      : undefined;
 
-    let reconciledCount = 0;
-    for (const acc of accounts) {
-      const currentLocked = BigInt(acc.balanceLocked);
-      const currentAvail = BigInt(acc.balanceAvailable);
-      const trueLocked = trueLockedByCurrency[acc.currency] || 0n;
-
-      if (currentLocked !== trueLocked) {
-        const drift = currentLocked - trueLocked;
-        // Never allow negative balanceAvailable after reconciliation
-        if (currentAvail + drift < 0n) {
-          continue;
-        }
-        acc.balanceAvailable = (currentAvail + drift).toString();
-        acc.balanceLocked = trueLocked.toString();
-        acc.version += 1;
-        acc.updatedAt = Date.now();
-        db.ledgerAccounts.set(acc.id, acc);
-        db.auditLogs.push({
-          id: crypto.randomUUID(),
-          actorId: user.id,
-          action: 'LEDGER_RECONCILED',
-          resource: `account:${acc.id}`,
-          details: `Reconciled ${acc.currency} locked balance from ${currentLocked} to ${trueLocked} (drift=${drift}).`,
-          createdAt: Date.now(),
-        });
-        reconciledCount++;
-      }
+    if ((requestedScope === 'global' || (requestedTargetUser && requestedTargetUser !== user.id)) && !isAdmin) {
+      return res.status(403).json({ error: 'Simulasi dry-run global atau lintas akun hanya diizinkan untuk Administrator.' });
     }
 
-    db.scheduleSave();
+    const targetUserId = requestedScope === 'global' ? undefined : (requestedTargetUser || user.id);
+    const report = ReconciliationService.runReconciliation({
+      mode: 'DRY_RUN',
+      requesterId: user.id,
+      requesterRole: user.role,
+      targetUserId,
+      reason: String(req.body?.reason || 'Diagnostic dry-run preview'),
+    });
 
     res.json({
       success: true,
-      message: reconciledCount > 0 
-        ? `Berhasil merekonsiliasi ${reconciledCount} akun mata uang (Spot + Futures + Pending Withdrawals).`
-        : 'Seluruh saldo ledger sudah 100% sinkron dengan posisi aktif bursa.',
-      reconciledCount
+      ...report,
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(err?.statusCode || 500).json({ error: err.message });
+  }
+});
+
+// Fail-Closed Admin-Only Safe Reconciliation Endpoint
+walletRouter.post('/diagnostics/reconcile', requireAuth, (req, res) => {
+  try {
+    const user = (req as any).user;
+    const requestedMode = String(req.body?.mode || 'AUTHORIZED_REPAIR').toUpperCase();
+    const mode: ReconciliationMode =
+      requestedMode === 'READ_ONLY_AUDIT' || requestedMode === 'DRY_RUN' || requestedMode === 'AUTHORIZED_REPAIR'
+        ? (requestedMode as ReconciliationMode)
+        : 'AUTHORIZED_REPAIR';
+
+    const upperRole = String(user.role || '').toUpperCase();
+    const isAdmin = upperRole === 'ADMIN' || upperRole === 'SUPERADMIN';
+    const requestedScope = String(req.body?.scope || (isAdmin ? 'global' : 'user')).toLowerCase();
+    const requestedTargetUser = typeof req.body?.targetUserId === 'string' && req.body.targetUserId.trim()
+      ? req.body.targetUserId.trim()
+      : undefined;
+
+    if ((requestedScope === 'global' || (requestedTargetUser && requestedTargetUser !== user.id)) && !isAdmin) {
+      return res.status(403).json({ error: 'Rekonsiliasi global hanya diizinkan untuk Administrator.' });
+    }
+
+    const targetUserId = requestedScope === 'global' ? undefined : (requestedTargetUser || user.id);
+
+    const report = ReconciliationService.runReconciliation({
+      mode,
+      requesterId: user.id,
+      requesterRole: user.role,
+      targetUserId,
+      confirmRepair: req.body?.confirmRepair === true,
+      reason: req.body?.reason,
+    });
+
+    const appliedCount = report.repairSummary?.appliedCount ?? 0;
+    const skippedManualCount = report.repairSummary?.skippedManualCount ?? 0;
+
+    res.json({
+      success: true,
+      mode,
+      reconciledCount: appliedCount,
+      skippedManualCount,
+      message:
+        mode === 'DRY_RUN'
+          ? `Dry-Run selesai: ${appliedCount} item PROVABLY_SAFE siap diperbaiki, ${skippedManualCount} item memerlukan persetujuan manual.`
+          : appliedCount > 0
+          ? `Berhasil menerapkan ${appliedCount} perbaikan PROVABLY_SAFE secara atomik (${skippedManualCount} item unbacked ditahan untuk review manual).`
+          : skippedManualCount > 0
+          ? `Tidak ada perbaikan otomatis yang diterapkan. ${skippedManualCount} diskrepansi tidak memiliki backing order/posisi aktif dan memerlukan approval manual.`
+          : 'Seluruh saldo ledger dan in-memory order book sudah 100% sinkron.',
+      report,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode || 500).json({ error: err.message });
   }
 });
 
