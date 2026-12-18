@@ -184,11 +184,9 @@ export class DepthLiquidityBotExecutor {
     // Check existing live orders on the order book
     const book = matchingEngine.getOrderBook(bot.pairId);
     const botPrefix = `bot-dp-${bot.id.slice(4, 10)}`;
-    const currentLiveBotOrders = [...book.bids, ...book.asks].filter(
-      o => (o.clientOrderId && o.clientOrderId.startsWith(botPrefix)) || (cfg?.activeOrderIds && cfg.activeOrderIds.includes(o.id))
+    const hasLiveOrders = book.hasBookOrder(
+      o => Boolean((o.clientOrderId && o.clientOrderId.startsWith(botPrefix)) || (cfg?.activeOrderIds && cfg.activeOrderIds.includes(o.id)))
     );
-
-    const hasLiveOrders = currentLiveBotOrders.length > 0;
     const lastTarget = (cfg as any).lastTargetPrice || roundedRefPrice;
     const priceDriftTicks = Math.abs(roundedRefPrice - lastTarget) / tickSize;
     const significantPriceMove = priceDriftTicks >= 4;
@@ -557,9 +555,9 @@ export class DepthLiquidityBotExecutor {
     const botPrefix = `bot-dp-${bot.id.slice(4, 10)}`;
 
     // Reconcile: Get live order IDs on the book belonging strictly to THIS bot
-    const liveBookOrderIds = [...book.bids, ...book.asks]
-      .filter(o => (o.clientOrderId && o.clientOrderId.startsWith(botPrefix)) || (cfg?.activeOrderIds && cfg.activeOrderIds.includes(o.id)))
-      .map(o => o.id);
+    const liveBookOrderIds = book.findOrderIds(
+      o => Boolean((o.clientOrderId && o.clientOrderId.startsWith(botPrefix)) || (cfg?.activeOrderIds && cfg.activeOrderIds.includes(o.id)))
+    );
 
     const idsToCancel = [...(cfg?.activeOrderIds || []), ...bot.deployedOrderIds, ...liveBookOrderIds];
     const uniqueIds = Array.from(new Set(idsToCancel));

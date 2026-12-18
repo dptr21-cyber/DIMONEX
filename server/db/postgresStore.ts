@@ -120,11 +120,31 @@ class PostgresStoreManager {
     return this.ready && this.isEnabled();
   }
 
-  public getHealthSummary() {
-    return {
+  public getHealthSummary(includeDetails = false) {
+    const base = {
       mode: this.ready ? 'postgresql' : this.enabled ? 'postgresql-connecting' : 'json-snapshot-fallback',
       configured: this.enabled,
       ready: this.ready,
+    };
+    if (!includeDetails) {
+      return {
+        ...base,
+        pendingBatchQueue: {
+          orders: this.pendingOrders.size,
+          trades: this.pendingTrades.size,
+          accounts: this.pendingAccounts.size,
+          ledgerEntries: this.pendingLedgerEntries.size,
+          journals: this.pendingJournals.size,
+          auditLogs: this.pendingAuditLogs.size,
+          futuresPositions: this.pendingFuturesPositions.size,
+          balanceReservations: this.pendingBalanceReservations.size,
+        },
+        totalBatchesCommitted: this.totalBatchesCommitted,
+        totalRowsPersisted: this.totalRowsPersisted,
+      };
+    }
+    return {
+      ...base,
       pendingBatchQueue: {
         orders: this.pendingOrders.size,
         trades: this.pendingTrades.size,
@@ -137,7 +157,62 @@ class PostgresStoreManager {
       },
       totalBatchesCommitted: this.totalBatchesCommitted,
       totalRowsPersisted: this.totalRowsPersisted,
+      lastError: this.lastError,
+      poolTotalCount: this.pool?.totalCount ?? 0,
+      poolIdleCount: this.pool?.idleCount ?? 0,
+      poolWaitingCount: this.pool?.waitingCount ?? 0,
     };
+  }
+
+  public async pingHealth(timeoutMs = 1500): Promise<{
+    configured: boolean;
+    ok: boolean;
+    ready: boolean;
+    mode: string;
+    latencyMs: number | null;
+    error?: string;
+  }> {
+    if (!this.enabled || !this.pool) {
+      return {
+        configured: false,
+        ok: true,
+        ready: false,
+        mode: 'json-snapshot-fallback',
+        latencyMs: null,
+      };
+    }
+    const startNs = performance.now();
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      await Promise.race([
+        this.pool.query('SELECT 1'),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Postgres SELECT 1 timeout after ${timeoutMs}ms`)), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      const latencyMs = Number((performance.now() - startNs).toFixed(2));
+      return {
+        configured: true,
+        ok: true,
+        ready: this.ready,
+        mode: 'postgresql',
+        latencyMs,
+      };
+    } catch (err: any) {
+      const latencyMs = Number((performance.now() - startNs).toFixed(2));
+      this.lastError = err?.message || 'Postgres ping error';
+      return {
+        configured: true,
+        ok: false,
+        ready: this.ready,
+        mode: 'postgresql-degraded',
+        latencyMs,
+        error: this.lastError || undefined,
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   public getPool(): Pool | null {

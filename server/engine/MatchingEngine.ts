@@ -252,20 +252,9 @@ export class MatchingEngineManager {
     } else {
       // MARKET ORDER: O(1) top-of-book price estimate for fund locking
       if (input.side === 'BUY') {
-        const asks = book.asks;
-        if (asks.length === 0) {
+        const maxLevelPrice = book.getAskSweepCapPrice(qtyUnits);
+        if (maxLevelPrice === null) {
           throw new Error('Tidak ada likuiditas jual (ask) untuk market order beli saat ini');
-        }
-        let remToCover = qtyUnits;
-        let maxLevelPrice = BigInt(asks[0].price);
-        for (const askOrd of asks) {
-          const askPrice = BigInt(askOrd.price);
-          if (askPrice > maxLevelPrice) maxLevelPrice = askPrice;
-          const askRem = BigInt(askOrd.quantity) - BigInt(askOrd.filledQuantity);
-          if (askRem > 0n) {
-            remToCover -= askRem;
-            if (remToCover <= 0n) break;
-          }
         }
         priceUnits = (maxLevelPrice * 101n) / 100n;
       } else {

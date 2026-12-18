@@ -10,8 +10,9 @@ import { Router } from 'express';
 import { requireAuth } from './auth.js';
 import { matchingEngine } from '../engine/MatchingEngine.js';
 import { db } from '../db/database.js';
-import { redisClient } from '../db/redisClient.js';
+import { redisClient, RedisUnavailableError } from '../db/redisClient.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
+import { getRequestId, sanitizeForLog } from '../middleware/requestId.js';
 import { marketWsService } from '../websocket/MarketDataWs.js';
 import { klineService } from '../engine/KlineService.js';
 import { ensureScheduledPairEntry } from '../services/MarketLifecycleScheduler.js';
@@ -260,35 +261,89 @@ tradingRouter.get('/config', (_req, res) => {
   });
 });
 
-// Helper to resolve pair from symbol string
-function resolvePairFromSymbol(sym: string) {
-  let clean = (sym || '').replace(/^DIMONEX:/i, '').trim();
-  let pair = db.tradingPairs.get(clean);
-  if (pair) return pair;
+const VALID_SYMBOL_CHARS_RE = /^[A-Za-z0-9:/_ -]{2,40}$/;
 
-  // Try replacing / with - or _
-  clean = clean.replace('/', '-').replace('_', '-');
-  pair = db.tradingPairs.get(clean);
-  if (pair) return pair;
+export function validateSymbolQuery(
+  raw: unknown
+): { ok: true; symbol: string } | { ok: false; reason: string; rawType: string } {
+  const rawType = Array.isArray(raw) ? 'array' : raw === null ? 'null' : typeof raw;
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      reason: raw === undefined ? 'missing_symbol' : `non_string_${rawType}`,
+      rawType,
+    };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, reason: 'empty_symbol', rawType };
+  }
+  if (trimmed.length > 40) {
+    return { ok: false, reason: 'symbol_too_long', rawType };
+  }
+  if (!VALID_SYMBOL_CHARS_RE.test(trimmed)) {
+    return { ok: false, reason: 'invalid_symbol_characters', rawType };
+  }
+  return { ok: true, symbol: trimmed };
+}
 
-  // Search by base/quote
+// Strict safe symbol resolver (never throws TypeError on undefined/non-string inputs and never silently falls back to BTC-IDR)
+export function resolvePairFromSymbol(sym: unknown) {
+  if (typeof sym !== 'string') {
+    return null;
+  }
+  const stripped = sym.replace(/^DIMONEX:/i, '').trim();
+  if (!stripped || stripped.length > 40 || !VALID_SYMBOL_CHARS_RE.test(stripped)) {
+    return null;
+  }
+
+  const normalizedUpper = stripped.replace(/[/_\s]+/g, '-').toUpperCase();
+  const directMatch = db.tradingPairs.get(normalizedUpper) || db.tradingPairs.get(stripped);
+  if (directMatch) return directMatch;
+
+  const targetHyphen = normalizedUpper.toLowerCase();
+  const targetCompact = normalizedUpper.replace(/-/g, '').toLowerCase();
+
   for (const p of db.tradingPairs.values()) {
+    if (!p || typeof p.id !== 'string' || typeof p.baseCurrency !== 'string' || typeof p.quoteCurrency !== 'string') {
+      continue;
+    }
+    const pIdLower = p.id.toLowerCase();
+    const pPairLower = `${p.baseCurrency}-${p.quoteCurrency}`.toLowerCase();
+    const pCompactLower = `${p.baseCurrency}${p.quoteCurrency}`.toLowerCase();
     if (
-      p.id.toLowerCase() === clean.toLowerCase() ||
-      `${p.baseCurrency}/${p.quoteCurrency}`.toLowerCase() === sym.toLowerCase() ||
-      `${p.baseCurrency}${p.quoteCurrency}`.toLowerCase() === sym.toLowerCase()
+      pIdLower === targetHyphen ||
+      pPairLower === targetHyphen ||
+      pCompactLower === targetCompact
     ) {
       return p;
     }
   }
-  return db.tradingPairs.get('BTC-IDR') || Array.from(db.tradingPairs.values())[0];
+
+  return null;
 }
 
 // TradingView UDF Symbol Search
 tradingRouter.get('/search', (req, res) => {
-  const query = ((req.query.query as string) || '').toLowerCase();
+  const requestId = getRequestId(req);
+  const rawQuery = req.query.query;
+  if (rawQuery !== undefined && typeof rawQuery !== 'string') {
+    console.warn('[DIMONEX Trading] Invalid search query parameter', {
+      requestId,
+      route: req.originalUrl || '/api/trading/search',
+      rawType: Array.isArray(rawQuery) ? 'array' : typeof rawQuery,
+      query: sanitizeForLog(rawQuery),
+    });
+    return res.status(400).json({ error: 'Invalid query parameter', requestId });
+  }
+  const query = typeof rawQuery === 'string' ? rawQuery.trim().slice(0, 40).toLowerCase() : '';
   const results = Array.from(db.tradingPairs.values())
-    .filter(p => !query || p.id.toLowerCase().includes(query) || p.baseCurrency.toLowerCase().includes(query))
+    .filter(
+      p =>
+        !query ||
+        String(p.id || '').toLowerCase().includes(query) ||
+        String(p.baseCurrency || '').toLowerCase().includes(query)
+    )
     .map(p => ({
       symbol: p.id,
       full_name: `DIMONEX:${p.id}`,
@@ -302,10 +357,33 @@ tradingRouter.get('/search', (req, res) => {
 
 // TradingView UDF Symbol Resolve
 tradingRouter.get('/symbols', (req, res) => {
-  const symbol = req.query.symbol as string;
-  const pair = resolvePairFromSymbol(symbol);
+  const requestId = getRequestId(req);
+  const validation = validateSymbolQuery(req.query.symbol);
+  if (!validation.ok) {
+    console.warn('[DIMONEX Trading] Invalid or missing symbol on /symbols', {
+      requestId,
+      route: '/api/trading/symbols',
+      reason: validation.reason,
+      rawType: validation.rawType,
+      symbol: sanitizeForLog(req.query.symbol),
+      ip: req.ip,
+    });
+    return res.status(400).json({
+      s: 'error',
+      error: 'Invalid or missing symbol parameter',
+      errmsg: 'Invalid or missing symbol parameter',
+      requestId,
+    });
+  }
+
+  const pair = resolvePairFromSymbol(validation.symbol);
   if (!pair) {
-    return res.status(404).json({ s: 'error', errmsg: 'Unknown symbol' });
+    return res.status(404).json({
+      s: 'error',
+      error: 'Unknown symbol',
+      errmsg: 'Unknown symbol',
+      requestId,
+    });
   }
 
   const baseAsset = db.assets.get(pair.baseCurrency) || Array.from(db.assets.values()).find(a => a.symbol === pair.baseCurrency);
@@ -339,14 +417,39 @@ tradingRouter.get('/symbols', (req, res) => {
 
 // TradingView UDF History
 tradingRouter.get('/history', (req, res) => {
+  const requestId = getRequestId(req);
   try {
-    const symbol = (req.query.symbol as string) || 'BTC-IDR';
-    const pair = resolvePairFromSymbol(symbol);
-    if (!pair) {
-      return res.json({ s: 'no_data' });
+    const validation = validateSymbolQuery(req.query.symbol);
+    if (!validation.ok) {
+      console.warn('[DIMONEX Trading] Invalid or missing symbol on /history', {
+        requestId,
+        route: '/api/trading/history',
+        reason: validation.reason,
+        rawType: validation.rawType,
+        symbol: sanitizeForLog(req.query.symbol),
+        ip: req.ip,
+      });
+      return res.status(400).json({
+        s: 'error',
+        error: 'Invalid or missing symbol parameter',
+        errmsg: 'Invalid or missing symbol parameter',
+        requestId,
+      });
     }
 
-    const resolution = (req.query.resolution as string) || '15';
+    const pair = resolvePairFromSymbol(validation.symbol);
+    if (!pair) {
+      return res.status(404).json({
+        s: 'error',
+        error: 'Unknown symbol',
+        errmsg: 'Unknown symbol',
+        requestId,
+      });
+    }
+
+    const resolution = typeof req.query.resolution === 'string' && req.query.resolution.trim()
+      ? req.query.resolution.trim()
+      : '15';
     const rawFrom = req.query.from !== undefined ? Number(req.query.from) : undefined;
     const fromSec = rawFrom !== undefined && Number.isFinite(rawFrom) ? Math.trunc(rawFrom) : undefined;
     const rawTo = req.query.to !== undefined ? Number(req.query.to) : undefined;
@@ -370,7 +473,7 @@ tradingRouter.get('/history', (req, res) => {
       v: candles.map(c => c.volume)
     });
   } catch (err: any) {
-    res.status(500).json({ s: 'error', errmsg: err.message });
+    res.status(500).json({ s: 'error', errmsg: err.message, requestId });
   }
 });
 
@@ -473,6 +576,13 @@ tradingRouter.post('/order', requireAuth, spotOrderRateLimiter, async (req, res)
       cancelledOrders: result.cancelledOrders
     });
   } catch (err: any) {
+    if (err instanceof RedisUnavailableError) {
+      return res.status(503).json({
+        error: err.message,
+        code: err.code,
+        requestId: getRequestId(req),
+      });
+    }
     res.status(400).json({ error: err.message });
   }
 });

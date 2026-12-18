@@ -11,7 +11,7 @@ import crypto from 'crypto';
 import { requireAuth } from './auth.js';
 import { getSessionSigningKey } from '../auth/AuthService.js';
 import { db } from '../db/database.js';
-import { redisClient } from '../db/redisClient.js';
+import { redisClient, RedisUnavailableError } from '../db/redisClient.js';
 import { ApiKey } from '../db/types.js';
 
 export const apiKeyRouter = Router();
@@ -101,11 +101,21 @@ export const requireHmacAuth = async (req: Request, res: Response, next: NextFun
     return res.status(401).json({ error: 'Tanda tangan digital HMAC-SHA256 tidak cocok' });
   }
 
-  // Replay protection across the 30s validity window
+  // Replay protection across the 30s validity window (fail-closed when Redis is configured)
   const replayToken = nonce ? `nonce:${apiKey}:${nonce}` : `sig:${apiKey}:${timestamp}:${computedSig.slice(0, 24)}`;
-  const replayOk = await redisClient.acquireIdempotencyLock(`hmac:${replayToken}`, 35_000);
-  if (!replayOk) {
-    return res.status(409).json({ error: 'Permintaan duplikat/replay terdeteksi' });
+  try {
+    const replayOk = await redisClient.acquireIdempotencyLock(`hmac:${replayToken}`, 35_000);
+    if (!replayOk) {
+      return res.status(409).json({ error: 'Permintaan duplikat/replay terdeteksi' });
+    }
+  } catch (err: any) {
+    if (err instanceof RedisUnavailableError) {
+      return res.status(503).json({
+        error: 'Layanan proteksi replay HMAC sementara tidak tersedia, silakan coba lagi.',
+        code: 'REDIS_UNAVAILABLE',
+      });
+    }
+    throw err;
   }
 
   const user = db.users.get(foundKey.userId);

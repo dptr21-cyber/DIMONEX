@@ -6,7 +6,8 @@
  * Prometheus metrics, event-loop delay telemetry, system health checks, and Ledger Invariant verifier.
  */
 
-import { Router } from 'express';
+import crypto from 'node:crypto';
+import { Router, Request } from 'express';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { db } from '../db/database.js';
 import { LedgerService } from '../ledger/LedgerService.js';
@@ -16,8 +17,47 @@ import { postgresStore } from '../db/postgresStore.js';
 import { redisClient } from '../db/redisClient.js';
 import { marketWsService } from '../websocket/MarketDataWs.js';
 import { requireAdmin } from './auth.js';
+import {
+  extractTokenFromRequest,
+  getSessionSigningKey,
+  isTokenRevokedDistributed,
+  verifyStatelessToken,
+} from '../auth/tokenVerifier.js';
+import { fxConversionService } from '../services/external/FxConversionService.js';
 
 export const observabilityRouter = Router();
+
+let serverShuttingDown = false;
+export function markServerShuttingDown(value = true): void {
+  serverShuttingDown = value;
+}
+
+function expectedInternalHealthSecret(): string {
+  const configured = (process.env.INTERNAL_CORE_SECRET || '').trim();
+  if (configured.length >= 24) return configured;
+  return crypto.createHash('sha256').update(`dimonex-internal-bridge:${getSessionSigningKey()}`).digest('hex');
+}
+
+async function hasPrivilegedHealthAccess(req: Request): Promise<boolean> {
+  const internalHeader = typeof req.headers['x-internal-ipc-secret'] === 'string'
+    ? req.headers['x-internal-ipc-secret'].trim()
+    : '';
+  if (internalHeader) {
+    const expected = expectedInternalHealthSecret();
+    const gotBuf = Buffer.from(internalHeader, 'utf8');
+    const expBuf = Buffer.from(expected, 'utf8');
+    if (gotBuf.length === expBuf.length && crypto.timingSafeEqual(gotBuf, expBuf)) {
+      return true;
+    }
+  }
+  const token = extractTokenFromRequest(req);
+  if (!token) return false;
+  if (await isTokenRevokedDistributed(token)) return false;
+  const payload = verifyStatelessToken(token);
+  if (!payload) return false;
+  const role = String(payload.role || '').toUpperCase();
+  return role === 'ADMIN' || role === 'SUPERADMIN';
+}
 
 const loopHistogram = monitorEventLoopDelay({ resolution: 20 });
 loopHistogram.enable();
@@ -47,32 +87,137 @@ function getPerformanceSnapshot() {
   };
 }
 
-// Health Check Endpoint
-observabilityRouter.get('/health', (_req, res) => {
-  const invariantCheck = LedgerService.verifyGlobalInvariants();
+// Health Check Endpoint (summary by default; detailed telemetry for Admin or internal IPC)
+observabilityRouter.get('/health', async (req, res) => {
+  const includeDetails = await hasPrivilegedHealthAccess(req);
+  const [invariantCheck, redisPing, pgPing] = await Promise.all([
+    Promise.resolve(LedgerService.verifyGlobalInvariants()),
+    redisClient.pingHealth(1200),
+    postgresStore.pingHealth(1200),
+  ]);
   const perf = getPerformanceSnapshot();
   const wsStats = marketWsService.getConnectionStats();
-  const pgSummary = postgresStore.getHealthSummary();
+  const pgSummary = postgresStore.getHealthSummary(includeDetails);
+  const redisSummary = redisClient.getHealthSummary(includeDetails);
+  const fxRate = fxConversionService.getCurrentRate();
 
-  res.json({
-    status: invariantCheck.isConsistent ? 'HEALTHY' : 'DEGRADED',
+  const infraOk =
+    (!redisPing.configured || redisPing.ok) &&
+    (!pgPing.configured || pgPing.ok);
+  const isHealthy = !serverShuttingDown && invariantCheck.isConsistent && infraOk;
+
+  res.status(serverShuttingDown ? 503 : 200).json({
+    service: 'dimonex-exchange',
+    status: serverShuttingDown ? 'SHUTTING_DOWN' : isHealthy ? 'HEALTHY' : 'DEGRADED',
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor(process.uptime()),
     invariants: {
       isConsistent: invariantCheck.isConsistent,
-      errors: invariantCheck.errors
+      ...(includeDetails ? { errors: invariantCheck.errors } : { errorCount: invariantCheck.errors.length }),
     },
     engine: {
       pairsActive: Array.from(db.tradingPairs.values()).filter(p => p.isActive && !p.isHalted).length,
       openOrders: matchingEngine.getOpenOrderCount(),
-      totalTradesExecuted: db.trades.length
+      totalTradesExecuted: db.trades.length,
+    },
+    fx: {
+      rate: fxRate?.rate ?? null,
+      source: fxRate?.source ?? null,
+      freshnessStatus: fxRate?.freshnessStatus ?? null,
+      ageMs: fxRate?.ageMs ?? null,
+      lastSuccessfulUpdateAt: fxRate?.lastSuccessfulUpdateAt ?? null,
+      ...(includeDetails ? { providerDiagnostics: fxConversionService.getProviderDiagnostics() } : {}),
     },
     websocket: wsStats,
-    runtime: perf,
+    runtime: includeDetails
+      ? perf
+      : {
+          rssBytes: perf.rssBytes,
+          heapUsedBytes: perf.heapUsedBytes,
+          eventLoopUtilization: perf.eventLoopUtilization,
+        },
     infrastructure: {
-      postgres: pgSummary,
-      redis: redisClient.getHealthSummary()
-    }
+      postgres: {
+        ...pgSummary,
+        pingOk: pgPing.ok,
+        latencyMs: pgPing.latencyMs,
+        ...(includeDetails && pgPing.error ? { pingError: pgPing.error } : {}),
+      },
+      redis: {
+        ...redisSummary,
+        pingOk: redisPing.ok,
+        latencyMs: redisPing.latencyMs,
+        ...(includeDetails && redisPing.error ? { pingError: redisPing.error } : {}),
+      },
+    },
+  });
+});
+
+// Kubernetes / Load Balancer Readiness Probe (503 during shutdown or if configured DB/Redis down)
+observabilityRouter.get('/health/ready', async (_req, res) => {
+  if (serverShuttingDown) {
+    return res.status(503).json({
+      service: 'dimonex-exchange',
+      ready: false,
+      reason: 'SHUTTING_DOWN',
+      timestamp: new Date().toISOString(),
+    });
+  }
+  const [redisPing, pgPing] = await Promise.all([
+    redisClient.pingHealth(1200),
+    postgresStore.pingHealth(1200),
+  ]);
+  const redisReady = !redisPing.configured || redisPing.ok;
+  const pgReady = !pgPing.configured || pgPing.ok;
+  const ready = redisReady && pgReady;
+  res.status(ready ? 200 : 503).json({
+    service: 'dimonex-exchange',
+    ready,
+    timestamp: new Date().toISOString(),
+    dependencies: {
+      redis: { configured: redisPing.configured, ok: redisPing.ok, latencyMs: redisPing.latencyMs },
+      postgres: { configured: pgPing.configured, ok: pgPing.ok, latencyMs: pgPing.latencyMs },
+    },
+  });
+});
+
+// Active Redis Health Probe
+observabilityRouter.get('/health/redis', async (req, res) => {
+  const includeDetails = await hasPrivilegedHealthAccess(req);
+  const ping = await redisClient.pingHealth(1500);
+  const { configured: _c, mode: _m, latencyMs: _l, subscriberConnected: _s, ...summaryExtra } =
+    redisClient.getHealthSummary(includeDetails);
+  const httpStatus = !ping.configured || ping.ok ? 200 : 503;
+  res.status(httpStatus).json({
+    service: 'dimonex-exchange',
+    status: !ping.configured ? 'STANDALONE' : ping.ok ? 'HEALTHY' : 'UNAVAILABLE',
+    timestamp: new Date().toISOString(),
+    configured: ping.configured,
+    ok: ping.ok,
+    mode: ping.mode,
+    latencyMs: ping.latencyMs,
+    subscriberConnected: ping.subscriberConnected,
+    ...summaryExtra,
+    ...(includeDetails && ping.error ? { error: ping.error } : {}),
+  });
+});
+
+// Active PostgreSQL Health Probe
+observabilityRouter.get('/health/database', async (req, res) => {
+  const includeDetails = await hasPrivilegedHealthAccess(req);
+  const ping = await postgresStore.pingHealth(1500);
+  const { configured: _c, mode: _m, ...summaryExtra } = postgresStore.getHealthSummary(includeDetails);
+  const httpStatus = !ping.configured || ping.ok ? 200 : 503;
+  res.status(httpStatus).json({
+    service: 'dimonex-exchange',
+    status: !ping.configured ? 'JSON_FALLBACK' : ping.ok ? 'HEALTHY' : 'UNAVAILABLE',
+    timestamp: new Date().toISOString(),
+    configured: ping.configured,
+    ok: ping.ok,
+    mode: ping.mode,
+    latencyMs: ping.latencyMs,
+    ...summaryExtra,
+    ...(includeDetails && ping.error ? { error: ping.error } : {}),
   });
 });
 

@@ -35,12 +35,12 @@ import { volumeExecutionV2Router } from './routes/volumeExecutionV2.js';
 import { volumeExecutionV2Service } from './services/bots/VolumeExecutionV2Service.js';
 import { mmConsoleRouter } from './routes/mmConsole.js';
 import { futuresRouter } from './routes/futures.js';
-import { observabilityRouter } from './routes/observability.js';
+import { observabilityRouter, markServerShuttingDown } from './routes/observability.js';
 import { marketWsService } from './websocket/MarketDataWs.js';
 import { fxConversionService } from './services/external/FxConversionService.js';
 import { db } from './db/database.js';
 import { postgresStore } from './db/postgresStore.js';
-import { redisClient } from './db/redisClient.js';
+import { redisClient, RedisUnavailableError } from './db/redisClient.js';
 import { matchingEngine } from './engine/MatchingEngine.js';
 import { klineService } from './engine/KlineService.js';
 import { priceAggregatorService } from './services/external/PriceAggregatorService.js';
@@ -64,6 +64,7 @@ import { modularBotOrchestrator } from './services/modularBot/ModularBotOrchestr
 import { botWorkerManager } from './services/BotWorkerManager.js';
 import { portfolioRebalanceService } from './services/rebalance/PortfolioRebalanceService.js';
 import { createCorsMiddleware } from './middleware/cors.js';
+import { requestIdMiddleware } from './middleware/requestId.js';
 import { internalBridgeRouter } from './routes/internalBridge.js';
 import { mmV1Router } from './routes/mmV1.js';
 import { mmConsoleWsService } from './websocket/MmConsoleWs.js';
@@ -85,6 +86,7 @@ export async function startServer() {
   );
 
   app.use(createCorsMiddleware());
+  app.use(requestIdMiddleware);
 
   // Reject malformed percent-encoded URLs early (prevents URIError stacktrace spam from internet scanners like /%c0)
   app.use((req, res, next) => {
@@ -258,6 +260,14 @@ export async function startServer() {
     }
     if (res.headersSent) return next(err);
 
+    if (err instanceof RedisUnavailableError || err?.statusCode === 503) {
+      return res.status(503).json({
+        error: 'Layanan sementara tidak tersedia (Redis lock unavailable)',
+        code: 'REDIS_UNAVAILABLE',
+        status: 503,
+      });
+    }
+
     const status = Number(err?.status || err?.statusCode || 500);
     if (status >= 400 && status < 500) {
       return res.status(status).json({
@@ -340,6 +350,7 @@ export async function startServer() {
   const gracefulShutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    markServerShuttingDown(true);
     console.log(`[DIMONEX] Received ${signal}, stopping workers, flushing state, and shutting down cleanly...`);
     const forceExitTimer = setTimeout(() => process.exit(0), 8000);
     forceExitTimer.unref?.();

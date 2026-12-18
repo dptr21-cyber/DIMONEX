@@ -504,14 +504,13 @@ export class SmartHftLadderBotExecutor {
     // Purges any orphaned, unpersisted, or stale ladder rungs from this pair
     try {
       const book = matchingEngine.getOrderBook(bot.pairId);
-      const allBookOrders = [...book.bids, ...book.asks];
-      for (const ord of allBookOrders) {
-        if (
+      const matchedIds = book.findOrderIds(
+        ord =>
           ord.userId === botUser ||
-          (ord.clientOrderId && (ord.clientOrderId.startsWith('shft-') || ord.clientOrderId.includes(botIdSnippet)))
-        ) {
-          orderIdsToCancel.add(ord.id);
-        }
+          Boolean(ord.clientOrderId && (ord.clientOrderId.startsWith('shft-') || ord.clientOrderId.includes(botIdSnippet)))
+      );
+      for (const id of matchedIds) {
+        orderIdsToCancel.add(id);
       }
     } catch {}
 

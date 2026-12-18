@@ -86,7 +86,7 @@ export class BotWorkerManager {
     bot.logs.unshift(entry);
     if (bot.logs.length > 100) bot.logs.pop();
     bot.updatedAt = Date.now();
-    db.scheduleSave();
+    db.scheduleSave({ lowPriorityLog: type === 'INFO' || type === 'ORDER' });
     void mmReadModelPublisher.publishBotLog(bot.id, entry);
   }
 
@@ -690,12 +690,14 @@ export class BotWorkerManager {
       const book = matchingEngine.getOrderBook(bot.pairId);
       let refPriceUnits = BigInt(pair.lastPrice);
 
-      if (cfg.price_source === 'BEST_BID' && book.bids.length > 0) {
-        refPriceUnits = BigInt(book.bids[0].price);
-      } else if (cfg.price_source === 'BEST_ASK' && book.asks.length > 0) {
-        refPriceUnits = BigInt(book.asks[0].price);
-      } else if (cfg.price_source === 'MIDPOINT' && book.bids.length > 0 && book.asks.length > 0) {
-        refPriceUnits = (BigInt(book.bids[0].price) + BigInt(book.asks[0].price)) / 2n;
+      const bestBid = book.bestBidPrice;
+      const bestAsk = book.bestAskPrice;
+      if (cfg.price_source === 'BEST_BID' && bestBid !== null) {
+        refPriceUnits = bestBid;
+      } else if (cfg.price_source === 'BEST_ASK' && bestAsk !== null) {
+        refPriceUnits = bestAsk;
+      } else if (cfg.price_source === 'MIDPOINT' && bestBid !== null && bestAsk !== null) {
+        refPriceUnits = (bestBid + bestAsk) / 2n;
       }
 
       // Apply trailing percentage
@@ -940,13 +942,9 @@ export class BotWorkerManager {
         db.createOrGetAccount(cfg.volume_sell_account_id, pair.baseCurrency, '10000000000');
       }
 
-      // Check order book opposing side at targetPriceUnits
+      // Check order book opposing side at targetPriceUnits (zero allocation)
       const book = matchingEngine.getOrderBook(bot.pairId);
-      const opposingOrders = side === 'BUY' ? book.asks : book.bids;
-      const canMatchExisting = opposingOrders.some(o => {
-        const oPrice = BigInt(o.price);
-        return side === 'BUY' ? targetPriceUnits >= oPrice : targetPriceUnits <= oPrice;
-      });
+      const canMatchExisting = book.hasCrossableOrder(side, targetPriceUnits);
 
       // If no opposing orders exist at matching price, place opposing maker order first
       // to guarantee execution and continuous volume generation (wash-trading / MM volume cross):

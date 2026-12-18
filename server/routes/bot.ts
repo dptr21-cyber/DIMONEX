@@ -801,8 +801,10 @@ function startVolumeBotRunner(botId: string) {
 
       // Pre-seed opposing liquidity order from Treasury so order matches and completes volume turnover
       const book = matchingEngine.getOrderBook(currentPair.id);
-      const opposingSide = side === 'BUY' ? book.asks : book.bids;
-      const hasOpposing = opposingSide.some(o => o.userId !== currentBot.userId);
+      const hasOpposing = book.hasSideOrder(
+        side === 'BUY' ? 'SELL' : 'BUY',
+        o => o.userId !== currentBot.userId
+      );
 
       if (!hasOpposing) {
         matchingEngine.placeOrder({

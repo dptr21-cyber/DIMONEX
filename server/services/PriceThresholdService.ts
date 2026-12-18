@@ -262,6 +262,7 @@ class PriceThresholdService {
 
   public evaluateAll() {
     if (this.isTickRunning) return;
+    if (db.priceThresholdTriggers.size === 0) return;
     this.isTickRunning = true;
     try {
       const now = Date.now();

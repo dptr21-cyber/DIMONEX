@@ -9,6 +9,7 @@
  */
 
 import { Redis } from 'ioredis';
+import { performance } from 'node:perf_hooks';
 
 interface MemoryCacheEntry {
   value: string;
@@ -20,17 +21,73 @@ interface MemoryRateEntry {
   resetAt: number;
 }
 
+export class RedisUnavailableError extends Error {
+  public readonly statusCode = 503;
+  public readonly code = 'REDIS_UNAVAILABLE';
+
+  constructor(
+    message = 'Layanan sinkronisasi & kunci idempotensi (Redis) sedang tidak tersedia. Silakan coba lagi sebentar.'
+  ) {
+    super(message);
+    this.name = 'RedisUnavailableError';
+  }
+}
+
+export function computeRedisRetryDelay(
+  times: number,
+  lastError?: string | null,
+  jitterFactor?: number
+): number {
+  const attempt = Math.max(1, Math.trunc(times));
+  const isDnsError = Boolean(lastError && /ENOTFOUND|EAI_AGAIN/i.test(lastError));
+  const baseMs = isDnsError
+    ? Math.min(60_000, 5000 * Math.pow(2, Math.min(attempt - 1, 4)))
+    : Math.min(30_000, 500 * Math.pow(2, Math.min(attempt - 1, 6)));
+  const randomRatio =
+    typeof jitterFactor === 'number' && Number.isFinite(jitterFactor)
+      ? Math.max(0, Math.min(1, jitterFactor))
+      : Math.random();
+  // +/-25% jitter prevents thundering herd across PM2 workers on reconnect
+  const multiplier = 0.75 + randomRatio * 0.5;
+  return Math.max(250, Math.round(baseMs * multiplier));
+}
+
+export interface RedisPingResult {
+  configured: boolean;
+  ok: boolean;
+  mode: string;
+  latencyMs: number | null;
+  subscriberConnected: boolean;
+  error?: string;
+}
+
 class RedisCacheManager {
   private client: Redis | null = null;
   private enabled = false;
   private connected = false;
+  private subscriberConnected = false;
   private lastError: string | null = null;
   private lastSubscriberError: string | null = null;
+  private lastErrorLoggedAt = 0;
+  private lastSubErrorLoggedAt = 0;
+
+  private reconnectCount = 0;
+  private subscriberReconnectCount = 0;
+  private retryAttempt = 0;
+  private lastConnectedAt: number | null = null;
+  private lastDisconnectedAt: number | null = null;
+  private lastPingLatencyMs: number | null = null;
+  private lastPingAt: number | null = null;
 
   private memCache: Map<string, MemoryCacheEntry> = new Map();
   private memRateLimits: Map<string, MemoryRateEntry> = new Map();
   private memIdempLocks: Map<string, number> = new Map();
+  private inFlightCacheLoads: Map<string, Promise<unknown>> = new Map();
   private cleanupTimer: NodeJS.Timeout | null = null;
+
+  // Dedicated Redis Pub/Sub support for Core -> MM API real-time streaming
+  private subscriber: Redis | null = null;
+  private pubsubHandlers: Map<string, Set<(message: string) => void>> = new Map();
 
   constructor() {
     this.initClient();
@@ -50,13 +107,14 @@ class RedisCacheManager {
     this.enabled = true;
     const commonOpts = {
       maxRetriesPerRequest: 1,
-      connectTimeout: 3000,
+      connectTimeout: 3500,
+      keepAlive: 10_000,
+      noDelay: true,
       enableReadyCheck: true,
+      enableAutoPipelining: true,
       retryStrategy: (times: number) => {
-        if (this.lastError && /ENOTFOUND|EAI_AGAIN/i.test(this.lastError)) {
-          return Math.min(times * 5000, 60_000);
-        }
-        return Math.min(times * 500, 15_000);
+        this.retryAttempt = times;
+        return computeRedisRetryDelay(times, this.lastError);
       },
     };
 
@@ -76,22 +134,45 @@ class RedisCacheManager {
       this.client.on('ready', () => {
         this.connected = true;
         this.lastError = null;
+        this.retryAttempt = 0;
+        this.lastConnectedAt = Date.now();
         console.log('[DIMONEX Redis] Terhubung & siap (cache + rate-limit + idempotency aktif).');
         if (this.pubsubHandlers.size > 0) {
           this.ensureSubscriber();
         }
       });
 
+      this.client.on('reconnecting', () => {
+        this.reconnectCount += 1;
+      });
+
       this.client.on('close', () => {
+        if (this.connected) {
+          this.lastDisconnectedAt = Date.now();
+        }
+        this.connected = false;
+      });
+
+      this.client.on('end', () => {
+        if (this.connected) {
+          this.lastDisconnectedAt = Date.now();
+        }
         this.connected = false;
       });
 
       this.client.on('error', (err: Error) => {
+        if (this.connected) {
+          this.lastDisconnectedAt = Date.now();
+        }
         this.connected = false;
         const msg = err?.message || 'Redis connection unavailable';
-        if (this.lastError !== msg) {
+        const now = Date.now();
+        if (this.lastError !== msg || now - this.lastErrorLoggedAt >= 30_000) {
           this.lastError = msg;
-          console.log('[DIMONEX Redis] Mode fallback memori aktif (Redis tidak terjangkau:', msg + ')');
+          this.lastErrorLoggedAt = now;
+          console.warn('[DIMONEX Redis] Koneksi terganggu:', msg);
+        } else {
+          this.lastError = msg;
         }
       });
     } catch (err: any) {
@@ -129,12 +210,95 @@ class RedisCacheManager {
     return this.connected && Boolean(this.client);
   }
 
-  public getHealthSummary() {
-    return {
-      mode: this.isConnected() ? 'redis' : this.enabled ? 'redis-reconnecting-fallback' : 'memory-fallback',
+  public isSubscriberConnected(): boolean {
+    return this.subscriberConnected && Boolean(this.subscriber);
+  }
+
+  public getHealthSummary(includeDetails = false) {
+    const mode = this.isConnected()
+      ? 'redis'
+      : this.enabled
+        ? 'redis-reconnecting-degraded'
+        : 'memory-standalone';
+    const base = {
+      mode,
       configured: this.enabled,
       connected: this.isConnected(),
+      subscriberConnected: this.isSubscriberConnected(),
+      latencyMs: this.lastPingLatencyMs,
     };
+    if (!includeDetails) {
+      return base;
+    }
+    return {
+      ...base,
+      reconnectCount: this.reconnectCount,
+      subscriberReconnectCount: this.subscriberReconnectCount,
+      retryAttempt: this.retryAttempt,
+      lastConnectedAt: this.lastConnectedAt,
+      lastDisconnectedAt: this.lastDisconnectedAt,
+      lastPingAt: this.lastPingAt,
+      lastError: this.lastError,
+      lastSubscriberError: this.lastSubscriberError,
+      pubsubChannelsCount: this.pubsubHandlers.size,
+      memCacheEntries: this.memCache.size,
+    };
+  }
+
+  public async pingHealth(timeoutMs = 1500): Promise<RedisPingResult> {
+    if (!this.enabled) {
+      return {
+        configured: false,
+        ok: true,
+        mode: 'memory-standalone',
+        latencyMs: null,
+        subscriberConnected: false,
+      };
+    }
+    if (!this.client || !this.connected) {
+      return {
+        configured: true,
+        ok: false,
+        mode: 'redis-reconnecting-degraded',
+        latencyMs: null,
+        subscriberConnected: this.subscriberConnected,
+        error: this.lastError || 'Redis client not ready',
+      };
+    }
+
+    const startNs = performance.now();
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      const pong = await Promise.race<string>([
+        this.client.ping(),
+        new Promise<string>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Redis PING timeout after ${timeoutMs}ms`)), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      const latencyMs = Number((performance.now() - startNs).toFixed(2));
+      this.lastPingLatencyMs = latencyMs;
+      this.lastPingAt = Date.now();
+      return {
+        configured: true,
+        ok: pong === 'PONG',
+        mode: 'redis',
+        latencyMs,
+        subscriberConnected: this.subscriberConnected,
+      };
+    } catch (err: any) {
+      const latencyMs = Number((performance.now() - startNs).toFixed(2));
+      return {
+        configured: true,
+        ok: false,
+        mode: 'redis-ping-failed',
+        latencyMs,
+        subscriberConnected: this.subscriberConnected,
+        error: err?.message || 'Redis PING error',
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   public async cacheGetJson<T>(key: string): Promise<T | null> {
@@ -145,7 +309,7 @@ class RedisCacheManager {
         if (!raw) return null;
         return JSON.parse(raw) as T;
       } catch {
-        // Fallback to local cache check
+        // Fallback to local L1 cache check on transient read failure
       }
     }
     const local = this.memCache.get(key);
@@ -159,6 +323,35 @@ class RedisCacheManager {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Single-flight read-through JSON cache helper preventing cache-stampede under concurrent misses.
+   */
+  public async cacheGetOrLoadJson<T>(
+    key: string,
+    ttlMs: number,
+    loader: () => Promise<T>
+  ): Promise<T> {
+    const cached = await this.cacheGetJson<T>(key);
+    if (cached !== null) {
+      return cached;
+    }
+    const existingFlight = this.inFlightCacheLoads.get(key) as Promise<T> | undefined;
+    if (existingFlight) {
+      return existingFlight;
+    }
+    const loadPromise = (async () => {
+      const value = await loader();
+      await this.cacheSetJson(key, value, ttlMs);
+      return value;
+    })().finally(() => {
+      if (this.inFlightCacheLoads.get(key) === loadPromise) {
+        this.inFlightCacheLoads.delete(key);
+      }
+    });
+    this.inFlightCacheLoads.set(key, loadPromise);
+    return loadPromise;
   }
 
   public async cacheSetJson(key: string, value: unknown, ttlMs: number): Promise<void> {
@@ -227,7 +420,7 @@ class RedisCacheManager {
           resetMs: Math.max(0, ttl),
         };
       } catch {
-        // Fallback to local limiter on transient Redis error
+        // Fallback to local limiter on transient Redis error (never block read traffic for rate-limit read glitches)
       }
     }
 
@@ -245,16 +438,39 @@ class RedisCacheManager {
   }
 
   /**
-   * Distributed NX idempotency lock to guarantee duplicate order submissions cannot double-execute.
+   * Distributed NX idempotency lock to guarantee duplicate financial submissions cannot double-execute.
+   *
+   * FAIL-CLOSED SAFETY:
+   * - When Redis IS configured (`this.enabled === true`) and `failClosedWhenConfigured` is true (default),
+   *   refuse to fall back to single-node memory if Redis is unreachable or command fails -> throws RedisUnavailableError (HTTP 503).
+   * - When Redis is NOT configured (`this.enabled === false`, standalone dev/sandbox), safely uses in-memory locks.
    */
-  public async acquireIdempotencyLock(key: string, ttlMs = 15_000): Promise<boolean> {
+  public async acquireIdempotencyLock(
+    key: string,
+    ttlMs = 15_000,
+    opts?: { failClosedWhenConfigured?: boolean }
+  ): Promise<boolean> {
     const safeTtl = Math.max(1000, ttlMs);
-    if (this.client && this.connected) {
-      try {
-        const res = await this.client.set(`idemp:${key}`, '1', 'PX', safeTtl, 'NX');
-        return res === 'OK';
-      } catch {
-        // Fallback to local map
+    const failClosed = opts?.failClosedWhenConfigured !== false;
+
+    if (this.enabled) {
+      if (!this.client || !this.connected) {
+        if (failClosed) {
+          throw new RedisUnavailableError(
+            `Redis idempotency lock unavailable (${this.lastError || 'disconnected'})`
+          );
+        }
+      } else {
+        try {
+          const res = await this.client.set(`idemp:${key}`, '1', 'PX', safeTtl, 'NX');
+          return res === 'OK';
+        } catch (err: any) {
+          if (failClosed) {
+            throw new RedisUnavailableError(
+              `Redis idempotency lock error (${err?.message || 'command failed'})`
+            );
+          }
+        }
       }
     }
 
@@ -293,23 +509,33 @@ class RedisCacheManager {
     return false;
   }
 
-  // Dedicated Redis Pub/Sub support for Core -> MM API real-time streaming
-  private subscriber: Redis | null = null;
-  private pubsubHandlers: Map<string, Set<(message: string) => void>> = new Map();
-
   private ensureSubscriber(): Redis | null {
     // Only spin up a dedicated Pub/Sub connection once primary Redis is verified ready.
-    // When Redis is unreachable (e.g. ENOTFOUND in standalone preview), in-process fallback handles Pub/Sub cleanly.
+    // When Redis is unreachable (e.g. standalone preview without Redis), in-process fallback handles Pub/Sub cleanly.
     if (!this.client || !this.enabled || !this.connected) return null;
     if (this.subscriber) return this.subscriber;
     try {
       this.subscriber = this.client.duplicate();
       this.subscriber.on('error', (err: Error) => {
+        this.subscriberConnected = false;
         const msg = err?.message || 'Redis PubSub unavailable';
-        if (this.lastSubscriberError !== msg) {
+        const now = Date.now();
+        if (this.lastSubscriberError !== msg || now - this.lastSubErrorLoggedAt >= 30_000) {
           this.lastSubscriberError = msg;
-          console.log('[DIMONEX Redis PubSub] Subscriber fallback aktif:', msg);
+          this.lastSubErrorLoggedAt = now;
+          console.warn('[DIMONEX Redis PubSub] Gangguan subscriber:', msg);
+        } else {
+          this.lastSubscriberError = msg;
         }
+      });
+      this.subscriber.on('close', () => {
+        this.subscriberConnected = false;
+      });
+      this.subscriber.on('end', () => {
+        this.subscriberConnected = false;
+      });
+      this.subscriber.on('reconnecting', () => {
+        this.subscriberReconnectCount += 1;
       });
       this.subscriber.on('message', (channel: string, message: string) => {
         const handlers = this.pubsubHandlers.get(channel);
@@ -321,6 +547,7 @@ class RedisCacheManager {
         }
       });
       this.subscriber.on('ready', () => {
+        this.subscriberConnected = true;
         this.lastSubscriberError = null;
         if (!this.subscriber) return;
         for (const ch of this.pubsubHandlers.keys()) {
@@ -328,14 +555,19 @@ class RedisCacheManager {
         }
       });
     } catch {
+      this.subscriberConnected = false;
       this.subscriber = null;
     }
     return this.subscriber;
   }
 
   public async publish(channel: string, payload: unknown): Promise<void> {
+    const hasLocal = (this.pubsubHandlers.get(channel)?.size || 0) > 0;
+    const shouldPublishRedis = Boolean(this.client && this.connected);
+    if (!hasLocal && !shouldPublishRedis) return;
+
     const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
-    // Always notify local in-process subscribers when Redis is not connected (single-process / preview mode)
+    // Notify local in-process subscribers when Redis is not connected (single-process / preview mode)
     const localHandlers = this.pubsubHandlers.get(channel);
     if (localHandlers && (!this.client || !this.connected)) {
       for (const fn of localHandlers) {
@@ -383,6 +615,7 @@ class RedisCacheManager {
       clearInterval(this.cleanupTimer);
       this.cleanupTimer = null;
     }
+    this.inFlightCacheLoads.clear();
     if (this.subscriber) {
       try {
         await this.subscriber.quit();
@@ -390,6 +623,7 @@ class RedisCacheManager {
         try { this.subscriber.disconnect(); } catch {}
       }
       this.subscriber = null;
+      this.subscriberConnected = false;
     }
     this.pubsubHandlers.clear();
     if (this.client) {

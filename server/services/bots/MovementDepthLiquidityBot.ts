@@ -271,10 +271,9 @@ export class MovementDepthLiquidityBotExecutor {
 
     const book = matchingEngine.getOrderBook(bot.pairId);
     const botPrefix = `bot-mv-${bot.id.slice(4, 10)}`;
-    const currentLiveBotOrders = [...book.bids, ...book.asks].filter(
-      o => (o.clientOrderId && o.clientOrderId.startsWith(botPrefix)) || (cfg?.activeOrderIds && cfg.activeOrderIds.includes(o.id))
+    const hasLiveOrders = book.hasBookOrder(
+      o => Boolean((o.clientOrderId && o.clientOrderId.startsWith(botPrefix)) || (cfg?.activeOrderIds && cfg.activeOrderIds.includes(o.id)))
     );
-    const hasLiveOrders = currentLiveBotOrders.length > 0;
 
     const lastTarget = (cfg as any).lastTargetPrice || 0;
     const thresholdBps = Math.max(1, cfg.movement_threshold_bps ?? cfg.minimum_price_change_bps ?? 10);
@@ -615,9 +614,9 @@ export class MovementDepthLiquidityBotExecutor {
     const book = matchingEngine.getOrderBook(bot.pairId);
     const botPrefix = `bot-mv-${bot.id.slice(4, 10)}`;
 
-    const liveBookOrderIds = [...book.bids, ...book.asks]
-      .filter(o => (o.clientOrderId && o.clientOrderId.startsWith(botPrefix)) || (cfg?.activeOrderIds && cfg.activeOrderIds.includes(o.id)))
-      .map(o => o.id);
+    const liveBookOrderIds = book.findOrderIds(
+      o => Boolean((o.clientOrderId && o.clientOrderId.startsWith(botPrefix)) || (cfg?.activeOrderIds && cfg.activeOrderIds.includes(o.id)))
+    );
 
     const idsToCancel = [...(cfg?.activeOrderIds || []), ...bot.deployedOrderIds, ...liveBookOrderIds];
     const uniqueIds = Array.from(new Set(idsToCancel));

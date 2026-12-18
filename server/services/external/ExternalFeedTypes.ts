@@ -98,6 +98,8 @@ export type FxRateSource =
   | 'LIVE_API'
   | 'SYSTEM_DEFAULT';
 
+export type FxFreshnessStatus = 'LIVE' | 'AGING' | 'STALE';
+
 export interface FxRateRecord {
   rate: number;                     // IDR per 1 USDT (e.g. 16350.00)
   source: FxRateSource;
@@ -106,6 +108,9 @@ export interface FxRateRecord {
   validUntil: number;               // Epoch ms until this rate is considered valid
   isStale: boolean;
   notes?: string;
+  ageMs?: number;
+  freshnessStatus?: FxFreshnessStatus;
+  lastSuccessfulUpdateAt?: number;
 }
 
 export interface FxRateAuditEntry {

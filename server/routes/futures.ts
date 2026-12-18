@@ -10,7 +10,7 @@ import { Router } from 'express';
 import { requireAuth } from './auth.js';
 import { futuresEngine } from '../services/FuturesEngine.js';
 import { db } from '../db/database.js';
-import { redisClient } from '../db/redisClient.js';
+import { redisClient, RedisUnavailableError } from '../db/redisClient.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 
 export const futuresRouter = Router();
@@ -102,6 +102,9 @@ futuresRouter.post('/order', requireAuth, futuresOrderRateLimiter, async (req, r
       ...state,
     });
   } catch (err: any) {
+    if (err instanceof RedisUnavailableError) {
+      return res.status(503).json({ error: err.message, code: err.code });
+    }
     res.status(400).json({ error: err?.message || 'Gagal menempatkan order Futures.' });
   }
 });
@@ -141,6 +144,9 @@ futuresRouter.post('/position/:positionId/close', requireAuth, futuresOrderRateL
       ...state,
     });
   } catch (err: any) {
+    if (err instanceof RedisUnavailableError) {
+      return res.status(503).json({ error: err.message, code: err.code });
+    }
     res.status(400).json({ error: err?.message || 'Gagal menutup posisi Futures.' });
   }
 });

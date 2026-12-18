@@ -1163,11 +1163,7 @@ export class CopyTradingService {
     // Ensure counterparty order exists on the book if order book side is thin,
     // using real MM/Admin liquidity only if requested market order has no book depth
     const book = matchingEngine.getOrderBook(pair.id);
-    const neededCounterSide = payload.side === 'BUY' ? book.asks : book.bids;
-    const totalDepthQty = neededCounterSide.reduce(
-      (sum, o) => sum + (BigInt(o.quantity) - BigInt(o.filledQuantity)),
-      0n
-    );
+    const totalDepthQty = book.getSideRemainingDepth(payload.side === 'BUY' ? 'SELL' : 'BUY');
 
     if (totalDepthQty < qtyUnits) {
       // Place genuine counterparty limit order from Admin liquidity account so MatchingEngine fills canonically

@@ -24,6 +24,8 @@ class MmReadModelPublisher {
   private lastBotsCount = -1;
   private lastRiskHash = '';
   private lastFxTimestamp = 0;
+  private lastSlowSyncAt = 0;
+  private lastPairsWriteAt = 0;
 
   public start(): void {
     if (this.timer) return;
@@ -87,15 +89,19 @@ class MmReadModelPublisher {
 
   private async publishTick(): Promise<void> {
     if (this.isPublishing) return;
+    // Skip read-model Redis projections completely when Redis is disabled/disconnected
+    // (local fallback HTTP callers hit Core /api/mm directly without reading Redis projections).
+    if (!redisClient.isConnected()) return;
     this.isPublishing = true;
     try {
-      // 1. Telemetry read model + Pub/Sub stream (standard 60s ALL window + 30s/120s on demand)
+      const now = Date.now();
+      // 1. Telemetry read model + Pub/Sub stream (standard 60s ALL window)
       const telemetry60 = engineTelemetry.getTelemetry(60, 'ALL');
       await Promise.all([
         redisClient.cacheSetJson(MM_REDIS_KEYS.telemetry(60, 'ALL'), telemetry60, 10_000),
         redisClient.publish(MM_PUBSUB_CHANNELS.telemetry, {
           type: 'telemetry',
-          ts: Date.now(),
+          ts: now,
           windowSec: 60,
           pairId: 'ALL',
           data: telemetry60,
@@ -114,84 +120,93 @@ class MmReadModelPublisher {
         await redisClient.cacheSetJson(MM_REDIS_KEYS.risk, db.riskControls, 15_000);
         await redisClient.publish(MM_PUBSUB_CHANNELS.risk, {
           type: 'risk_controls',
-          ts: Date.now(),
+          ts: now,
           data: db.riskControls,
         });
       }
 
-      // 4. FX rate + External feeds + Thresholds + Pairs summary
+      // 4. FX rate (publish event immediately on change; refresh Redis cache every 5s or on change)
       const fxRate = fxConversionService.getCurrentRate();
-      const fxStatusPayload = {
-        effectiveRateIdr: fxRate.rate,
-        source: fxRate.source,
-        status: fxRate.isStale ? 'STALE' : 'ACTIVE',
-        isStale: fxRate.isStale,
-        updatedAt: fxRate.updatedAt,
-        validUntil: fxRate.validUntil,
-        updatedBy: fxRate.updatedBy,
-        notes: fxRate.notes,
-        currentRate: fxRate,
-        config: fxConversionService.getConfig(),
-        providerDiagnostics: fxConversionService.getProviderDiagnostics(),
-        history: fxConversionService.getAuditHistory(),
-      };
-      if (fxRate && fxRate.updatedAt !== this.lastFxTimestamp) {
-        this.lastFxTimestamp = fxRate.updatedAt;
-        await redisClient.publish(MM_PUBSUB_CHANNELS.fx, {
-          type: 'fx_rate',
-          ts: Date.now(),
-          rateRecord: fxRate,
-          status: fxStatusPayload,
-        });
+      const fxChanged = Boolean(fxRate && fxRate.updatedAt !== this.lastFxTimestamp);
+      if (fxChanged || now - this.lastSlowSyncAt >= 5_000) {
+        this.lastSlowSyncAt = now;
+        const fxStatusPayload = {
+          effectiveRateIdr: fxRate.rate,
+          source: fxRate.source,
+          status: fxRate.isStale ? 'STALE' : 'ACTIVE',
+          isStale: fxRate.isStale,
+          updatedAt: fxRate.updatedAt,
+          validUntil: fxRate.validUntil,
+          updatedBy: fxRate.updatedBy,
+          notes: fxRate.notes,
+          currentRate: fxRate,
+          config: fxConversionService.getConfig(),
+          providerDiagnostics: fxConversionService.getProviderDiagnostics(),
+          history: fxConversionService.getAuditHistory(),
+        };
+        if (fxChanged) {
+          this.lastFxTimestamp = fxRate.updatedAt;
+          await redisClient.publish(MM_PUBSUB_CHANNELS.fx, {
+            type: 'fx_rate',
+            ts: now,
+            rateRecord: fxRate,
+            status: fxStatusPayload,
+          });
+        }
+        await redisClient.cacheSetJson(
+          MM_REDIS_KEYS.fx,
+          { rateRecord: fxRate, status: fxStatusPayload, updatedAt: now },
+          15_000
+        );
+
+        const providersStatus = priceAggregatorService.getProvidersStatus();
+        const whitelistItems = Array.from(db.externalWsWhitelist.values())
+          .filter((entry) => entry.enabled)
+          .map((entry) => {
+            const snap = priceAggregatorService.getSymbolSnapshot(entry.symbol, 'AGGREGATED');
+            return {
+              ...entry,
+              binancePrice: snap.binancePrice,
+              bybitPrice: snap.bybitPrice,
+              binanceFresh: snap.binanceFresh,
+              bybitFresh: snap.bybitFresh,
+            };
+          });
+
+        await redisClient.cacheSetJson(
+          MM_REDIS_KEYS.externalFeeds,
+          {
+            ...providersStatus,
+            items: whitelistItems,
+            binanceStatus: priceAggregatorService.binance.getConnectionStatus(),
+            bybitStatus: priceAggregatorService.bybit.getConnectionStatus(),
+            whitelist: Array.from(db.externalWsWhitelist.values()),
+            updatedAt: now,
+          },
+          15_000
+        );
       }
-      await redisClient.cacheSetJson(
-        MM_REDIS_KEYS.fx,
-        { rateRecord: fxRate, status: fxStatusPayload, updatedAt: Date.now() },
-        15_000
-      );
 
-      const providersStatus = priceAggregatorService.getProvidersStatus();
-      const whitelistItems = Array.from(db.externalWsWhitelist.values())
-        .filter((entry) => entry.enabled)
-        .map((entry) => {
-          const snap = priceAggregatorService.getSymbolSnapshot(entry.symbol, 'AGGREGATED');
-          return {
-            ...entry,
-            binancePrice: snap.binancePrice,
-            bybitPrice: snap.bybitPrice,
-            binanceFresh: snap.binanceFresh,
-            bybitFresh: snap.bybitFresh,
-          };
-        });
-
-      await redisClient.cacheSetJson(
-        MM_REDIS_KEYS.externalFeeds,
-        {
-          ...providersStatus,
-          items: whitelistItems,
-          binanceStatus: priceAggregatorService.binance.getConnectionStatus(),
-          bybitStatus: priceAggregatorService.bybit.getConnectionStatus(),
-          whitelist: Array.from(db.externalWsWhitelist.values()),
-          updatedAt: Date.now(),
-        },
-        10_000
-      );
-
-      await redisClient.cacheSetJson(
-        MM_REDIS_KEYS.thresholds,
-        {
-          triggers: priceThresholdService.listTriggers(),
-          events: priceThresholdService.listEvents(undefined, 80),
-          updatedAt: Date.now(),
-        },
-        10_000
-      );
-
-      await redisClient.cacheSetJson(
-        MM_REDIS_KEYS.pairs,
-        Array.from(db.tradingPairs.values()),
-        10_000
-      );
+      // 5. Thresholds + Pairs summary refreshed every 3s (10s TTL) instead of every 1s
+      if (now - this.lastPairsWriteAt >= 3_000) {
+        this.lastPairsWriteAt = now;
+        await Promise.all([
+          redisClient.cacheSetJson(
+            MM_REDIS_KEYS.thresholds,
+            {
+              triggers: priceThresholdService.listTriggers(),
+              events: priceThresholdService.listEvents(undefined, 80),
+              updatedAt: now,
+            },
+            15_000
+          ),
+          redisClient.cacheSetJson(
+            MM_REDIS_KEYS.pairs,
+            Array.from(db.tradingPairs.values()),
+            15_000
+          ),
+        ]);
+      }
     } catch (err: any) {
       console.warn('[DIMONEX Core] MmReadModelPublisher tick warning:', err?.message || err);
     } finally {

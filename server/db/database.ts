@@ -302,6 +302,7 @@ class DatabaseStore {
   fxSettings?: PersistedExchangeState['fxSettings'];
   
   private saveTimer: NodeJS.Timeout | null = null;
+  private saveTimerIsLowPriority = false;
   private isSaving = false;
   private isDirty = false;
   private isHydrating = false;
@@ -1520,17 +1521,29 @@ class DatabaseStore {
     return { createdCount };
   }
 
-  public scheduleSave() {
+  public scheduleSave(opts?: { lowPriorityLog?: boolean }) {
     this.isDirty = true;
+    const isLowPriority = Boolean(opts?.lowPriorityLog);
     if (process.env.VERCEL === '1') {
       this.saveToDisk();
       return;
     }
-    if (this.saveTimer) return;
+    if (this.saveTimer) {
+      // Never let a pending 60s log timer delay a critical financial/order save
+      if (this.saveTimerIsLowPriority && !isLowPriority) {
+        clearTimeout(this.saveTimer);
+        this.saveTimer = null;
+      } else {
+        return;
+      }
+    }
+    const delayMs = isLowPriority ? 60_000 : (postgresStore.isReady() ? 15_000 : 25_000);
+    this.saveTimerIsLowPriority = isLowPriority;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
+      this.saveTimerIsLowPriority = false;
       void this.saveToDiskAsync();
-    }, postgresStore.isReady() ? 15_000 : 25_000);
+    }, delayMs);
     if (typeof this.saveTimer.unref === 'function') {
       this.saveTimer.unref();
     }
@@ -1540,6 +1553,7 @@ class DatabaseStore {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
+      this.saveTimerIsLowPriority = false;
     }
     const now = Date.now();
     if (now - this.lastFlushedAt < 1500) {

@@ -11,7 +11,7 @@ import { Router } from 'express';
 import crypto from 'crypto';
 import { requireAuth } from './auth.js';
 import { db } from '../db/database.js';
-import { redisClient } from '../db/redisClient.js';
+import { redisClient, RedisUnavailableError } from '../db/redisClient.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { LedgerService } from '../ledger/LedgerService.js';
@@ -278,6 +278,9 @@ walletRouter.post('/idr/withdraw', requireAuth, withdrawRateLimiter, async (req,
       transaction: fiatTx
     });
   } catch (err: any) {
+    if (err instanceof RedisUnavailableError) {
+      return res.status(503).json({ error: err.message, code: err.code });
+    }
     res.status(400).json({ error: err.message });
   }
 });
@@ -657,6 +660,9 @@ walletRouter.post('/crypto/withdraw', requireAuth, withdrawRateLimiter, async (r
       transaction: cryptoTx
     });
   } catch (err: any) {
+    if (err instanceof RedisUnavailableError) {
+      return res.status(503).json({ error: err.message, code: err.code });
+    }
     res.status(400).json({ error: err.message });
   }
 });

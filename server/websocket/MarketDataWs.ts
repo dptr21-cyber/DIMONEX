@@ -258,6 +258,9 @@ export class MarketDataWebSocketService {
     this.depthInterval.unref?.();
   }
 
+  private pendingDepthPairs: Set<string> = new Set();
+  private depthFlushScheduled = false;
+
   public shutdown(): void {
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
@@ -267,6 +270,18 @@ export class MarketDataWebSocketService {
       clearInterval(this.depthInterval);
       this.depthInterval = null;
     }
+    this.pendingDepthPairs.clear();
+    this.depthFlushScheduled = false;
+  }
+
+  private hasActiveChannelSubscribers(channel: string): boolean {
+    if (this.clients.size === 0) return false;
+    for (const client of this.clients) {
+      if (client.channels.has(channel) && client.ws.readyState === WebSocket.OPEN) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private broadcastPeriodicDepth() {
@@ -299,20 +314,38 @@ export class MarketDataWebSocketService {
 
   broadcastDepth(pairId: string) {
     if (this.clients.size === 0) return;
-    const book = matchingEngine.getOrderBook(pairId);
-    this.lastBroadcastDepthSeq.set(pairId, book.eventSequence);
-    const depth = book.getDepth(60);
-    const delta = book.consumeDepthDeltas();
-    this.broadcast(`depth:${pairId}`, { type: 'depth', pairId, seq: book.eventSequence, delta, data: depth });
+    if (!this.hasActiveChannelSubscribers(`depth:${pairId}`)) return;
+    this.pendingDepthPairs.add(pairId);
+    if (this.depthFlushScheduled) return;
+    this.depthFlushScheduled = true;
+    queueMicrotask(() => {
+      this.depthFlushScheduled = false;
+      if (this.clients.size === 0 || this.pendingDepthPairs.size === 0) {
+        this.pendingDepthPairs.clear();
+        return;
+      }
+      const pairs = Array.from(this.pendingDepthPairs);
+      this.pendingDepthPairs.clear();
+      for (const pid of pairs) {
+        const channel = `depth:${pid}`;
+        if (!this.hasActiveChannelSubscribers(channel)) continue;
+        const book = matchingEngine.getOrderBook(pid);
+        this.lastBroadcastDepthSeq.set(pid, book.eventSequence);
+        const depth = book.getDepth(60);
+        const delta = book.consumeDepthDeltas();
+        this.broadcast(channel, { type: 'depth', pairId: pid, seq: book.eventSequence, delta, data: depth });
+      }
+    });
   }
 
   broadcastTicker(pair?: any) {
-    if (pair) {
+    if (pair && this.clients.size > 0) {
       this.broadcast('ticker', { type: 'ticker', pair });
     }
   }
 
   broadcastTickerSnapshot() {
+    if (this.clients.size === 0) return;
     this.broadcast('ticker', {
       type: 'snapshot',
       data: Array.from(db.tradingPairs.values())
@@ -320,6 +353,7 @@ export class MarketDataWebSocketService {
   }
 
   broadcast(arg1: string | any, arg2?: any) {
+    if (this.clients.size === 0) return;
     let channel: string;
     let payload: any;
     if (typeof arg1 === 'string') {
@@ -338,6 +372,7 @@ export class MarketDataWebSocketService {
   }
 
   broadcastTrade(trade: Trade) {
+    if (this.clients.size === 0) return;
     this.broadcast(`trades:${trade.pairId}`, { type: 'trade', data: trade });
     this.broadcast(`kline:${trade.pairId}`, { type: 'kline', data: trade });
     this.broadcast('ticker', {
@@ -359,28 +394,29 @@ export class MarketDataWebSocketService {
   }
 
   broadcastOrderUpdate(order: Order) {
+    if (this.clients.size === 0) return;
     const channel = `orders:${order.userId}`;
-    const msg = JSON.stringify({
-      type: 'order_update',
-      channel,
-      data: order
-    });
+    let msg: string | null = null;
     for (const client of this.clients) {
       if (!client.userId) continue;
       const isAdmin = client.userRole === 'ADMIN' || client.userRole === 'SUPERADMIN';
       if (client.userId === order.userId || (isAdmin && client.channels.has(channel))) {
+        if (msg === null) {
+          msg = JSON.stringify({
+            type: 'order_update',
+            channel,
+            data: order
+          });
+        }
         this.safeSend(client, msg);
       }
     }
   }
 
   broadcastBotUpdate(bot: any) {
+    if (this.clients.size === 0) return;
     const channel = `bots:${bot.userId}`;
-    const message = JSON.stringify({
-      type: 'bot_updated',
-      channel,
-      data: bot
-    });
+    let message: string | null = null;
     for (const client of this.clients) {
       if (!client.userId) continue;
       const isAdmin = client.userRole === 'ADMIN' || client.userRole === 'SUPERADMIN';
@@ -389,18 +425,22 @@ export class MarketDataWebSocketService {
         client.channels.has(channel) ||
         (isAdmin && client.channels.has('bots'))
       ) {
+        if (message === null) {
+          message = JSON.stringify({
+            type: 'bot_updated',
+            channel,
+            data: bot
+          });
+        }
         this.safeSend(client, message);
       }
     }
   }
 
   broadcastBotStopped(botId: string, userId: string, bot?: any) {
+    if (this.clients.size === 0) return;
     const channel = `bots:${userId}`;
-    const message = JSON.stringify({
-      type: 'bot_stopped',
-      channel,
-      data: bot || { id: botId, status: 'STOPPED' }
-    });
+    let message: string | null = null;
     for (const client of this.clients) {
       if (!client.userId) continue;
       const isAdmin = client.userRole === 'ADMIN' || client.userRole === 'SUPERADMIN';
@@ -409,12 +449,20 @@ export class MarketDataWebSocketService {
         client.channels.has(channel) ||
         (isAdmin && client.channels.has('bots'))
       ) {
+        if (message === null) {
+          message = JSON.stringify({
+            type: 'bot_stopped',
+            channel,
+            data: bot || { id: botId, status: 'STOPPED' }
+          });
+        }
         this.safeSend(client, message);
       }
     }
   }
 
   broadcastAssetsUpdated(assets: any[]) {
+    if (this.clients.size === 0) return;
     const message = JSON.stringify({
       type: 'assets_updated',
       channel: 'ticker',
@@ -426,21 +474,26 @@ export class MarketDataWebSocketService {
   }
 
   broadcastUserNotification(userId: string, notification: any) {
+    if (this.clients.size === 0) return;
     const channel = `notifications:${userId}`;
-    const message = JSON.stringify({
-      type: 'user_notification',
-      channel,
-      data: notification
-    });
+    let message: string | null = null;
     for (const client of this.clients) {
       if (!client.userId) continue;
       if (client.userId === userId || client.channels.has(channel)) {
+        if (message === null) {
+          message = JSON.stringify({
+            type: 'user_notification',
+            channel,
+            data: notification
+          });
+        }
         this.safeSend(client, message);
       }
     }
   }
 
   broadcastAnnouncementPublished(announcement: any) {
+    if (this.clients.size === 0) return;
     const message = JSON.stringify({
       type: 'announcement_published',
       channel: 'announcements',

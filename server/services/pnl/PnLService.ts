@@ -26,16 +26,67 @@ import { PrecisionMath } from '../../ledger/PrecisionMath.js';
 import { priceAggregatorService } from '../external/PriceAggregatorService.js';
 import { fxConversionService } from '../external/FxConversionService.js';
 
+const JAKARTA_OFFSET_MS = 7 * 3600_000;
+
 function getJakartaDateKey(ts: number): string {
-  return new Date(ts).toLocaleDateString('sv-SE', { timeZone: 'Asia/Jakarta' });
+  const d = new Date(ts + JAKARTA_OFFSET_MS);
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth() + 1;
+  const day = d.getUTCDate();
+  return `${y}-${m < 10 ? '0' + m : m}-${day < 10 ? '0' + day : day}`;
 }
 
 function getJakartaTimeStr(ts: number): string {
-  return new Date(ts).toLocaleTimeString('id-ID', {
-    timeZone: 'Asia/Jakarta',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  const d = new Date(ts + JAKARTA_OFFSET_MS);
+  const hh = d.getUTCHours();
+  const mm = d.getUTCMinutes();
+  return `${hh < 10 ? '0' + hh : hh}.${mm < 10 ? '0' + mm : mm}`;
+}
+
+interface CachedSpotDisplayFields {
+  key: string;
+  price: string;
+  rawPrice: string;
+  quantity: string;
+  rawQuantity: string;
+  quoteVolume: string;
+  rawQuoteVolume: string;
+  time: string;
+}
+
+const spotDisplayCache = new Map<string, CachedSpotDisplayFields>();
+
+function getOrFormatSpotDisplay(ex: UnifiedSpotExecution): CachedSpotDisplayFields {
+  const key = `${ex.priceUnits}:${ex.qtyUnits}:${ex.quoteVolUnits}:${ex.createdAt}:${ex.quoteCurr}:${ex.baseCurr}`;
+  const cached = spotDisplayCache.get(ex.id);
+  if (cached && cached.key === key) {
+    return cached;
+  }
+  const formattedPrice =
+    ex.quoteCurr === 'IDR'
+      ? PrecisionMath.formatIDRDisplay(ex.priceUnits)
+      : `${PrecisionMath.formatFromUnits(ex.priceUnits, ex.quoteDec, true)} USDT`;
+  const formattedQty = `${PrecisionMath.formatFromUnits(ex.qtyUnits, ex.baseDec, true)} ${ex.baseCurr}`;
+  const formattedQuoteVol =
+    ex.quoteCurr === 'IDR'
+      ? PrecisionMath.formatIDRDisplay(ex.quoteVolUnits)
+      : `${PrecisionMath.formatFromUnits(ex.quoteVolUnits, ex.quoteDec, true)} USDT`;
+
+  const entry: CachedSpotDisplayFields = {
+    key,
+    price: formattedPrice,
+    rawPrice: ex.priceUnits.toString(),
+    quantity: formattedQty,
+    rawQuantity: ex.qtyUnits.toString(),
+    quoteVolume: formattedQuoteVol,
+    rawQuoteVolume: ex.quoteVolUnits.toString(),
+    time: getJakartaTimeStr(ex.createdAt),
+  };
+  if (spotDisplayCache.size > 12_000) {
+    spotDisplayCache.clear();
+  }
+  spotDisplayCache.set(ex.id, entry);
+  return entry;
 }
 
 function roundPricePrecision(val: number): number {
@@ -265,15 +316,39 @@ export class PnLService {
       return;
     }
 
-    let snapshotsUpdated = 0;
+    // Build shared settlement journal lookup & per-user snapshot index once per batch pass
+    const settlementJournalIds = new Set<string>();
+    for (const j of db.journalTransactions.values()) {
+      if (j.txType === 'TRADE_SETTLEMENT' && j.referenceId) {
+        settlementJournalIds.add(j.referenceId);
+      }
+    }
+
+    const snapshotsByUser = new Map<string, DailyPnlSnapshot[]>();
+    for (const snap of db.dailyPnlSnapshots.values()) {
+      let arr = snapshotsByUser.get(snap.userId);
+      if (!arr) {
+        arr = [];
+        snapshotsByUser.set(snap.userId, arr);
+      }
+      arr.push(snap);
+    }
+
+    let anyDirty = false;
     for (const userId of activeUserIds) {
-      this.getUserPnLAnalytics(userId, undefined, 'IDR');
-      snapshotsUpdated++;
+      const res = this.computeUserPnLAnalyticsInternal(userId, undefined, 'IDR', {
+        persistOnly: true,
+        settlementJournalIds,
+        userSnapshots: snapshotsByUser.get(userId) || [],
+        todayKey,
+        now,
+      });
+      if (res.dirty) anyDirty = true;
     }
     this.lastSnapshotSignature = signature;
     this.lastSnapshotCompletedAt = now;
 
-    if (snapshotsUpdated > 0) {
+    if (anyDirty) {
       db.scheduleSave();
     }
   }
@@ -362,15 +437,20 @@ export class PnLService {
    */
   private buildImmutableSpotExecutions(
     userId: string,
-    usdtRate: number
+    usdtRate: number,
+    sharedSettlementIds?: Set<string>,
+    sharedUserSnapshots?: DailyPnlSnapshot[]
   ): UnifiedSpotExecution[] {
     const byTradeId = new Map<string, UnifiedSpotExecution>();
 
     // Index immutable TRADE_SETTLEMENT journal keys (if still in recent window)
-    const settlementJournalIds = new Set<string>();
-    for (const j of db.journalTransactions.values()) {
-      if (j.txType === 'TRADE_SETTLEMENT' && j.referenceId) {
-        settlementJournalIds.add(j.referenceId);
+    let settlementJournalIds = sharedSettlementIds;
+    if (!settlementJournalIds) {
+      settlementJournalIds = new Set<string>();
+      for (const j of db.journalTransactions.values()) {
+        if (j.txType === 'TRADE_SETTLEMENT' && j.referenceId) {
+          settlementJournalIds.add(j.referenceId);
+        }
       }
     }
 
@@ -430,7 +510,8 @@ export class PnLService {
     }
 
     // 2. Recover older pruned Spot fills from persistent `db.dailyPnlSnapshots`
-    for (const snap of db.dailyPnlSnapshots.values()) {
+    const userSnapIter = sharedUserSnapshots || db.dailyPnlSnapshots.values();
+    for (const snap of userSnapIter) {
       if (snap.userId !== userId || !Array.isArray(snap.trades)) continue;
       for (const tx of snap.trades) {
         if (!tx || !tx.id) continue;
@@ -488,15 +569,36 @@ export class PnLService {
   public getUserPnLAnalytics(
     userId: string,
     requestedMonth?: string,
-    _requestedCurrency: 'IDR' | 'USDT' = 'IDR'
+    requestedCurrency: 'IDR' | 'USDT' = 'IDR'
   ) {
-    const now = Date.now();
-    const todayKey = getJakartaDateKey(now);
+    return this.computeUserPnLAnalyticsInternal(userId, requestedMonth, requestedCurrency).analytics;
+  }
+
+  private computeUserPnLAnalyticsInternal(
+    userId: string,
+    requestedMonth?: string,
+    _requestedCurrency: 'IDR' | 'USDT' = 'IDR',
+    options?: {
+      persistOnly?: boolean;
+      settlementJournalIds?: Set<string>;
+      userSnapshots?: DailyPnlSnapshot[];
+      todayKey?: string;
+      now?: number;
+    }
+  ): { dirty: boolean; analytics?: any } {
+    const now = options?.now ?? Date.now();
+    const todayKey = options?.todayKey ?? getJakartaDateKey(now);
     const monthKey = requestedMonth || todayKey.slice(0, 7);
     const usdtRate = this.getLiveUsdtIdrRate();
+    const persistOnly = Boolean(options?.persistOnly);
 
     // 1. Reconstruct complete immutable Spot execution log + Closed Futures + Mirrored Copy orders
-    const unifiedSpotExecutions = this.buildImmutableSpotExecutions(userId, usdtRate);
+    const unifiedSpotExecutions = this.buildImmutableSpotExecutions(
+      userId,
+      usdtRate,
+      options?.settlementJournalIds,
+      options?.userSnapshots
+    );
 
     const closedFutures = Array.from(db.futuresPositions.values())
       .filter(
@@ -663,31 +765,23 @@ export class PnLService {
         else if (tradePnlIdr < 0) bucket.lossCount += 1;
       }
 
-      const formattedPrice =
-        ex.quoteCurr === 'IDR'
-          ? PrecisionMath.formatIDRDisplay(ex.priceUnits)
-          : `${PrecisionMath.formatFromUnits(ex.priceUnits, ex.quoteDec, true)} USDT`;
-      const formattedQty = `${PrecisionMath.formatFromUnits(ex.qtyUnits, ex.baseDec, true)} ${ex.baseCurr}`;
-      const formattedQuoteVol =
-        ex.quoteCurr === 'IDR'
-          ? PrecisionMath.formatIDRDisplay(ex.quoteVolUnits)
-          : `${PrecisionMath.formatFromUnits(ex.quoteVolUnits, ex.quoteDec, true)} USDT`;
+      const display = getOrFormatSpotDisplay(ex);
 
       const snapTrade: DailyPnlTradeSnapshot = {
         id: ex.id,
         pairId: ex.pairId,
         side: ex.side,
-        price: formattedPrice,
-        rawPrice: ex.priceUnits.toString(),
-        quantity: formattedQty,
-        rawQuantity: ex.qtyUnits.toString(),
-        quoteVolume: formattedQuoteVol,
-        rawQuoteVolume: ex.quoteVolUnits.toString(),
+        price: display.price,
+        rawPrice: display.rawPrice,
+        quantity: display.quantity,
+        rawQuantity: display.rawQuantity,
+        quoteVolume: display.quoteVolume,
+        rawQuoteVolume: display.rawQuoteVolume,
         pnlIdr: Math.round(tradePnlIdr),
         pnlUsdt: Number(tradePnlUsdt.toFixed(4)),
         feeIdr: Math.round(ex.feeIdr),
         feeUsdt: Number(ex.feeUsdt.toFixed(4)),
-        time: getJakartaTimeStr(ex.createdAt),
+        time: display.time,
         timestamp: ex.createdAt,
         source: 'SPOT',
       };
@@ -882,41 +976,43 @@ export class PnLService {
       totalUnrealizedPnlIdr += unPnlIdr;
       totalUnrealizedPnlUsdt += unPnlUsdt;
 
-      const recentFills: ExecutionFillPreview[] = inv
-        ? inv.lots
-            .slice(-5)
-            .reverse()
-            .map(l => ({
-              tradeId: l.tradeId,
-              pairId: l.pairId,
-              qty: Number(l.qty.toFixed(dec > 6 ? 6 : dec)),
-              priceIdr: roundPricePrecision(l.execPriceIdr),
-              priceUsdt: roundUsdtPrecision(l.execPriceUsdt),
-              timestamp: l.timestamp,
-            }))
-        : [];
+      if (!persistOnly) {
+        const recentFills: ExecutionFillPreview[] = inv
+          ? inv.lots
+              .slice(-5)
+              .reverse()
+              .map(l => ({
+                tradeId: l.tradeId,
+                pairId: l.pairId,
+                qty: Number(l.qty.toFixed(dec > 6 ? 6 : dec)),
+                priceIdr: roundPricePrecision(l.execPriceIdr),
+                priceUsdt: roundUsdtPrecision(l.execPriceUsdt),
+                timestamp: l.timestamp,
+              }))
+          : [];
 
-      assetBreakdown.push({
-        symbol: cleanCurr,
-        holding: Number(holding.toFixed(dec > 6 ? 6 : dec)),
-        trackedQty: Number(trackedQty.toFixed(dec > 6 ? 6 : dec)),
-        openLotsCount: inv ? inv.lots.length : 0,
-        avgBuyPriceIdr: roundPricePrecision(avgBuyIdr),
-        currentPriceIdr: roundPricePrecision(curPriceIdr),
-        avgBuyPriceUsdt: roundUsdtPrecision(avgBuyUsdt),
-        currentPriceUsdt: roundUsdtPrecision(curPriceUsdt),
-        lastBuyPriceIdr: roundPricePrecision(inv?.lastBuyPriceIdr || 0),
-        lastBuyPriceUsdt: roundUsdtPrecision(inv?.lastBuyPriceUsdt || 0),
-        lastBuyTimestamp: inv?.lastBuyTimestamp ?? null,
-        unrealizedPnlIdr: Math.round(unPnlIdr),
-        unrealizedPnlUsdt: Number(unPnlUsdt.toFixed(4)),
-        returnPct: Number(returnPct.toFixed(2)),
-        totalBought: Number((inv?.totalBoughtQty || 0).toFixed(dec > 6 ? 6 : dec)),
-        totalSold: Number((inv?.totalSoldQty || 0).toFixed(dec > 6 ? 6 : dec)),
-        hasCostBasis,
-        priceSource: resolved.source,
-        recentFills,
-      });
+        assetBreakdown.push({
+          symbol: cleanCurr,
+          holding: Number(holding.toFixed(dec > 6 ? 6 : dec)),
+          trackedQty: Number(trackedQty.toFixed(dec > 6 ? 6 : dec)),
+          openLotsCount: inv ? inv.lots.length : 0,
+          avgBuyPriceIdr: roundPricePrecision(avgBuyIdr),
+          currentPriceIdr: roundPricePrecision(curPriceIdr),
+          avgBuyPriceUsdt: roundUsdtPrecision(avgBuyUsdt),
+          currentPriceUsdt: roundUsdtPrecision(curPriceUsdt),
+          lastBuyPriceIdr: roundPricePrecision(inv?.lastBuyPriceIdr || 0),
+          lastBuyPriceUsdt: roundUsdtPrecision(inv?.lastBuyPriceUsdt || 0),
+          lastBuyTimestamp: inv?.lastBuyTimestamp ?? null,
+          unrealizedPnlIdr: Math.round(unPnlIdr),
+          unrealizedPnlUsdt: Number(unPnlUsdt.toFixed(4)),
+          returnPct: Number(returnPct.toFixed(2)),
+          totalBought: Number((inv?.totalBoughtQty || 0).toFixed(dec > 6 ? 6 : dec)),
+          totalSold: Number((inv?.totalSoldQty || 0).toFixed(dec > 6 ? 6 : dec)),
+          hasCostBasis,
+          priceSource: resolved.source,
+          recentFills,
+        });
+      }
     }
 
     // Include active copy trading sleeves in portfolio estimation
@@ -943,12 +1039,15 @@ export class PnLService {
     // 6. Merge live daily buckets with permanent disk-persisted db.dailyPnlSnapshots
     const mergedDailyMap = new Map<string, DailyPnlSnapshot>();
 
-    for (const snap of db.dailyPnlSnapshots.values()) {
+    const userSnapIter2 = options?.userSnapshots || db.dailyPnlSnapshots.values();
+    for (const snap of userSnapIter2) {
       if (snap.userId === userId) {
-        mergedDailyMap.set(snap.date, {
-          ...snap,
-          trades: Array.isArray(snap.trades) ? [...snap.trades] : [],
-        });
+        mergedDailyMap.set(snap.date, persistOnly
+          ? snap
+          : {
+              ...snap,
+              trades: Array.isArray(snap.trades) ? [...snap.trades] : [],
+            });
       }
     }
 
@@ -992,13 +1091,16 @@ export class PnLService {
         mergedDailyMap.set(dateKey, normalizedLive);
         const snapKey = `${userId}:${dateKey}`;
         const prev = db.dailyPnlSnapshots.get(snapKey);
-        if (
+        const hasMaterialChange =
           !prev ||
           prev.tradesCount !== normalizedLive.tradesCount ||
           prev.pnlIdr !== normalizedLive.pnlIdr ||
-          prev.finalized !== normalizedLive.finalized ||
-          dateKey === todayKey
-        ) {
+          prev.unrealizedPnlIdr !== normalizedLive.unrealizedPnlIdr ||
+          prev.portfolioValueIdr !== normalizedLive.portfolioValueIdr ||
+          prev.volumeIdr !== normalizedLive.volumeIdr ||
+          prev.feesIdr !== normalizedLive.feesIdr ||
+          prev.finalized !== normalizedLive.finalized;
+        if (hasMaterialChange) {
           db.dailyPnlSnapshots.set(snapKey, normalizedLive);
           snapshotDirty = true;
         }
@@ -1007,9 +1109,10 @@ export class PnLService {
 
     for (const [dateKey, snap] of mergedDailyMap.entries()) {
       if (dateKey < todayKey && !snap.finalized) {
-        snap.finalized = true;
-        snap.updatedAt = now;
-        db.dailyPnlSnapshots.set(`${userId}:${dateKey}`, snap);
+        const updatedSnap = persistOnly ? { ...snap, finalized: true, updatedAt: now } : snap;
+        updatedSnap.finalized = true;
+        updatedSnap.updatedAt = now;
+        db.dailyPnlSnapshots.set(`${userId}:${dateKey}`, updatedSnap);
         snapshotDirty = true;
       }
     }
@@ -1046,6 +1149,10 @@ export class PnLService {
       mergedDailyMap.set(todayKey, todaySnap);
       db.dailyPnlSnapshots.set(`${userId}:${todayKey}`, todaySnap);
       snapshotDirty = true;
+    }
+
+    if (persistOnly) {
+      return { dirty: snapshotDirty };
     }
 
     if (snapshotDirty) {
@@ -1144,53 +1251,56 @@ export class PnLService {
     }
 
     return {
-      summary: {
-        totalRealizedPnlIdr: Math.round(totalRealizedPnlIdr),
-        totalRealizedPnlUsdt: Number(totalRealizedPnlUsdt.toFixed(2)),
-        totalUnrealizedPnlIdr: Math.round(totalUnrealizedPnlIdr),
-        totalUnrealizedPnlUsdt: Number(totalUnrealizedPnlUsdt.toFixed(2)),
-        netPnlIdr,
-        netPnlUsdt,
-        todayPnlIdr,
-        todayPnlUsdt,
-        todayPnlPercent,
-        winRateDaysPct,
-        winRateTradesPct,
-        profitFactor,
-        totalTradingDays: activeDaysCount,
-        winningDaysCount,
-        losingDaysCount,
-        breakevenDaysCount,
-        totalTrades: totalTradesCount,
-        totalVolumeIdr: Math.round(totalVolumeIdr),
-        totalVolumeUsdt: Number(totalVolumeUsdt.toFixed(2)),
-        totalFeesIdr: Math.round(totalFeesIdr),
-        totalFeesUsdt: Number(totalFeesUsdt.toFixed(2)),
-        bestDay: bestDay
-          ? {
-              date: (bestDay as DailyPnlSnapshot).date,
-              pnlIdr: (bestDay as DailyPnlSnapshot).pnlIdr,
-              pnlUsdt: Number((bestDay as DailyPnlSnapshot).pnlUsdt.toFixed(2)),
-              returnPct: (bestDay as DailyPnlSnapshot).returnPct,
-            }
-          : null,
-        worstDay: worstDay
-          ? {
-              date: (worstDay as DailyPnlSnapshot).date,
-              pnlIdr: (worstDay as DailyPnlSnapshot).pnlIdr,
-              pnlUsdt: Number((worstDay as DailyPnlSnapshot).pnlUsdt.toFixed(2)),
-              returnPct: (worstDay as DailyPnlSnapshot).returnPct,
-            }
-          : null,
-        totalPortfolioEstIdr: Math.round(totalPortfolioEstIdr),
-        usdtRate: Math.round(usdtRate),
-        persistedDaysCount: sortedDays.length,
+      dirty: snapshotDirty,
+      analytics: {
+        summary: {
+          totalRealizedPnlIdr: Math.round(totalRealizedPnlIdr),
+          totalRealizedPnlUsdt: Number(totalRealizedPnlUsdt.toFixed(2)),
+          totalUnrealizedPnlIdr: Math.round(totalUnrealizedPnlIdr),
+          totalUnrealizedPnlUsdt: Number(totalUnrealizedPnlUsdt.toFixed(2)),
+          netPnlIdr,
+          netPnlUsdt,
+          todayPnlIdr,
+          todayPnlUsdt,
+          todayPnlPercent,
+          winRateDaysPct,
+          winRateTradesPct,
+          profitFactor,
+          totalTradingDays: activeDaysCount,
+          winningDaysCount,
+          losingDaysCount,
+          breakevenDaysCount,
+          totalTrades: totalTradesCount,
+          totalVolumeIdr: Math.round(totalVolumeIdr),
+          totalVolumeUsdt: Number(totalVolumeUsdt.toFixed(2)),
+          totalFeesIdr: Math.round(totalFeesIdr),
+          totalFeesUsdt: Number(totalFeesUsdt.toFixed(2)),
+          bestDay: bestDay
+            ? {
+                date: (bestDay as DailyPnlSnapshot).date,
+                pnlIdr: (bestDay as DailyPnlSnapshot).pnlIdr,
+                pnlUsdt: Number((bestDay as DailyPnlSnapshot).pnlUsdt.toFixed(2)),
+                returnPct: (bestDay as DailyPnlSnapshot).returnPct,
+              }
+            : null,
+          worstDay: worstDay
+            ? {
+                date: (worstDay as DailyPnlSnapshot).date,
+                pnlIdr: (worstDay as DailyPnlSnapshot).pnlIdr,
+                pnlUsdt: Number((worstDay as DailyPnlSnapshot).pnlUsdt.toFixed(2)),
+                returnPct: (worstDay as DailyPnlSnapshot).returnPct,
+              }
+            : null,
+          totalPortfolioEstIdr: Math.round(totalPortfolioEstIdr),
+          usdtRate: Math.round(usdtRate),
+          persistedDaysCount: sortedDays.length,
+        },
+        cumulativeSeries,
+        calendarData,
+        assetBreakdown,
+        requestedMonth: monthKey,
+        timezone: 'Asia/Jakarta (WIB)',
       },
-      cumulativeSeries,
-      calendarData,
-      assetBreakdown,
-      requestedMonth: monthKey,
-      timezone: 'Asia/Jakarta (WIB)',
     };
   }
 }

@@ -10,24 +10,61 @@
  */
 
 import 'dotenv/config';
-import express from 'express';
+import crypto from 'node:crypto';
+import express, { Request } from 'express';
 import http from 'node:http';
 import zlib from 'node:zlib';
 import { WebSocketServer } from 'ws';
 import { createCorsMiddleware } from './middleware/cors.js';
+import { requestIdMiddleware } from './middleware/requestId.js';
 import { mmV1Router } from './routes/mmV1.js';
 import { mmConsoleWsService } from './websocket/MmConsoleWs.js';
 import { redisClient } from './db/redisClient.js';
 import { mmReadPg } from './db/mmReadPg.js';
+import {
+  extractTokenFromRequest,
+  getSessionSigningKey,
+  isTokenRevokedDistributed,
+  verifyStatelessToken,
+} from './auth/tokenVerifier.js';
+
+function expectedMmInternalSecret(): string {
+  const configured = (process.env.INTERNAL_CORE_SECRET || '').trim();
+  if (configured.length >= 24) return configured;
+  return crypto.createHash('sha256').update(`dimonex-internal-bridge:${getSessionSigningKey()}`).digest('hex');
+}
+
+async function hasMmPrivilegedHealthAccess(req: Request): Promise<boolean> {
+  const internalHeader = typeof req.headers['x-internal-ipc-secret'] === 'string'
+    ? req.headers['x-internal-ipc-secret'].trim()
+    : '';
+  if (internalHeader) {
+    const expected = expectedMmInternalSecret();
+    const gotBuf = Buffer.from(internalHeader, 'utf8');
+    const expBuf = Buffer.from(expected, 'utf8');
+    if (gotBuf.length === expBuf.length && crypto.timingSafeEqual(gotBuf, expBuf)) {
+      return true;
+    }
+  }
+  const token = extractTokenFromRequest(req);
+  if (!token) return false;
+  if (await isTokenRevokedDistributed(token)) return false;
+  const payload = verifyStatelessToken(token);
+  if (!payload) return false;
+  const role = String(payload.role || '').toUpperCase();
+  return role === 'ADMIN' || role === 'SUPERADMIN';
+}
 
 export async function startMmApiServer() {
   const app = express();
   app.set('trust proxy', 1);
   const server = http.createServer(app);
+  let isShuttingDown = false;
 
   const PORT = parseInt(process.env.MM_API_PORT || process.env.PORT || '3001', 10);
 
   app.use(createCorsMiddleware());
+  app.use(requestIdMiddleware);
 
   app.use((req, res, next) => {
     try {
@@ -84,15 +121,91 @@ export async function startMmApiServer() {
   });
   mmConsoleWsService.initialize(wss);
 
-  app.get('/health', (_req, res) => {
-    res.json({
+  app.get('/health', async (req, res) => {
+    const includeDetails = await hasMmPrivilegedHealthAccess(req);
+    const [redisPing, pgPing] = await Promise.all([
+      redisClient.pingHealth(1200),
+      mmReadPg.pingHealth(1200),
+    ]);
+    const healthy = !isShuttingDown && (!redisPing.configured || redisPing.ok) && (!pgPing.configured || pgPing.ok);
+    res.status(isShuttingDown ? 503 : 200).json({
       service: 'dimonex-mm-api',
-      status: 'HEALTHY',
+      status: isShuttingDown ? 'SHUTTING_DOWN' : healthy ? 'HEALTHY' : 'DEGRADED',
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
-      redis: redisClient.getHealthSummary(),
-      postgresReadPoolConfigured: mmReadPg.isConfigured(),
+      redis: {
+        ...redisClient.getHealthSummary(includeDetails),
+        pingOk: redisPing.ok,
+        latencyMs: redisPing.latencyMs,
+        ...(includeDetails && redisPing.error ? { pingError: redisPing.error } : {}),
+      },
+      postgresRead: {
+        configured: pgPing.configured,
+        ok: pgPing.ok,
+        mode: pgPing.mode,
+        latencyMs: pgPing.latencyMs,
+        ...(includeDetails && pgPing.error ? { error: pgPing.error } : {}),
+      },
       websocket: mmConsoleWsService.getStats(),
+    });
+  });
+
+  app.get('/health/ready', async (_req, res) => {
+    if (isShuttingDown) {
+      return res.status(503).json({
+        service: 'dimonex-mm-api',
+        ready: false,
+        reason: 'SHUTTING_DOWN',
+        timestamp: new Date().toISOString(),
+      });
+    }
+    const [redisPing, pgPing] = await Promise.all([
+      redisClient.pingHealth(1200),
+      mmReadPg.pingHealth(1200),
+    ]);
+    const ready = (!redisPing.configured || redisPing.ok) && (!pgPing.configured || pgPing.ok);
+    res.status(ready ? 200 : 503).json({
+      service: 'dimonex-mm-api',
+      ready,
+      timestamp: new Date().toISOString(),
+      dependencies: {
+        redis: { configured: redisPing.configured, ok: redisPing.ok, latencyMs: redisPing.latencyMs },
+        postgres: { configured: pgPing.configured, ok: pgPing.ok, latencyMs: pgPing.latencyMs },
+      },
+    });
+  });
+
+  app.get('/health/redis', async (req, res) => {
+    const includeDetails = await hasMmPrivilegedHealthAccess(req);
+    const ping = await redisClient.pingHealth(1500);
+    const { configured: _c, mode: _m, latencyMs: _l, subscriberConnected: _s, ...summaryExtra } =
+      redisClient.getHealthSummary(includeDetails);
+    res.status(!ping.configured || ping.ok ? 200 : 503).json({
+      service: 'dimonex-mm-api',
+      status: !ping.configured ? 'STANDALONE' : ping.ok ? 'HEALTHY' : 'UNAVAILABLE',
+      timestamp: new Date().toISOString(),
+      configured: ping.configured,
+      ok: ping.ok,
+      mode: ping.mode,
+      latencyMs: ping.latencyMs,
+      subscriberConnected: ping.subscriberConnected,
+      ...summaryExtra,
+      ...(includeDetails && ping.error ? { error: ping.error } : {}),
+    });
+  });
+
+  app.get('/health/database', async (req, res) => {
+    const includeDetails = await hasMmPrivilegedHealthAccess(req);
+    const ping = await mmReadPg.pingHealth(1500);
+    res.status(!ping.configured || ping.ok ? 200 : 503).json({
+      service: 'dimonex-mm-api',
+      status: !ping.configured ? 'CORE_BRIDGE_FALLBACK' : ping.ok ? 'HEALTHY' : 'UNAVAILABLE',
+      timestamp: new Date().toISOString(),
+      configured: ping.configured,
+      ok: ping.ok,
+      mode: ping.mode,
+      latencyMs: ping.latencyMs,
+      ...(includeDetails && ping.error ? { error: ping.error } : {}),
     });
   });
 
@@ -124,7 +237,6 @@ export async function startMmApiServer() {
     console.log(`[DIMONEX MM API] Listening on http://0.0.0.0:${PORT} (/api/mm/v1 & /ws/mm/v1)`);
   });
 
-  let isShuttingDown = false;
   const gracefulShutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;

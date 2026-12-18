@@ -217,6 +217,107 @@ export class OrderBook {
     return out;
   }
 
+  /**
+   * Zero-allocation check for opposing orders that can match `takerSide` at `limitPriceUnits`.
+   */
+  public hasCrossableOrder(
+    takerSide: OrderSide,
+    limitPriceUnits: bigint,
+    excludeUserId?: string
+  ): boolean {
+    const opposingSide: OrderSide = takerSide === 'BUY' ? 'SELL' : 'BUY';
+    const prices = opposingSide === 'SELL' ? this.askPrices : this.bidPrices;
+    if (prices.length === 0) return false;
+
+    const topPrice = prices[0];
+    const crossesTop =
+      takerSide === 'BUY' ? limitPriceUnits >= topPrice : limitPriceUnits <= topPrice;
+    if (!crossesTop) return false;
+
+    if (!excludeUserId) return true;
+
+    const levels = opposingSide === 'SELL' ? this.askLevels : this.bidLevels;
+    for (let i = 0; i < prices.length; i++) {
+      const p = prices[i];
+      if (takerSide === 'BUY' ? p > limitPriceUnits : p < limitPriceUnits) break;
+      const lvl = levels.get(p);
+      let cur = lvl?.head || null;
+      while (cur) {
+        if (cur.order.userId !== excludeUserId) return true;
+        cur = cur.next;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Zero-allocation check for any opposing order matching an arbitrary predicate (or without user exclusion).
+   */
+  public hasSideOrder(side: OrderSide, predicate?: (order: Order) => boolean): boolean {
+    const levels = side === 'BUY' ? this.bidLevels : this.askLevels;
+    if (levels.size === 0) return false;
+    if (!predicate) return true;
+    for (const lvl of levels.values()) {
+      let cur = lvl.head;
+      while (cur) {
+        if (predicate(cur.order)) return true;
+        cur = cur.next;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Sums total remaining base quantity across one side in O(price levels) without allocating Order arrays.
+   */
+  public getSideRemainingDepth(side: OrderSide): bigint {
+    const levels = side === 'BUY' ? this.bidLevels : this.askLevels;
+    let total = 0n;
+    for (const lvl of levels.values()) {
+      total += lvl.totalRemainingQty;
+    }
+    return total;
+  }
+
+  /**
+   * Finds matching order IDs directly from orderIndex without rebuilding flat side arrays.
+   */
+  public findOrderIds(predicate: (order: Order) => boolean): string[] {
+    const out: string[] = [];
+    for (const node of this.orderIndex.values()) {
+      if (predicate(node.order)) {
+        out.push(node.order.id);
+      }
+    }
+    return out;
+  }
+
+  public hasBookOrder(predicate: (order: Order) => boolean): boolean {
+    for (const node of this.orderIndex.values()) {
+      if (predicate(node.order)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Computes highest ask price touched to fill `qtyUnits` without allocating flat ask arrays.
+   */
+  public getAskSweepCapPrice(qtyUnits: bigint): bigint | null {
+    if (this.askPrices.length === 0) return null;
+    let remToCover = qtyUnits;
+    let maxLevelPrice = this.askPrices[0];
+    for (let i = 0; i < this.askPrices.length; i++) {
+      const p = this.askPrices[i];
+      if (p > maxLevelPrice) maxLevelPrice = p;
+      const lvl = this.askLevels.get(p);
+      if (lvl && lvl.totalRemainingQty > 0n) {
+        remToCover -= lvl.totalRemainingQty;
+        if (remToCover <= 0n) break;
+      }
+    }
+    return maxLevelPrice;
+  }
+
   public evictOrphanOrderNode(orderId: string): boolean {
     const node = this.orderIndex.get(orderId);
     if (!node) return false;

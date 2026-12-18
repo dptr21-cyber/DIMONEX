@@ -676,6 +676,7 @@ class FuturesEngineService {
 
   public evaluateMarkAndOrders() {
     if (this.isTicking) return;
+    if (db.futuresOrders.size === 0 && db.futuresPositions.size === 0) return;
     this.isTicking = true;
     try {
       // 1. Evaluate resting LIMIT orders against live market prices

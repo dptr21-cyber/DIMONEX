@@ -64,6 +64,47 @@ class MmReadPgClient {
     return this.enabled && Boolean(this.pool);
   }
 
+  public async pingHealth(timeoutMs = 1500): Promise<{
+    configured: boolean;
+    ok: boolean;
+    mode: string;
+    latencyMs: number | null;
+    error?: string;
+  }> {
+    if (!this.enabled || !this.pool) {
+      return {
+        configured: false,
+        ok: true,
+        mode: 'core-bridge-fallback',
+        latencyMs: null,
+      };
+    }
+    const startNs = performance.now();
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      await Promise.race([
+        this.pool.query('SELECT 1'),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`MM PG SELECT 1 timeout after ${timeoutMs}ms`)), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      const latencyMs = Number((performance.now() - startNs).toFixed(2));
+      return { configured: true, ok: true, mode: 'postgresql-read-pool', latencyMs };
+    } catch (err: any) {
+      const latencyMs = Number((performance.now() - startNs).toFixed(2));
+      return {
+        configured: true,
+        ok: false,
+        mode: 'postgresql-read-degraded',
+        latencyMs,
+        error: err?.message || 'MM PG ping failed',
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   public async queryOrdersByIdsOrBotPrefix(orderIds: string[], limit = 200): Promise<any[] | null> {
     if (!this.pool) return null;
     try {

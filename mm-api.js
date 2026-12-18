@@ -1,5 +1,6 @@
 // server/mmApiServer.ts
 import "dotenv/config";
+import crypto4 from "node:crypto";
 import express from "express";
 import http from "node:http";
 import zlib from "node:zlib";
@@ -66,24 +67,66 @@ function createCorsMiddleware() {
   };
 }
 
+// server/middleware/requestId.ts
+import crypto from "node:crypto";
+var SAFE_REQ_ID_RE = /^[A-Za-z0-9._:-]{4,64}$/;
+function requestIdMiddleware(req, res, next) {
+  const incoming = req.headers["x-request-id"];
+  const cleanIncoming = typeof incoming === "string" && SAFE_REQ_ID_RE.test(incoming.trim()) ? incoming.trim() : null;
+  const requestId = cleanIncoming || crypto.randomUUID().slice(0, 12);
+  req.requestId = requestId;
+  if (!res.headersSent) {
+    res.setHeader("X-Request-Id", requestId);
+  }
+  next();
+}
+
 // server/routes/mmV1.ts
 import { Router } from "express";
 
 // server/auth/tokenVerifier.ts
-import crypto from "node:crypto";
+import crypto2 from "node:crypto";
 
 // server/db/redisClient.ts
 import { Redis } from "ioredis";
+import { performance as performance2 } from "node:perf_hooks";
+var RedisUnavailableError = class extends Error {
+  constructor(message = "Layanan sinkronisasi & kunci idempotensi (Redis) sedang tidak tersedia. Silakan coba lagi sebentar.") {
+    super(message);
+    this.statusCode = 503;
+    this.code = "REDIS_UNAVAILABLE";
+    this.name = "RedisUnavailableError";
+  }
+};
+function computeRedisRetryDelay(times, lastError, jitterFactor) {
+  const attempt = Math.max(1, Math.trunc(times));
+  const isDnsError = Boolean(lastError && /ENOTFOUND|EAI_AGAIN/i.test(lastError));
+  const baseMs = isDnsError ? Math.min(6e4, 5e3 * Math.pow(2, Math.min(attempt - 1, 4))) : Math.min(3e4, 500 * Math.pow(2, Math.min(attempt - 1, 6)));
+  const randomRatio = typeof jitterFactor === "number" && Number.isFinite(jitterFactor) ? Math.max(0, Math.min(1, jitterFactor)) : Math.random();
+  const multiplier = 0.75 + randomRatio * 0.5;
+  return Math.max(250, Math.round(baseMs * multiplier));
+}
 var RedisCacheManager = class {
   constructor() {
     this.client = null;
     this.enabled = false;
     this.connected = false;
+    this.subscriberConnected = false;
     this.lastError = null;
     this.lastSubscriberError = null;
+    this.lastErrorLoggedAt = 0;
+    this.lastSubErrorLoggedAt = 0;
+    this.reconnectCount = 0;
+    this.subscriberReconnectCount = 0;
+    this.retryAttempt = 0;
+    this.lastConnectedAt = null;
+    this.lastDisconnectedAt = null;
+    this.lastPingLatencyMs = null;
+    this.lastPingAt = null;
     this.memCache = /* @__PURE__ */ new Map();
     this.memRateLimits = /* @__PURE__ */ new Map();
     this.memIdempLocks = /* @__PURE__ */ new Map();
+    this.inFlightCacheLoads = /* @__PURE__ */ new Map();
     this.cleanupTimer = null;
     // Dedicated Redis Pub/Sub support for Core -> MM API real-time streaming
     this.subscriber = null;
@@ -102,13 +145,14 @@ var RedisCacheManager = class {
     this.enabled = true;
     const commonOpts = {
       maxRetriesPerRequest: 1,
-      connectTimeout: 3e3,
+      connectTimeout: 3500,
+      keepAlive: 1e4,
+      noDelay: true,
       enableReadyCheck: true,
+      enableAutoPipelining: true,
       retryStrategy: (times) => {
-        if (this.lastError && /ENOTFOUND|EAI_AGAIN/i.test(this.lastError)) {
-          return Math.min(times * 5e3, 6e4);
-        }
-        return Math.min(times * 500, 15e3);
+        this.retryAttempt = times;
+        return computeRedisRetryDelay(times, this.lastError);
       }
     };
     try {
@@ -126,20 +170,41 @@ var RedisCacheManager = class {
       this.client.on("ready", () => {
         this.connected = true;
         this.lastError = null;
+        this.retryAttempt = 0;
+        this.lastConnectedAt = Date.now();
         console.log("[DIMONEX Redis] Terhubung & siap (cache + rate-limit + idempotency aktif).");
         if (this.pubsubHandlers.size > 0) {
           this.ensureSubscriber();
         }
       });
+      this.client.on("reconnecting", () => {
+        this.reconnectCount += 1;
+      });
       this.client.on("close", () => {
+        if (this.connected) {
+          this.lastDisconnectedAt = Date.now();
+        }
+        this.connected = false;
+      });
+      this.client.on("end", () => {
+        if (this.connected) {
+          this.lastDisconnectedAt = Date.now();
+        }
         this.connected = false;
       });
       this.client.on("error", (err) => {
+        if (this.connected) {
+          this.lastDisconnectedAt = Date.now();
+        }
         this.connected = false;
         const msg = err?.message || "Redis connection unavailable";
-        if (this.lastError !== msg) {
+        const now = Date.now();
+        if (this.lastError !== msg || now - this.lastErrorLoggedAt >= 3e4) {
           this.lastError = msg;
-          console.log("[DIMONEX Redis] Mode fallback memori aktif (Redis tidak terjangkau:", msg + ")");
+          this.lastErrorLoggedAt = now;
+          console.warn("[DIMONEX Redis] Koneksi terganggu:", msg);
+        } else {
+          this.lastError = msg;
         }
       });
     } catch (err) {
@@ -172,12 +237,88 @@ var RedisCacheManager = class {
   isConnected() {
     return this.connected && Boolean(this.client);
   }
-  getHealthSummary() {
-    return {
-      mode: this.isConnected() ? "redis" : this.enabled ? "redis-reconnecting-fallback" : "memory-fallback",
+  isSubscriberConnected() {
+    return this.subscriberConnected && Boolean(this.subscriber);
+  }
+  getHealthSummary(includeDetails = false) {
+    const mode = this.isConnected() ? "redis" : this.enabled ? "redis-reconnecting-degraded" : "memory-standalone";
+    const base = {
+      mode,
       configured: this.enabled,
-      connected: this.isConnected()
+      connected: this.isConnected(),
+      subscriberConnected: this.isSubscriberConnected(),
+      latencyMs: this.lastPingLatencyMs
     };
+    if (!includeDetails) {
+      return base;
+    }
+    return {
+      ...base,
+      reconnectCount: this.reconnectCount,
+      subscriberReconnectCount: this.subscriberReconnectCount,
+      retryAttempt: this.retryAttempt,
+      lastConnectedAt: this.lastConnectedAt,
+      lastDisconnectedAt: this.lastDisconnectedAt,
+      lastPingAt: this.lastPingAt,
+      lastError: this.lastError,
+      lastSubscriberError: this.lastSubscriberError,
+      pubsubChannelsCount: this.pubsubHandlers.size,
+      memCacheEntries: this.memCache.size
+    };
+  }
+  async pingHealth(timeoutMs = 1500) {
+    if (!this.enabled) {
+      return {
+        configured: false,
+        ok: true,
+        mode: "memory-standalone",
+        latencyMs: null,
+        subscriberConnected: false
+      };
+    }
+    if (!this.client || !this.connected) {
+      return {
+        configured: true,
+        ok: false,
+        mode: "redis-reconnecting-degraded",
+        latencyMs: null,
+        subscriberConnected: this.subscriberConnected,
+        error: this.lastError || "Redis client not ready"
+      };
+    }
+    const startNs = performance2.now();
+    let timer = null;
+    try {
+      const pong = await Promise.race([
+        this.client.ping(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Redis PING timeout after ${timeoutMs}ms`)), timeoutMs);
+          timer.unref?.();
+        })
+      ]);
+      const latencyMs = Number((performance2.now() - startNs).toFixed(2));
+      this.lastPingLatencyMs = latencyMs;
+      this.lastPingAt = Date.now();
+      return {
+        configured: true,
+        ok: pong === "PONG",
+        mode: "redis",
+        latencyMs,
+        subscriberConnected: this.subscriberConnected
+      };
+    } catch (err) {
+      const latencyMs = Number((performance2.now() - startNs).toFixed(2));
+      return {
+        configured: true,
+        ok: false,
+        mode: "redis-ping-failed",
+        latencyMs,
+        subscriberConnected: this.subscriberConnected,
+        error: err?.message || "Redis PING error"
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
   async cacheGetJson(key) {
     const now = Date.now();
@@ -200,6 +341,30 @@ var RedisCacheManager = class {
     } catch {
       return null;
     }
+  }
+  /**
+   * Single-flight read-through JSON cache helper preventing cache-stampede under concurrent misses.
+   */
+  async cacheGetOrLoadJson(key, ttlMs, loader) {
+    const cached = await this.cacheGetJson(key);
+    if (cached !== null) {
+      return cached;
+    }
+    const existingFlight = this.inFlightCacheLoads.get(key);
+    if (existingFlight) {
+      return existingFlight;
+    }
+    const loadPromise = (async () => {
+      const value = await loader();
+      await this.cacheSetJson(key, value, ttlMs);
+      return value;
+    })().finally(() => {
+      if (this.inFlightCacheLoads.get(key) === loadPromise) {
+        this.inFlightCacheLoads.delete(key);
+      }
+    });
+    this.inFlightCacheLoads.set(key, loadPromise);
+    return loadPromise;
   }
   async cacheSetJson(key, value, ttlMs) {
     const safeTtl = Math.max(100, Math.round(ttlMs));
@@ -274,15 +439,34 @@ var RedisCacheManager = class {
     };
   }
   /**
-   * Distributed NX idempotency lock to guarantee duplicate order submissions cannot double-execute.
+   * Distributed NX idempotency lock to guarantee duplicate financial submissions cannot double-execute.
+   *
+   * FAIL-CLOSED SAFETY:
+   * - When Redis IS configured (`this.enabled === true`) and `failClosedWhenConfigured` is true (default),
+   *   refuse to fall back to single-node memory if Redis is unreachable or command fails -> throws RedisUnavailableError (HTTP 503).
+   * - When Redis is NOT configured (`this.enabled === false`, standalone dev/sandbox), safely uses in-memory locks.
    */
-  async acquireIdempotencyLock(key, ttlMs = 15e3) {
+  async acquireIdempotencyLock(key, ttlMs = 15e3, opts) {
     const safeTtl = Math.max(1e3, ttlMs);
-    if (this.client && this.connected) {
-      try {
-        const res = await this.client.set(`idemp:${key}`, "1", "PX", safeTtl, "NX");
-        return res === "OK";
-      } catch {
+    const failClosed = opts?.failClosedWhenConfigured !== false;
+    if (this.enabled) {
+      if (!this.client || !this.connected) {
+        if (failClosed) {
+          throw new RedisUnavailableError(
+            `Redis idempotency lock unavailable (${this.lastError || "disconnected"})`
+          );
+        }
+      } else {
+        try {
+          const res = await this.client.set(`idemp:${key}`, "1", "PX", safeTtl, "NX");
+          return res === "OK";
+        } catch (err) {
+          if (failClosed) {
+            throw new RedisUnavailableError(
+              `Redis idempotency lock error (${err?.message || "command failed"})`
+            );
+          }
+        }
       }
     }
     const now = Date.now();
@@ -325,11 +509,25 @@ var RedisCacheManager = class {
     try {
       this.subscriber = this.client.duplicate();
       this.subscriber.on("error", (err) => {
+        this.subscriberConnected = false;
         const msg = err?.message || "Redis PubSub unavailable";
-        if (this.lastSubscriberError !== msg) {
+        const now = Date.now();
+        if (this.lastSubscriberError !== msg || now - this.lastSubErrorLoggedAt >= 3e4) {
           this.lastSubscriberError = msg;
-          console.log("[DIMONEX Redis PubSub] Subscriber fallback aktif:", msg);
+          this.lastSubErrorLoggedAt = now;
+          console.warn("[DIMONEX Redis PubSub] Gangguan subscriber:", msg);
+        } else {
+          this.lastSubscriberError = msg;
         }
+      });
+      this.subscriber.on("close", () => {
+        this.subscriberConnected = false;
+      });
+      this.subscriber.on("end", () => {
+        this.subscriberConnected = false;
+      });
+      this.subscriber.on("reconnecting", () => {
+        this.subscriberReconnectCount += 1;
       });
       this.subscriber.on("message", (channel, message) => {
         const handlers = this.pubsubHandlers.get(channel);
@@ -342,6 +540,7 @@ var RedisCacheManager = class {
         }
       });
       this.subscriber.on("ready", () => {
+        this.subscriberConnected = true;
         this.lastSubscriberError = null;
         if (!this.subscriber) return;
         for (const ch of this.pubsubHandlers.keys()) {
@@ -350,11 +549,15 @@ var RedisCacheManager = class {
         }
       });
     } catch {
+      this.subscriberConnected = false;
       this.subscriber = null;
     }
     return this.subscriber;
   }
   async publish(channel, payload) {
+    const hasLocal = (this.pubsubHandlers.get(channel)?.size || 0) > 0;
+    const shouldPublishRedis = Boolean(this.client && this.connected);
+    if (!hasLocal && !shouldPublishRedis) return;
     const serialized = typeof payload === "string" ? payload : JSON.stringify(payload);
     const localHandlers = this.pubsubHandlers.get(channel);
     if (localHandlers && (!this.client || !this.connected)) {
@@ -403,6 +606,7 @@ var RedisCacheManager = class {
       clearInterval(this.cleanupTimer);
       this.cleanupTimer = null;
     }
+    this.inFlightCacheLoads.clear();
     if (this.subscriber) {
       try {
         await this.subscriber.quit();
@@ -413,6 +617,7 @@ var RedisCacheManager = class {
         }
       }
       this.subscriber = null;
+      this.subscriberConnected = false;
     }
     this.pubsubHandlers.clear();
     if (this.client) {
@@ -441,14 +646,14 @@ var SESSION_SECRET = (() => {
       "[DIMONEX Auth] WARNING: SESSION_SECRET is unset or <32 chars; generating ephemeral runtime key (tokens will not survive restarts)."
     );
   }
-  return configured || crypto.randomBytes(32).toString("hex");
+  return configured || crypto2.randomBytes(32).toString("hex");
 })();
 function getSessionSigningKey() {
   return SESSION_SECRET;
 }
 var localRevokedTokens = /* @__PURE__ */ new Map();
 function hashTokenForRevocation(token) {
-  return crypto.createHash("sha256").update(token).digest("hex");
+  return crypto2.createHash("sha256").update(token).digest("hex");
 }
 function isTokenRevokedSync(token) {
   if (!token || typeof token !== "string") return false;
@@ -473,9 +678,9 @@ function verifyStatelessToken(token) {
   if (parts.length !== 2) return null;
   const [payloadEncoded, signature] = parts;
   try {
-    const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(payloadEncoded).digest("base64url");
+    const expectedSig = crypto2.createHmac("sha256", SESSION_SECRET).update(payloadEncoded).digest("base64url");
     if (signature.length !== expectedSig.length) return null;
-    if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSig))) return null;
+    if (!crypto2.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSig))) return null;
     const payload = JSON.parse(Buffer.from(payloadEncoded, "base64url").toString("utf-8"));
     if (!payload || typeof payload.exp !== "number" || payload.exp <= Date.now() || !payload.userId) {
       return null;
@@ -574,6 +779,40 @@ var MmReadPgClient = class {
   isConfigured() {
     return this.enabled && Boolean(this.pool);
   }
+  async pingHealth(timeoutMs = 1500) {
+    if (!this.enabled || !this.pool) {
+      return {
+        configured: false,
+        ok: true,
+        mode: "core-bridge-fallback",
+        latencyMs: null
+      };
+    }
+    const startNs = performance.now();
+    let timer = null;
+    try {
+      await Promise.race([
+        this.pool.query("SELECT 1"),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`MM PG SELECT 1 timeout after ${timeoutMs}ms`)), timeoutMs);
+          timer.unref?.();
+        })
+      ]);
+      const latencyMs = Number((performance.now() - startNs).toFixed(2));
+      return { configured: true, ok: true, mode: "postgresql-read-pool", latencyMs };
+    } catch (err) {
+      const latencyMs = Number((performance.now() - startNs).toFixed(2));
+      return {
+        configured: true,
+        ok: false,
+        mode: "postgresql-read-degraded",
+        latencyMs,
+        error: err?.message || "MM PG ping failed"
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
   async queryOrdersByIdsOrBotPrefix(orderIds, limit = 200) {
     if (!this.pool) return null;
     try {
@@ -671,7 +910,7 @@ var MmReadPgClient = class {
 var mmReadPg = new MmReadPgClient();
 
 // server/services/MmCoreClient.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 function getInternalCoreBaseUrl() {
   const configured = (process.env.CORE_INTERNAL_URL || "").trim();
   if (configured) return configured.replace(/\/+$/, "");
@@ -681,11 +920,11 @@ function getInternalCoreBaseUrl() {
 function getInternalSecret() {
   const configured = (process.env.INTERNAL_CORE_SECRET || "").trim();
   if (configured.length >= 24) return configured;
-  return crypto2.createHash("sha256").update(`dimonex-internal-bridge:${getSessionSigningKey()}`).digest("hex");
+  return crypto3.createHash("sha256").update(`dimonex-internal-bridge:${getSessionSigningKey()}`).digest("hex");
 }
 function signRequest(method, fullPathWithQuery, rawBody, timestamp, actorUserId) {
   const payload = `${method.toUpperCase()}:${fullPathWithQuery}:${timestamp}:${actorUserId}:${rawBody}`;
-  return crypto2.createHmac("sha256", getInternalSecret()).update(payload).digest("hex");
+  return crypto3.createHmac("sha256", getInternalSecret()).update(payload).digest("hex");
 }
 async function forwardToCoreBridge(method, mmSubPathWithQuery, body, actorUserId, mountPrefix = "/mm") {
   const normalizedSub = mmSubPathWithQuery.startsWith("/") ? mmSubPathWithQuery : `/${mmSubPathWithQuery}`;
@@ -1579,12 +1818,37 @@ var MmConsoleWebSocketService = class {
 var mmConsoleWsService = new MmConsoleWebSocketService();
 
 // server/mmApiServer.ts
+function expectedMmInternalSecret() {
+  const configured = (process.env.INTERNAL_CORE_SECRET || "").trim();
+  if (configured.length >= 24) return configured;
+  return crypto4.createHash("sha256").update(`dimonex-internal-bridge:${getSessionSigningKey()}`).digest("hex");
+}
+async function hasMmPrivilegedHealthAccess(req) {
+  const internalHeader = typeof req.headers["x-internal-ipc-secret"] === "string" ? req.headers["x-internal-ipc-secret"].trim() : "";
+  if (internalHeader) {
+    const expected = expectedMmInternalSecret();
+    const gotBuf = Buffer.from(internalHeader, "utf8");
+    const expBuf = Buffer.from(expected, "utf8");
+    if (gotBuf.length === expBuf.length && crypto4.timingSafeEqual(gotBuf, expBuf)) {
+      return true;
+    }
+  }
+  const token = extractTokenFromRequest(req);
+  if (!token) return false;
+  if (await isTokenRevokedDistributed(token)) return false;
+  const payload = verifyStatelessToken(token);
+  if (!payload) return false;
+  const role = String(payload.role || "").toUpperCase();
+  return role === "ADMIN" || role === "SUPERADMIN";
+}
 async function startMmApiServer() {
   const app = express();
   app.set("trust proxy", 1);
   const server = http.createServer(app);
+  let isShuttingDown = false;
   const PORT = parseInt(process.env.MM_API_PORT || process.env.PORT || "3001", 10);
   app.use(createCorsMiddleware());
+  app.use(requestIdMiddleware);
   app.use((req, res, next) => {
     try {
       decodeURIComponent(req.path);
@@ -1635,15 +1899,87 @@ async function startMmApiServer() {
     console.error("[DIMONEX MM API] WebSocket Server error:", err?.message || err);
   });
   mmConsoleWsService.initialize(wss);
-  app.get("/health", (_req, res) => {
-    res.json({
+  app.get("/health", async (req, res) => {
+    const includeDetails = await hasMmPrivilegedHealthAccess(req);
+    const [redisPing, pgPing] = await Promise.all([
+      redisClient.pingHealth(1200),
+      mmReadPg.pingHealth(1200)
+    ]);
+    const healthy = !isShuttingDown && (!redisPing.configured || redisPing.ok) && (!pgPing.configured || pgPing.ok);
+    res.status(isShuttingDown ? 503 : 200).json({
       service: "dimonex-mm-api",
-      status: "HEALTHY",
+      status: isShuttingDown ? "SHUTTING_DOWN" : healthy ? "HEALTHY" : "DEGRADED",
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-      redis: redisClient.getHealthSummary(),
-      postgresReadPoolConfigured: mmReadPg.isConfigured(),
+      redis: {
+        ...redisClient.getHealthSummary(includeDetails),
+        pingOk: redisPing.ok,
+        latencyMs: redisPing.latencyMs,
+        ...includeDetails && redisPing.error ? { pingError: redisPing.error } : {}
+      },
+      postgresRead: {
+        configured: pgPing.configured,
+        ok: pgPing.ok,
+        mode: pgPing.mode,
+        latencyMs: pgPing.latencyMs,
+        ...includeDetails && pgPing.error ? { error: pgPing.error } : {}
+      },
       websocket: mmConsoleWsService.getStats()
+    });
+  });
+  app.get("/health/ready", async (_req, res) => {
+    if (isShuttingDown) {
+      return res.status(503).json({
+        service: "dimonex-mm-api",
+        ready: false,
+        reason: "SHUTTING_DOWN",
+        timestamp: (/* @__PURE__ */ new Date()).toISOString()
+      });
+    }
+    const [redisPing, pgPing] = await Promise.all([
+      redisClient.pingHealth(1200),
+      mmReadPg.pingHealth(1200)
+    ]);
+    const ready = (!redisPing.configured || redisPing.ok) && (!pgPing.configured || pgPing.ok);
+    res.status(ready ? 200 : 503).json({
+      service: "dimonex-mm-api",
+      ready,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      dependencies: {
+        redis: { configured: redisPing.configured, ok: redisPing.ok, latencyMs: redisPing.latencyMs },
+        postgres: { configured: pgPing.configured, ok: pgPing.ok, latencyMs: pgPing.latencyMs }
+      }
+    });
+  });
+  app.get("/health/redis", async (req, res) => {
+    const includeDetails = await hasMmPrivilegedHealthAccess(req);
+    const ping = await redisClient.pingHealth(1500);
+    const { configured: _c, mode: _m, latencyMs: _l, subscriberConnected: _s, ...summaryExtra } = redisClient.getHealthSummary(includeDetails);
+    res.status(!ping.configured || ping.ok ? 200 : 503).json({
+      service: "dimonex-mm-api",
+      status: !ping.configured ? "STANDALONE" : ping.ok ? "HEALTHY" : "UNAVAILABLE",
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      configured: ping.configured,
+      ok: ping.ok,
+      mode: ping.mode,
+      latencyMs: ping.latencyMs,
+      subscriberConnected: ping.subscriberConnected,
+      ...summaryExtra,
+      ...includeDetails && ping.error ? { error: ping.error } : {}
+    });
+  });
+  app.get("/health/database", async (req, res) => {
+    const includeDetails = await hasMmPrivilegedHealthAccess(req);
+    const ping = await mmReadPg.pingHealth(1500);
+    res.status(!ping.configured || ping.ok ? 200 : 503).json({
+      service: "dimonex-mm-api",
+      status: !ping.configured ? "CORE_BRIDGE_FALLBACK" : ping.ok ? "HEALTHY" : "UNAVAILABLE",
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      configured: ping.configured,
+      ok: ping.ok,
+      mode: ping.mode,
+      latencyMs: ping.latencyMs,
+      ...includeDetails && ping.error ? { error: ping.error } : {}
     });
   });
   app.get("/metrics", (_req, res) => {
@@ -1671,7 +2007,6 @@ dimonex_mm_api_ws_slow_dropped_total ${wsStats.slowClientsDropped}
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`[DIMONEX MM API] Listening on http://0.0.0.0:${PORT} (/api/mm/v1 & /ws/mm/v1)`);
   });
-  let isShuttingDown = false;
   const gracefulShutdown = async (signal) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
@@ -1718,6 +2053,14 @@ export {
  * - https://app.dimonex.fun
  * - https://console.dimonex.fun
  * plus configurable ALLOWED_ORIGINS and local/preview development origins.
+ */
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * server/middleware/requestId.ts
+ * Request correlation ID middleware and safe log-sanitization helpers.
+ * Never logs Authorization headers, cookies, passwords, API secrets, or tokens.
  */
 /**
  * @license

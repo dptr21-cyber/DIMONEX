@@ -121,8 +121,8 @@ export class QuantHftBotExecutor {
     // 1. ORDER BOOK ANALYSIS (Top-5 depth scanning & spread evaluation)
     // -----------------------------------------------------------------
     const book = matchingEngine.getOrderBook(bot.pairId);
-    let bestBidUnits: bigint | null = book.bids.length > 0 ? BigInt(book.bids[0].price) : null;
-    let bestAskUnits: bigint | null = book.asks.length > 0 ? BigInt(book.asks[0].price) : null;
+    let bestBidUnits: bigint | null = book.bestBidPrice;
+    let bestAskUnits: bigint | null = book.bestAskPrice;
     let lastPriceUnits = BigInt(pair.lastPrice || '1000000');
 
     // Fallback if book is empty
@@ -149,9 +149,16 @@ export class QuantHftBotExecutor {
     // -----------------------------------------------------------------
     // 2. TREND & FLASH ANOMALY DETECTION (Pump/Dump Protection)
     // -----------------------------------------------------------------
-    const recentTrades = db.trades
-      .filter(t => t.pairId === bot.pairId && (now - t.createdAt) <= 30000)
-      .slice(-30);
+    const recentTrades: typeof db.trades = [];
+    for (let i = db.trades.length - 1; i >= 0 && recentTrades.length < 30; i--) {
+      const t = db.trades[i];
+      if (!t) continue;
+      if (now - t.createdAt > 30000) break;
+      if (t.pairId === bot.pairId) {
+        recentTrades.push(t);
+      }
+    }
+    recentTrades.reverse();
 
     let trendState: 'UPTREND' | 'DOWNTREND' | 'NEUTRAL' = 'NEUTRAL';
     let trendSkewBps = 0;

@@ -11,7 +11,7 @@ import { Router } from 'express';
 import crypto from 'crypto';
 import { requireAdmin } from './auth.js';
 import { db, SYSTEM_TREASURY_ID } from '../db/database.js';
-import { redisClient } from '../db/redisClient.js';
+import { redisClient, RedisUnavailableError } from '../db/redisClient.js';
 import { LedgerService } from '../ledger/LedgerService.js';
 import { PrecisionMath } from '../ledger/PrecisionMath.js';
 import { TradingPair, ExternalWsWhitelistEntry, Asset, AssetStatus, AssetType } from '../db/types.js';
@@ -374,6 +374,12 @@ adminRouter.post('/withdrawals/approve', requireAdmin, async (req, res) => {
     db.saveToDisk();
     res.json({ success: true, message: 'Penarikan dana berhasil disetujui dan diproses!' });
   } catch (err: any) {
+    if (err instanceof RedisUnavailableError) {
+      return res.status(503).json({
+        error: 'Layanan kunci transaksi sementara tidak tersedia, silakan coba lagi.',
+        code: 'REDIS_UNAVAILABLE',
+      });
+    }
     res.status(400).json({ error: err.message });
   }
 });
@@ -434,6 +440,12 @@ adminRouter.post('/withdrawals/reject', requireAdmin, async (req, res) => {
     db.saveToDisk();
     res.json({ success: true, message: 'Penarikan dana ditolak dan saldo berhasil dikembalikan ke akun pengguna.' });
   } catch (err: any) {
+    if (err instanceof RedisUnavailableError) {
+      return res.status(503).json({
+        error: 'Layanan kunci transaksi sementara tidak tersedia, silakan coba lagi.',
+        code: 'REDIS_UNAVAILABLE',
+      });
+    }
     res.status(400).json({ error: err.message });
   }
 });
